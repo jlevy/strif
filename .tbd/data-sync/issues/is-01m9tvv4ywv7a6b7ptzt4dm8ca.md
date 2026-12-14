@@ -5,7 +5,7 @@ title: Upgrade repo tbd setup (v0.1.28/f03 -> v0.14.0/f08) and record policy gra
 kind: chore
 status: in_progress
 priority: 1
-version: 3
+version: 4
 delegate: antigravity-7bc8be6f@macbookpro
 labels: []
 dependencies:
@@ -15,6 +15,10 @@ parent_id: is-01m9tvv45xxs6z0y8f8rays90d
 hold: null
 hold_until: null
 created_at: 2026-12-14T18:08:08.138Z
-updated_at: 2026-12-14T18:08:12.354Z
+updated_at: 2026-12-14T22:30:43.227Z
 started_at: 2026-12-14T18:08:12.353Z
 ---
+
+## Notes
+
+Branch: chore/tbd-upgrade, PR #11 (stack #16)
