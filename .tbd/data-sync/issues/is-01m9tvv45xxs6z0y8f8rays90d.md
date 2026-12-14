@@ -1,0 +1,22 @@
+---
+type: is
+id: is-01m9tvv45xxs6z0y8f8rays90d
+title: "strif v3.2: engineering review, tooling refresh, core fixes, and test overhaul"
+kind: epic
+status: open
+priority: 1
+version: 9
+labels: []
+dependencies: []
+child_order_hints:
+  - is-01m9tvv4gvw455zza5p9begffv
+  - is-01m9tvv4ywv7a6b7ptzt4dm8ca
+  - is-01m9tvv5jq9get25c1r5rtpg62
+  - is-01m9tvv60p6tya59eejets0ryn
+  - is-01m9tvv6ejttgnsrnmd4sp0qwd
+  - is-01m9tvv6xkk14tx04z4qr0c3m6
+  - is-01m9tvv7det6296tearewvjcq0
+  - is-01m9tvv80bjkyc7t0bc0xye7mx
+created_at: 2026-12-14T18:08:07.357Z
+updated_at: 2026-12-14T18:08:11.274Z
+---
