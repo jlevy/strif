@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import Callable, Generator, Sized
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -77,7 +77,7 @@ def iso_timestamp(microseconds: bool = True) -> str:
     Example without microseconds: 2015-09-12T08:41:12Z
     """
     timespec = "microseconds" if microseconds else "seconds"
-    return datetime.now(timezone.utc).isoformat(timespec=timespec).replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
 def format_iso_timestamp(datetime_obj: datetime, microseconds: bool = True) -> str:
@@ -88,7 +88,7 @@ def format_iso_timestamp(datetime_obj: datetime, microseconds: bool = True) -> s
     Example without microseconds: 2015-09-12T08:41:12Z
     """
     timespec = "microseconds" if microseconds else "seconds"
-    return datetime_obj.astimezone(timezone.utc).isoformat(timespec=timespec).replace("+00:00", "Z")
+    return datetime_obj.astimezone(UTC).isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
 #
@@ -113,7 +113,7 @@ def new_timestamped_uid(bits: int = 32) -> str:
 
     Example: 20150912T084555Z-378465-43vtwbx
     """
-    timestamp = re.sub(r"[^\w.]", "", datetime.now(timezone.utc).isoformat()).replace(".", "Z-")
+    timestamp = re.sub(r"[^\w.]", "", datetime.now(UTC).isoformat()).replace(".", "Z-")
     return f"{timestamp}-{new_uid(bits)}"
 
 

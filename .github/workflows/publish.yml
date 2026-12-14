@@ -1,58 +1,129 @@
 name: Publish to PyPI
 
-# Triggered by pushing a `v*` tag. The workflow uploads to PyPI via trusted
-# publishing and then creates a GitHub Release with auto-generated notes.
-# An agent (or human) just needs to push a tag — no separate release step.
+# Triggered by pushing a `v*` tag. Builds and verifies the wheel/sdist in an isolated
+# read-only job (no shared cache), then promotes those exact bytes to PyPI via OIDC
+# trusted publishing and creates the GitHub Release. Manual `workflow_dispatch` runs
+# the build-and-verify rehearsal only without publishing.
 
 on:
   push:
     tags:
-      - 'v*'
-  workflow_dispatch: # Enable manual trigger from the Actions UI.
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Serialize publication per ref without cancelling an in-flight publish.
+  group: publish-yml-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UV_CONFIG_FILE: uv.toml
+  UV_EXCLUDE_NEWER: "14 days"
 
 jobs:
-  build-and-publish:
+  build-and-verify:
+    name: Build and verify release artifacts
     runs-on: ubuntu-latest
     permissions:
-      id-token: write   # Mandatory for OIDC (PyPI trusted publishing).
-      contents: write   # Required for creating the GitHub Release.
+      contents: read
+    # Provisional bound for uncached release build, lint, tests, and clean-venv smoke test.
+    timeout-minutes: 15
     steps:
-      - name: Checkout (official GitHub action)
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Important for versioning plugins:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Install uv (official Astral action)
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.10.2"
-          enable-cache: true
-          python-version: "3.12"
+          version: "0.13.9"
+          require-checksums: true
+          # Release builds never restore or save shared caches.
+          enable-cache: false
+          python-version: "3.14"
 
-      - name: Set up Python (using uv)
+      - name: Set up Python
         run: uv python install
 
-      - name: Install all dependencies
-        run: uv sync --all-extras
+      - name: Install locked dependencies
+        run: uv sync --locked --all-extras --all-groups
+
+      - name: Run check-only lint
+        run: uv run python devtools/lint.py --check
 
       - name: Run tests
         run: uv run pytest
 
       - name: Build package
-        run: uv build
+        run: uv build --no-build-isolation
 
-      - name: Publish to PyPI
-        run: uv publish --trusted-publishing always
-        # Although uv is newer and faster, the "official" publishing option is the one from PyPA,
-        # which uses twine. If desired, replace `uv publish` with:
-        # uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Verify built artifacts
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            uv run python devtools/verify_package.py --dist-dir dist --expect-tag "$GITHUB_REF_NAME"
+          else
+            uv run python devtools/verify_package.py --dist-dir dist
+          fi
+
+      - name: Upload verified artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # Mandatory for OIDC (PyPI trusted publishing).
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.9"
+          require-checksums: true
+          enable-cache: false
+
+      - name: Download verified artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish exact validated artifacts to PyPI
+        run: uv publish --trusted-publishing always dist/*
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-pypi
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Download verified artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
 
       - name: Create GitHub Release
-        # Pinned to commit SHA because this is a single-maintainer third-party action
-        # that runs alongside a publish step with write permissions. Update the SHA
-        # together with the version comment when bumping.
-        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
+          files: dist/*
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
