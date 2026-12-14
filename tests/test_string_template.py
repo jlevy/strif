@@ -1,5 +1,6 @@
 from datetime import datetime
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -50,3 +51,11 @@ def test_string_template_types_frozen_and_strict():
     assert hash(strict_tpl) == hash(StringTemplate("{name}", ("name",), strict=True))
     with pytest.raises(ValueError, match="Unexpected keyword arguments: alpha, zeta"):
         strict_tpl.format(name="Alice", zeta=1, alpha=2)
+
+    # Conversion specifiers (!r/!s/!a) produce str before format_spec runs.
+    conv_tpl = StringTemplate("{count!r:10s}", [("count", int)])
+    assert conv_tpl.format(count=42) == "42        "
+    with pytest.raises(ValueError, match="Invalid template"):
+        StringTemplate("{count!r:d}", [("count", int)])
+    with pytest.raises(ValueError, match="Invalid type for allowed field"):
+        StringTemplate("{x}", [("x", cast(Any, "not_a_type"))])

@@ -399,6 +399,7 @@ def is_truthy(value: Any, strict: bool = True) -> bool:
     If `strict` is True, raises `ValueError` for anything else.
     If `strict` is False, defaults to `bool()`.
     """
+    raw_value: Any = value
     if value is None:
         return False
     if isinstance(value, str):
@@ -411,13 +412,13 @@ def is_truthy(value: Any, strict: bool = True) -> bool:
         return value
     elif isinstance(value, numbers.Number):
         return bool(value)
-    elif isinstance(value, Sized) and not isinstance(value, (bytes, bytearray)):
+    elif isinstance(value, Sized) and not isinstance(value, (bytes, bytearray, memoryview)):
         return len(value) > 0
 
     if strict:
-        raise ValueError(f"Could not convert type {type(value)} to boolean: {value!r}")
+        raise ValueError(f"Could not convert type {type(raw_value)} to boolean: {raw_value!r}")
 
-    return bool(value)
+    return bool(raw_value)
 
 
 # File operations
@@ -441,8 +442,12 @@ def _expand_backup_suffix(backup_suffix: str) -> str:
 def _prepare_for_backup(path: Path, backup_suffix: str) -> Path:
     _validate_suffix(backup_suffix, "backup_suffix")
     backup_path = path.with_name(path.name + _expand_backup_suffix(backup_suffix))
-    # Clear any existing file, symlink, or directory at backup_path before moving into it.
-    if os.path.lexists(backup_path):
+    # Only pre-remove an existing backup when rename cannot replace it directly
+    # (when either source or backup is a non-symlink directory). File-over-file
+    # backups rely on atomic Path.replace() so a failed move preserves the old backup.
+    src_is_dir = path.is_dir() and not path.is_symlink()
+    bak_is_dir = backup_path.is_dir() and not backup_path.is_symlink()
+    if bak_is_dir or (src_is_dir and os.path.lexists(backup_path)):
         rmtree_or_file(backup_path)
     return backup_path
 
@@ -465,6 +470,7 @@ def move_to_backup(
     """
     if backup_suffix is None:
         return None
+    _validate_suffix(backup_suffix, "backup_suffix")
     path = Path(path)
     if not os.path.lexists(path):
         return None
@@ -486,11 +492,11 @@ def copy_to_backup(
     """
     if backup_suffix is None:
         return None
+    _validate_suffix(backup_suffix, "backup_suffix")
     path = Path(path)
     if not os.path.lexists(path):
         return None
 
-    _validate_suffix(backup_suffix, "backup_suffix")
     backup_path = path.with_name(path.name + _expand_backup_suffix(backup_suffix))
     copytree_atomic(path, backup_path, symlinks=True, force=True)
     return backup_path
@@ -516,21 +522,26 @@ def move_file(
     if not os.path.lexists(src_path):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(src_path))
 
-    # No-op when source and destination refer to the exact same directory entry.
-    if (
-        os.path.lexists(dest_path)
-        and src_path.parent.resolve() == dest_path.parent.resolve()
-        and src_path.name == dest_path.name
-    ):
-        return
-
     dest_exists = os.path.lexists(dest_path)
-    if not keep_backup and dest_exists:
-        raise FileExistsError(f"Destination file already exists: {quote_if_needed(dest_path)}")
+    is_case_only_rename = False
+    if dest_exists and src_path.parent.resolve() == dest_path.parent.resolve():
+        if src_path.name == dest_path.name:
+            return
+        src_stat = os.lstat(src_path)
+        dest_stat = os.lstat(dest_path)
+        # On case-insensitive filesystems (macOS APFS/HFS+, Windows NTFS), foo.txt -> FOO.txt
+        # resolves to the same directory entry and must rename in place without backing up src.
+        if os.path.samestat(src_stat, dest_stat) and (
+            src_path.name.casefold() == dest_path.name.casefold() or src_stat.st_nlink == 1
+        ):
+            is_case_only_rename = True
 
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    if keep_backup and dest_exists:
-        move_to_backup(dest_path, backup_suffix=backup_suffix)
+    if not is_case_only_rename:
+        if not keep_backup and dest_exists:
+            raise FileExistsError(f"Destination file already exists: {quote_if_needed(dest_path)}")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        if keep_backup and dest_exists:
+            move_to_backup(dest_path, backup_suffix=backup_suffix)
 
     try:
         os.replace(src_path, dest_path)
@@ -602,6 +613,8 @@ def atomic_output_file(
     if dest_path.name in ("", ".", ".."):
         raise ValueError(f"Invalid destination path: {quote_if_needed(dest_path)}")
     _validate_suffix(tmp_suffix, "tmp_suffix", allow_empty=True)
+    if backup_suffix is not None:
+        _validate_suffix(backup_suffix, "backup_suffix")
 
     tmp_path = dest_path.with_name(dest_path.name + new_uid() + tmp_suffix)
     if make_parents:
@@ -618,7 +631,7 @@ def atomic_output_file(
         )
 
     try:
-        if backup_suffix:
+        if backup_suffix is not None:
             move_to_backup(dest_path, backup_suffix=backup_suffix)
 
         dest_is_dir = dest_path.is_dir() and not dest_path.is_symlink()
@@ -795,7 +808,8 @@ def copyfile_atomic(
         dest_path, make_parents=make_parents, backup_suffix=backup_suffix, force=force
     ) as tmp_path:
         shutil.copyfile(source_path, tmp_path)
-        shutil.copystat(source_path, tmp_path)
+        if tmp_path != Path(os.devnull):
+            shutil.copystat(source_path, tmp_path)
 
 
 def copytree_atomic(
@@ -817,7 +831,7 @@ def copytree_atomic(
         with atomic_output_file(
             dest_path, make_parents=make_parents, backup_suffix=backup_suffix, force=force
         ) as tmp_path:
-            os.symlink(os.readlink(source_path), tmp_path)
+            os.symlink(os.readlink(source_path), tmp_path, target_is_directory=source_path.is_dir())
     elif source_path.is_dir():
         with atomic_output_file(
             dest_path, make_parents=make_parents, backup_suffix=backup_suffix, force=force

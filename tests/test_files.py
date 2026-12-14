@@ -260,7 +260,10 @@ def test_backup_contracts_and_failure_preservation(tmp_path: Path, monkeypatch: 
     assert src.exists()
 
     with pytest.raises(ValueError):
-        move_to_backup(src, backup_suffix="/bad")
+        move_to_backup(tmp_path / "does_not_exist.txt", backup_suffix="/bad")
+    with pytest.raises(ValueError):
+        with atomic_output_file(tmp_path / "new.txt", backup_suffix="/bad"):
+            pass
 
     bak = copy_to_backup(src, backup_suffix=".bak")
     assert bak is not None
@@ -299,6 +302,15 @@ def test_move_file_safety_and_exdev(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     move_file(str(dest), str(dest), keep_backup=True)
     assert dest.read_text() == "precious"
     assert not list(tmp_path.glob("important.txt*.bak"))
+
+    # Case-only rename works on both case-insensitive (macOS/Windows) and case-sensitive FS.
+    case_src = tmp_path / "case_name.txt"
+    case_dst = tmp_path / "CASE_NAME.txt"
+    case_src.write_text("cased")
+    move_file(case_src, case_dst, keep_backup=True)
+    assert case_dst.read_text() == "cased"
+    assert not list(tmp_path.glob("CASE_NAME.txt*.bak"))
+    assert "CASE_NAME.txt" in {p.name for p in tmp_path.iterdir()}
 
     # keep_backup=False refuses to overwrite an existing destination.
     src = tmp_path / "src.txt"
@@ -356,6 +368,7 @@ def test_copyfile_and_copytree_metadata_and_force(tmp_path: Path):
 
     dst = tmp_path / "script_copy.sh"
     copyfile_atomic(src, dst)
+    copyfile_atomic(src, os.devnull)
     assert dst.stat().st_mtime_ns == src.stat().st_mtime_ns
     assert file_mtime_hash(src).split("_")[-1] != ""
     if os.name == "posix":

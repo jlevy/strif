@@ -93,6 +93,10 @@ class StringTemplate:
                 field_name, expected_type = entry, None
             if not isinstance(field_name, str) or not _is_valid_field_name(field_name):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ValueError(f"Invalid allowed field name: {field_name!r}")
+            if expected_type is not None and not isinstance(expected_type, type):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError(
+                    f"Invalid type for allowed field '{field_name}': expected a type, got {expected_type!r}"
+                )
             field_types[field_name] = expected_type
 
         object.__setattr__(self, "_field_types_cache", field_types)
@@ -125,7 +129,13 @@ class StringTemplate:
                 if "{" in format_spec or "}" in format_spec:
                     cls._validate_template_fragment(format_spec, field_types)
                 else:
-                    sample = _sample_value_for_type(field_types[field_name])
+                    # Conversion specifiers (!r, !s, !a) convert the value to str before
+                    # format_spec is applied.
+                    sample = (
+                        "sample"
+                        if conversion is not None
+                        else _sample_value_for_type(field_types[field_name])
+                    )
                     if sample is not _UNSENT:
                         try:
                             format(sample, format_spec)

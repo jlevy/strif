@@ -67,5 +67,7 @@ def test_is_truthy_bytes_and_numbers():
     assert is_truthy(Decimal("0.5")) is True
     with pytest.raises(ValueError):
         is_truthy(b"false")
+    with pytest.raises(ValueError):
+        is_truthy(memoryview(b"false"))
     with pytest.raises(ValueError, match="'  NOPE  '"):
         is_truthy("  NOPE  ")
