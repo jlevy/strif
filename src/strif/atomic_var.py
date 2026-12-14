@@ -1,22 +1,25 @@
 import copy as cpy
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, cast
 
 __all__ = ["AtomicVar"]
 
 T = TypeVar("T")
 
+_IMMUTABLE_TYPES = (int, float, bool, str, frozenset, type(None), bytes, complex)
+
 
 def value_is_immutable(obj: Any) -> bool:
     """
-    Check if a value is of a known immutable type. Just a heuristic for common
-    cases and not perfect.
+    Check if a value is of a known immutable type. This is a heuristic for common
+    cases (tuples are checked recursively; frozen dataclasses are treated as immutable).
     """
-    immutable_types = (int, float, bool, str, tuple, frozenset, type(None), bytes, complex)
-    if isinstance(obj, immutable_types):
+    if isinstance(obj, _IMMUTABLE_TYPES):
         return True
+    if isinstance(obj, tuple):
+        return all(value_is_immutable(item) for item in cast(tuple[Any, ...], obj))
     if hasattr(obj, "__dataclass_params__") and getattr(obj.__dataclass_params__, "frozen", False):
         return True
     return False
@@ -50,8 +53,7 @@ class AtomicVar(Generic[T]):
     if global_flag:  # In any thread.
         print("Flag is set")
 
-
-    # For mutable types,consider using `copy` or `deepcopy` to access the value:
+    # For mutable types, consider using `copy` or `deepcopy` to access the value:
     my_list = AtomicVar([1, 2, 3])
     my_list_copy = my_list.copy()  # In any thread.
     my_list_deepcopy = my_list.deepcopy()  # In any thread.
@@ -80,15 +82,22 @@ class AtomicVar(Generic[T]):
     ```
     """
 
-    def __init__(self, initial_value: T, is_immutable: bool | None = None):
+    def __init__(self, initial_value: T, is_immutable: bool | None = None) -> None:
         self._value: T = initial_value
-        # Use an RLock just in case we read from the var while in an update().
+        # Use an RLock so callers can read from the var while inside an update() or lock block.
         self.lock: threading.RLock = threading.RLock()
-        self.is_immutable: bool
-        if is_immutable is None:
-            self.is_immutable = value_is_immutable(initial_value)
-        else:
-            self.is_immutable = is_immutable
+        self._explicit_is_immutable: bool | None = is_immutable
+
+    @property
+    def is_immutable(self) -> bool:
+        """
+        Whether the current value is treated as immutable. Tracks the current value
+        dynamically unless `is_immutable` was explicitly specified at construction.
+        """
+        with self.lock:
+            if self._explicit_is_immutable is not None:
+                return self._explicit_is_immutable
+            return value_is_immutable(self._value)
 
     @property
     def value(self) -> T:
@@ -131,22 +140,21 @@ class AtomicVar(Generic[T]):
         """
         Update value with a function and return the new value.
 
-        The `update_func` can either return a new value or update a mutable type in place,
-        in which case it should return None. Always returns the final value of the
-        variable after the update.
+        The `update_func` can either return a new value or mutate a mutable value in place
+        and return `None` (so returning `None` preserves the existing reference; use `set(None)`
+        to explicitly store `None`).
         """
         with self.lock:
             result = update_func(self._value)
             if result is not None:
                 self._value = result
-            # Always return the potentially updated self._value
             return self._value
 
     @contextmanager
-    def updates(self):
+    def updates(self) -> Generator[T, None, None]:
         """
-        Context manager for convenient thread-safe updates. Only applicable to
-        mutable types.
+        Context manager for convenient thread-safe in-place updates. Only applicable to
+        mutable values.
 
         Example usage:
         ```
@@ -155,20 +163,29 @@ class AtomicVar(Generic[T]):
             value.append(4)
         ```
         """
-        # Sanity check to avoid accidental use with atomic/immutable types.
-        if self.is_immutable:
-            raise ValueError("Cannot use AtomicVar.updates() context manager on an immutable value")
         with self.lock:
+            is_imm = (
+                self._explicit_is_immutable
+                if self._explicit_is_immutable is not None
+                else value_is_immutable(self._value)
+            )
+            if is_imm:
+                raise ValueError(
+                    "Cannot use AtomicVar.updates() context manager on an immutable value"
+                )
             yield self._value
 
     def __bool__(self) -> bool:
         """
         Truthiness matches that of the underlying value.
         """
-        return bool(self.value)
+        with self.lock:
+            return bool(self._value)
 
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}({self.value!r})"
+        with self.lock:
+            return f"{self.__class__.__name__}({self._value!r})"
 
     def __str__(self) -> str:
-        return str(self.value)
+        with self.lock:
+            return str(self._value)

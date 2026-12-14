@@ -127,7 +127,6 @@ select = [
 ignore = [
     # Disable some rules that are overly pedantic. Add/remove as desired:
     "E501", # https://docs.astral.sh/ruff/rules/line-too-long/
-    "E402", # https://docs.astral.sh/ruff/rules/module-import-not-at-top-of-file/
     "E731", # https://docs.astral.sh/ruff/rules/lambda-assignment/
     # We use both ruff formatter and linter so some rules should always be disabled.
     # See: https://docs.astral.sh/ruff/formatter/#conflicting-lint-rules
@@ -165,7 +164,8 @@ reportUnusedCallResult = false
 reportAny = false
 reportExplicitAny = false
 reportImplicitStringConcatenation = false
-reportUnreachable = false
+# Deliberate exception: strif has zero runtime dependencies, so it does not import
+# typing_extensions for @override (and Python 3.11 lacks typing.override).
 reportImplicitOverride = false
 # reportPrivateImportUsage = false
 # reportPrivateLocalImportUsage = false

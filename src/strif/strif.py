@@ -1,19 +1,23 @@
 """
-Strif is a tiny (~1000 loc) library of string and file utilities,
-now updated for Python 3.10+.
+Strif is a tiny (~1000 loc) library of string and file utilities
+for Python 3.11+.
 
 More information: https://github.com/jlevy/strif
 """
 
+import atexit
 import base64
+import errno
 import hashlib
+import math
+import numbers
 import os
 import random
 import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Generator, Sized
+from collections.abc import Callable, Generator, Sequence, Sized
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -56,17 +60,30 @@ __all__ = (
     "lenb",
 )
 
-# A pre-opened handle to /dev/null.
+# A pre-opened handle to /dev/null (closed at interpreter exit to avoid ResourceWarning).
 DEV_NULL = open(os.devnull, "wb")
+atexit.register(DEV_NULL.close)
 
 BACKUP_SUFFIX = ".bak"
 TIMESTAMP_VAR = "{timestamp}"
 DEFAULT_BACKUP_SUFFIX = f"{TIMESTAMP_VAR}{BACKUP_SUFFIX}"
 
-_RANDOM = random.SystemRandom()
+_BASE36_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz"
+_BASE36_RADIX = len(_BASE36_CHARS)
+_BASE36_BITS_PER_CHAR = math.log2(_BASE36_RADIX)
+_DEFAULT_CLEAN_HASH_MAX_LEN = 64
+_DEFAULT_ABBREV_MAX_LEN = 80
+_DEFAULT_ABBREV_LIST_MAX_ITEMS = 10
+_DEFAULT_ABBREV_ITEM_MAX_LEN = 40
 
-#
-# ---- Timestamps ----
+_RANDOM = random.SystemRandom()
+_NON_ALPHANUM_CHARS = re.compile(r"[^a-z0-9]+", re.IGNORECASE)
+_QUOTABLE_RE = re.compile(r"[^\w@%+=:,./~-]")
+_TRUTHY_STRINGS = frozenset({"true", "1", "yes", "on", "y"})
+_FALSY_STRINGS = frozenset({"false", "0", "no", "off", "n", ""})
+
+
+# Timestamps
 
 
 def iso_timestamp(microseconds: bool = True) -> str:
@@ -82,7 +99,10 @@ def iso_timestamp(microseconds: bool = True) -> str:
 
 def format_iso_timestamp(datetime_obj: datetime, microseconds: bool = True) -> str:
     """
-    Format a datetime as an ISO 8601 timestamp. Includes the Z for clarity that it is timezone.utc.
+    Format a datetime as an ISO 8601 UTC timestamp with a trailing `Z`.
+
+    Naive `datetime` objects are interpreted in the local system timezone by
+    `datetime.astimezone()`; pass a timezone-aware `datetime` for deterministic UTC output.
 
     Example with microseconds: 2015-09-12T08:41:12.397217Z
     Example without microseconds: 2015-09-12T08:41:12Z
@@ -91,8 +111,7 @@ def format_iso_timestamp(datetime_obj: datetime, microseconds: bool = True) -> s
     return datetime_obj.astimezone(UTC).isoformat(timespec=timespec).replace("+00:00", "Z")
 
 
-#
-# ---- Identifiers and base36 encodings ----
+# Identifiers and base36 encodings
 
 
 def new_uid(bits: int = 64) -> str:
@@ -101,23 +120,21 @@ def new_uid(bits: int = 64) -> str:
     i.e., not case sensitive. Note this makes it suitable for filenames even on case-insensitive disks.
     Uses `random.SystemRandom()` for randomness.
     """
-    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
-    length = int(bits / 5.16) + 1  # log2(36) ≈ 5.17
-    return "".join(_RANDOM.choices(chars, k=length))
+    if bits <= 0:
+        raise ValueError(f"bits must be positive, got {bits}")
+    length = math.ceil(bits / _BASE36_BITS_PER_CHAR)
+    return "".join(_RANDOM.choices(_BASE36_CHARS, k=length))
 
 
 def new_timestamped_uid(bits: int = 32) -> str:
     """
-    A unique id that begins with an ISO timestamp followed by fractions of seconds and bits of
-    randomness. The advantage of this is it sorts nicely by time, while still being unique.
+    A unique id that begins with a fixed-width UTC ISO timestamp followed by 6-digit microseconds
+    and bits of randomness. Sorts lexically by creation time while remaining unique.
 
     Example: 20150912T084555Z-378465-43vtwbx
     """
-    timestamp = re.sub(r"[^\w.]", "", datetime.now(UTC).isoformat()).replace(".", "Z-")
-    return f"{timestamp}-{new_uid(bits)}"
-
-
-_NON_ALPHANUM_CHARS = re.compile(r"[^a-z0-9]+", re.IGNORECASE)
+    now = datetime.now(UTC)
+    return f"{now:%Y%m%dT%H%M%SZ}-{now.microsecond:06d}-{new_uid(bits)}"
 
 
 def clean_alphanum(string: str, max_length: int | None = None) -> str:
@@ -127,28 +144,42 @@ def clean_alphanum(string: str, max_length: int | None = None) -> str:
 
     This mapping is for readability only, and so can easily have collisions on different inputs.
     """
+    if max_length is not None and max_length < 0:
+        raise ValueError(f"max_length must be non-negative, got {max_length}")
     return _NON_ALPHANUM_CHARS.sub("_", string)[:max_length]
 
 
-def clean_alphanum_hash(string: str, max_length: int = 64, max_hash_len: int | None = None) -> str:
+def clean_alphanum_hash(
+    string: str,
+    max_length: int = _DEFAULT_CLEAN_HASH_MAX_LEN,
+    max_hash_len: int | None = None,
+) -> str:
     """
     Convert a string to a clean, readable identifier that includes the (first) alphanumeric
-    characters of the given string. Result is a string of length at most max_length,
-    unless max_length is so short that the base36 SHA1 hash won't fit.
+    characters of the given string. Result is a string of length at most `max_length`,
+    unless `max_length` is so short that the base36 SHA1 hash won't fit.
 
     Example: clean_alphanum_hash("foo")
       -> 'foo_1e6gpc3ehk0mu2jqu8cg42g009s796b'
 
     This includes a base36 SHA1 hash so collisions are unlikely.
     """
+    if max_length < 0:
+        raise ValueError(f"max_length must be non-negative, got {max_length}")
     hash_str = hash_string(string, algorithm="sha1").base36
-    if max_hash_len:
+    if max_hash_len is not None:
+        if max_hash_len <= 0:
+            raise ValueError(f"max_hash_len must be positive, got {max_hash_len}")
         hash_str = hash_str[:max_hash_len]
-    if max_length < len(hash_str) + 1:
+
+    # Reserve 1 character for the "_" separator between prefix and hash.
+    prefix_len = max_length - len(hash_str) - 1
+    if prefix_len <= 0:
         return hash_str
-    else:
-        clean_str = clean_alphanum(string, max_length=max_length - len(hash_str))
-        return f"{clean_str}_{hash_str}"
+    clean_str = clean_alphanum(string, max_length=prefix_len)
+    if not clean_str:
+        return hash_str
+    return f"{clean_str}_{hash_str}"
 
 
 def file_mtime_hash(path: str | Path) -> str:
@@ -161,29 +192,27 @@ def file_mtime_hash(path: str | Path) -> str:
       -> 'foo_txt_1725_1732233268408136030_d1rgdwjlr29083zgd96ws9wq1807mps'
 
     This is not guaranteed to be perfect like a content hash, but works for simple
-    use cases. Nanosecond precision via `st_mtime_ns` works on most platforms.
+    use cases. Uses nanosecond precision via `st_mtime_ns`.
     """
     path = Path(path)
-    name = path.name
     stat = path.stat()
-    size = stat.st_size
-    mtime = getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9))
-    key = f"{name}-{size}-{mtime}"
-    return clean_alphanum_hash(key, max_length=64)
+    key = f"{path.name}-{stat.st_size}-{stat.st_mtime_ns}"
+    return clean_alphanum_hash(key, max_length=_DEFAULT_CLEAN_HASH_MAX_LEN)
 
 
 def base36_encode(n: int) -> str:
     """
-    Base 36 encode an integer.
+    Base 36 encode a non-negative integer.
     """
-    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    if n < 0:
+        raise ValueError(f"base36_encode requires a non-negative integer, got {n}")
     if n == 0:
         return "0"
-    encoded = ""
+    digits: list[str] = []
     while n > 0:
-        n, remainder = divmod(n, 36)
-        encoded = chars[remainder] + encoded
-    return encoded
+        n, remainder = divmod(n, _BASE36_RADIX)
+        digits.append(_BASE36_CHARS[remainder])
+    return "".join(reversed(digits))
 
 
 HashAlgorithm = Literal["sha1", "sha256", "sha384", "sha512", "md5", "blake2b", "blake2s"]
@@ -194,17 +223,17 @@ HashAlgorithm = Literal["sha1", "sha256", "sha384", "sha512", "md5", "blake2b", 
 class Hash:
     """
     A simple, flexible hash format. Includes the algorithm used to compute it and
-    can convert to hex or base36 format or a prefixed format that includes the
+    can convert to hex, base64, base36, or a prefixed format that includes the
     algorithm name.
 
     Base 36 format is good for short, friendly identifiers. Length of a SHA1 hash
-    in base36 is ~32 chars.
+    in base36 is up to 31 chars.
 
     Examples:
       hash_string("foo").value
-      -> b'\n\n\x9f*gr\x94%W\xabSU\xd7j\xf4B\xf8\xf6^\x01'
+      -> b'\\x0b\\xee\\xc7\\xb5\\xea?\\x0f\\xdb\\xc9]\\r\\xd4\\x7f<[\\xc2u\\xda\\x8a3'
       hash_string("foo").base64
-      -> 'CgqfKmdylCVXq1NV12r0Qvj2XgE='
+      -> 'C+7Hteo/D9vJXQ3UfzxbwnXaijM='
       hash_string("foo").base36
       -> '1e6gpc3ehk0mu2jqu8cg42g009s796b'
     """
@@ -234,27 +263,26 @@ def hash_string(string: str, algorithm: HashAlgorithm | str = "sha1") -> Hash:
     Flexible hash of a string.
     """
     hasher = hashlib.new(algorithm)
-    hasher.update(string.encode("utf8"))
-    return Hash(algorithm, hasher.digest())
+    hasher.update(string.encode("utf-8"))
+    return Hash(hasher.name, hasher.digest())
 
 
 def hash_file(file_path: str | Path, algorithm: HashAlgorithm | str = "sha1") -> Hash:
     """
     Hash the content of a file.
     """
-    hasher = hashlib.new(algorithm)
     file_path = Path(file_path)
     with file_path.open("rb") as file:
-        while chunk := file.read(8192):
-            hasher.update(chunk)
-    return Hash(algorithm, hasher.digest())
+        hasher = hashlib.file_digest(file, algorithm)
+    return Hash(hasher.name, hasher.digest())
 
 
-#
-# ---- Abbreviations and formatting ----
+# Abbreviations and formatting
 
 
-def abbrev_str(string: str, max_len: int | None = 80, indicator: str = "…") -> str:
+def abbrev_str(
+    string: str, max_len: int | None = _DEFAULT_ABBREV_MAX_LEN, indicator: str = "…"
+) -> str:
     """
     Abbreviate a string, adding an indicator like an ellipsis if required. Set `max_len` to
     None or 0 not to truncate items.
@@ -262,32 +290,37 @@ def abbrev_str(string: str, max_len: int | None = 80, indicator: str = "…") ->
     Note this function predates `textwrap.shorten()`, which is now in the standard library.
     You may want to use that instead.
     """
+    if max_len is not None and max_len < 0:
+        raise ValueError(f"max_len must be non-negative, got {max_len}")
     if not string or not max_len or len(string) <= max_len:
         return string
-    elif max_len <= len(indicator):
+    if max_len <= len(indicator):
         return string[:max_len]
-    else:
-        return string[: max_len - len(indicator)] + indicator
+    return string[: max_len - len(indicator)] + indicator
 
 
 def abbrev_list(
-    items: list[Any],
-    max_items: int = 10,
-    item_max_len: int | None = 40,
+    items: Sequence[Any],
+    max_items: int = _DEFAULT_ABBREV_LIST_MAX_ITEMS,
+    item_max_len: int | None = _DEFAULT_ABBREV_ITEM_MAX_LEN,
     joiner: str = ", ",
     indicator: str = "…",
 ) -> str:
     """
-    Abbreviate a list, truncating each element and adding an indicator at the end if the
-    whole list was truncated. Set `item_max_len` to None or 0 not to truncate items.
+    Abbreviate a sequence, truncating each element and adding an indicator at the end if the
+    whole sequence was truncated. Set `item_max_len` to None or 0 not to truncate items.
     """
+    if max_items < 0:
+        raise ValueError(f"max_items must be non-negative, got {max_items}")
     if not items:
         return str(items)
-    else:
-        shortened = [abbrev_str(str(item), max_len=item_max_len) for item in items[:max_items]]
-        if len(items) > max_items:
-            shortened.append(indicator)
-        return joiner.join(shortened)
+    shortened = [
+        abbrev_str(str(item), max_len=item_max_len, indicator=indicator)
+        for item in items[:max_items]
+    ]
+    if len(items) > max_items:
+        shortened.append(indicator)
+    return joiner.join(shortened)
 
 
 def single_line(text: str) -> str:
@@ -300,9 +333,10 @@ def single_line(text: str) -> str:
 def is_quotable(s: str) -> bool:
     """
     Does this string need to be quoted? Same as the logic used by `shlex.quote()`
-    but with the addition of ~ since this character isn't generally needed to be quoted.
+    (including quoting empty strings) with the addition of `~`, which generally
+    does not need quoting for display.
     """
-    return bool(re.compile(r"[^\w@%+=:,./~-]").search(s))
+    return not s or bool(_QUOTABLE_RE.search(s))
 
 
 def quote_if_needed(
@@ -312,7 +346,7 @@ def quote_if_needed(
     is_quotable: Callable[[str], bool] = is_quotable,
 ) -> str:
     """
-    A friendly way to format a Path or string for display, adding quotes only
+    A friendly way to format a `Path` or string for display, adding quotes only
     if needed for clarity. Intended for brevity and readability, not as a
     parsable format.
 
@@ -328,7 +362,7 @@ def quote_if_needed(
     print(quote_if_needed(None)) -> None
     print(quote_if_needed(Path("file.txt"))) -> file.txt
     print(quote_if_needed(Path("my file.txt"))) -> 'my file.txt'
-    print(quote_if_needed("~/my/path/file.txt")) -> '~/my/path/file.txt'
+    print(quote_if_needed("~/my/path/file.txt")) -> ~/my/path/file.txt
     ```
 
     For true shell compatibility, use `shlex.quote()` instead. But note
@@ -340,61 +374,60 @@ def quote_if_needed(
 
     Can pass in `to_str` and `quote` functions to customize this behavior.
     """
-    if not arg:
-        return quote(arg)
-    if not isinstance(arg, str) and not isinstance(arg, Path):
+    if not isinstance(arg, (str, Path)):
         return to_str(arg)
 
-    if isinstance(arg, Path):
-        arg = str(arg)  # Treat Paths like strings for display.
-    if is_quotable(arg):
-        return quote(arg)
-    else:
-        return to_str(arg)
+    text = str(arg) if isinstance(arg, Path) else arg
+    if is_quotable(text):
+        return quote(text)
+    return to_str(text)
 
 
 def is_truthy(value: Any, strict: bool = True) -> bool:
     """
     True for all common string and non-string values for true. Useful for parsing
-    string values or command line arguments. (distutils.util.strtobool was similar
+    string values or command line arguments. (`distutils.util.strtobool` was similar
     but is deprecated and only handled strings.)
 
     Strings:
-      True values: "true", "1", "yes", "on", "y" (stripped, case insensitive)
-      False values: "false", "0", "no", "off", "n", "" (stripped, case insensitive)
-    Sized values (lists, tuples, sets, dicts): Anything with a length > 0 is True
-    Numbers: Anything != 0 is True
+      True values: `"true"`, `"1"`, `"yes"`, `"on"`, `"y"` (stripped, case insensitive)
+      False values: `"false"`, `"0"`, `"no"`, `"off"`, `"n"`, `""` (stripped, case insensitive)
+    Sized values (lists, tuples, sets, dicts; excluding `bytes`/`bytearray`): `len(value) > 0`
+    Numbers (`numbers.Number`): Anything `!= 0` is True
     Booleans: Same as input
 
-    If strict is True, raises ValueError for anything else.
-    If strict is False, defaults to bool().
+    If `strict` is True, raises `ValueError` for anything else.
+    If `strict` is False, defaults to `bool()`.
     """
-    truthy_values = {"true", "1", "yes", "on", "y"}
-    falsy_values = {"false", "0", "no", "off", "n", ""}
-
     if value is None:
         return False
-    elif isinstance(value, str):
-        value = value.strip().lower()
-        if value in truthy_values:
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _TRUTHY_STRINGS:
             return True
-        elif value in falsy_values:
+        if normalized in _FALSY_STRINGS:
             return False
     elif isinstance(value, bool):
         return value
-    elif isinstance(value, (int, float)):
-        return value != 0
-    elif isinstance(value, Sized):
+    elif isinstance(value, numbers.Number):
+        return bool(value)
+    elif isinstance(value, Sized) and not isinstance(value, (bytes, bytearray)):
         return len(value) > 0
 
     if strict:
-        raise ValueError(f"Could not convert type {type(value)} to boolean: {repr(value)}")
+        raise ValueError(f"Could not convert type {type(value)} to boolean: {value!r}")
 
     return bool(value)
 
 
-#
-# ---- File operations ----
+# File operations
+
+
+def _validate_suffix(suffix: str, param_name: str, *, allow_empty: bool = False) -> None:
+    if not allow_empty and not suffix:
+        raise ValueError(f"Empty {param_name}")
+    if "/" in suffix or "\\" in suffix or "\x00" in suffix:
+        raise ValueError(f"Invalid {param_name} (must not contain path separators): {suffix!r}")
 
 
 def _expand_backup_suffix(backup_suffix: str) -> str:
@@ -405,82 +438,107 @@ def _expand_backup_suffix(backup_suffix: str) -> str:
     )
 
 
-# Clear the target of the backup in case it already exists.
-# Note this isn't perfectly atomic, if another thread does a backup
-# to an identical backup directory but this would be very rare.
 def _prepare_for_backup(path: Path, backup_suffix: str) -> Path:
-    if not backup_suffix:
-        raise ValueError("No backup_suffix")
-
+    _validate_suffix(backup_suffix, "backup_suffix")
     backup_path = path.with_name(path.name + _expand_backup_suffix(backup_suffix))
-
-    if backup_path.is_symlink():
-        backup_path.unlink()
-    elif backup_path.is_dir():
-        shutil.rmtree(backup_path)
-
+    # Clear any existing file, symlink, or directory at backup_path before moving into it.
+    if os.path.lexists(backup_path):
+        rmtree_or_file(backup_path)
     return backup_path
 
 
-def move_to_backup(path: str | Path, backup_suffix: str = DEFAULT_BACKUP_SUFFIX):
+def move_to_backup(
+    path: str | Path, backup_suffix: str | None = DEFAULT_BACKUP_SUFFIX
+) -> Path | None:
     """
-    Move the given file or directory to the same name, with a backup suffix.
-    If the path doesn't exist, do nothing.
+    Move the given file, symlink, or directory to the same name with a backup suffix,
+    returning the created backup `Path` (or `None` if nothing was moved).
+    If `path` doesn't exist or `backup_suffix` is `None`, do nothing.
 
-    If backup_suffix not supplied, move it to the extension "{timestamp}.bak".
-    In backup_suffix, the string "{timestamp}", if present, will be replaced
-    by a new_timestamped_uid(), allowing infinite numbers of timestamped backups.
-    If backup_suffix is supplied and is None, don't do anything.
+    If `backup_suffix` is not supplied, move it to the extension `"{timestamp}.bak"`.
+    In `backup_suffix`, the string `"{timestamp}"`, if present, is replaced by a
+    `new_timestamped_uid()`, allowing unbounded timestamped backups.
 
     Important:
-    Without "{timestamp}", earlier backup files and directories, if they exist,
+    Without `"{timestamp}"`, earlier backup files and directories, if they exist,
     will be clobbered!
     """
+    if backup_suffix is None:
+        return None
     path = Path(path)
-    if not path.exists():
-        return
+    if not os.path.lexists(path):
+        return None
 
     backup_path = _prepare_for_backup(path, backup_suffix)
     try:
         path.replace(backup_path)
     except FileNotFoundError:
-        pass
+        return None
+    return backup_path
 
 
-def copy_to_backup(path: str | Path, backup_suffix: str = DEFAULT_BACKUP_SUFFIX):
+def copy_to_backup(
+    path: str | Path, backup_suffix: str | None = DEFAULT_BACKUP_SUFFIX
+) -> Path | None:
     """
-    Same as `move_to_backup()` but only copies. If the path doesn't exist, do nothing.
+    Same as `move_to_backup()` but copies atomically instead of moving, preserving any
+    existing backup if the copy fails. Returns the created backup `Path` or `None`.
     """
+    if backup_suffix is None:
+        return None
     path = Path(path)
-    if not path.exists():
-        return
-    backup_path = _prepare_for_backup(path, backup_suffix)
-    if path.is_dir():
-        copytree_atomic(path, backup_path)
-    else:
-        copyfile_atomic(path, backup_path)
+    if not os.path.lexists(path):
+        return None
+
+    _validate_suffix(backup_suffix, "backup_suffix")
+    backup_path = path.with_name(path.name + _expand_backup_suffix(backup_suffix))
+    copytree_atomic(path, backup_path, symlinks=True, force=True)
+    return backup_path
 
 
 def move_file(
-    src_path: Path,
-    dest_path: Path,
+    src_path: str | Path,
+    dest_path: str | Path,
     keep_backup: bool = True,
     backup_suffix: str = DEFAULT_BACKUP_SUFFIX,
-):
+) -> None:
     """
-    Move file, handling parent directory creation and optionally keeping a backup
-    if the destination file already exists, using `move_to_backup()`.
+    Move a file, symlink, or directory to `dest_path`, creating parent directories as needed
+    and optionally keeping a backup of an existing destination via `move_to_backup()`.
+
+    Validates that `src_path` exists before displacing `dest_path`. Same-filesystem moves use
+    atomic `os.replace()`; cross-device moves (`EXDEV`) stage atomically in the destination
+    directory before removing `src_path`.
     """
-    if not keep_backup and dest_path.exists():
-        raise FileExistsError(f"Destination file already exists: {quote_if_needed(str(dest_path))}")
-    if keep_backup and dest_path.exists():
-        move_to_backup(str(dest_path), backup_suffix=backup_suffix)
+    src_path = Path(src_path)
+    dest_path = Path(dest_path)
+
+    if not os.path.lexists(src_path):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(src_path))
+
+    # No-op when source and destination refer to the exact same directory entry.
+    if (
+        os.path.lexists(dest_path)
+        and src_path.parent.resolve() == dest_path.parent.resolve()
+        and src_path.name == dest_path.name
+    ):
+        return
+
+    dest_exists = os.path.lexists(dest_path)
+    if not keep_backup and dest_exists:
+        raise FileExistsError(f"Destination file already exists: {quote_if_needed(dest_path)}")
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(src_path, dest_path)
+    if keep_backup and dest_exists:
+        move_to_backup(dest_path, backup_suffix=backup_suffix)
 
-    # TODO: If we created a backup, compare file contents and remove the backup if it's
-    # identical, to avoid clutter.
+    try:
+        os.replace(src_path, dest_path)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        copytree_atomic(src_path, dest_path, symlinks=True, force=True)
+        rmtree_or_file(src_path)
 
 
 def make_parent_dirs(path: str | Path, mode: int = 0o777) -> Path:
@@ -488,9 +546,7 @@ def make_parent_dirs(path: str | Path, mode: int = 0o777) -> Path:
     Ensure parent directories of a file are created as needed.
     """
     path = Path(path)
-    parent = path.parent
-    if parent:
-        parent.mkdir(mode=mode, parents=True, exist_ok=True)
+    path.parent.mkdir(mode=mode, parents=True, exist_ok=True)
     return path
 
 
@@ -503,20 +559,22 @@ def atomic_output_file(
     force: bool = False,
 ) -> Generator[Path, None, None]:
     """
-    A context manager for convenience in writing a file or directory in an atomic way.
-    Set up a temporary name, then rename it after the operation is done, optionally making
-    a backup of the previous file or directory, if present.
+    A context manager for convenience in writing a file, symlink, or directory atomically.
+    Stages output at a sibling temporary path in the destination directory, then atomically
+    replaces `dest_path` after the context exits cleanly, optionally backing up any prior
+    target first.
 
     An incomplete file will never appear in its final location, and multiple simultaneous
-    operations will never yield corrupt output in the final location.
+    operations will never yield corrupt output in the final location. If an exception is
+    raised inside the `with` block, the partial staging file is left in place for debugging
+    and `dest_path` is untouched.
 
-    With `backup_suffix`, the target file or directory will be moved to an alternate
-    location before any file is put in its place. You can keep just one backup, or
-    infinitely many by putting the special string '{timestamp}' into the `backup_suffix`
-    parameter.
+    With `backup_suffix`, the prior target is moved to a backup path before the new file is
+    installed. Include `"{timestamp}"` in `backup_suffix` to keep unbounded timestamped
+    backups instead of overwriting a single backup file.
 
-    Enable `force` to force the destructive corner case of overwriting an existing
-    file or directory with no backup.
+    Enable `force` to allow replacing an existing directory (or replacing an existing file
+    with a directory) without a backup.
 
     Example usage:
     ```
@@ -527,43 +585,73 @@ def atomic_output_file(
 
     Additional notes:
 
-    With `backup_suffix`, the output file may be absent *very* briefly
-    since the old copy needs to be moved before the new one is moved into place.
-    Without `backup_suffix`, the target is replaced on the filesystem directly so
-    will always exist.
-
-    While the above code is fine for most situations, as with any file writes,
-    for guaranteed durability (i.e. never losing data even with a crash) the client
-    should call `f.flush()` and `os.fsync(f.fileno())` on the open file object before
-    closing it.
+    - **Visibility gap**: With `backup_suffix`, or when `force=True` replaces an existing
+      directory, `dest_path` is briefly absent while the old target is moved or removed
+      before the new one is renamed into place. For file-over-file replacement without
+      `backup_suffix`, the target is replaced directly via `Path.replace()`.
+    - **Permissions**: Staged files inherit the process umask unless the caller sets
+      permissions on `temp_target` before exiting the context.
+    - **Crash durability**: This guarantees atomic visibility, not power-loss durability.
+      For crash durability, call `f.flush()` and `os.fsync(f.fileno())` before closing.
     """
     dest_path = Path(dest_path)
     if dest_path == Path(os.devnull):
-        # Handle the (probably rare) case of writing to /dev/null.
         yield dest_path
-    else:
-        tmp_path = dest_path.with_name(dest_path.name + new_uid() + tmp_suffix)
-        if make_parents:
-            make_parent_dirs(tmp_path)
+        return
 
-        yield tmp_path
+    if dest_path.name in ("", ".", ".."):
+        raise ValueError(f"Invalid destination path: {quote_if_needed(dest_path)}")
+    _validate_suffix(tmp_suffix, "tmp_suffix", allow_empty=True)
 
-        # Note this is not in a finally block, so that result won't be renamed to final location
-        # in case of abnormal exit.
-        if not os.path.exists(tmp_path):
-            raise OSError(
-                f"Failure in writing file: {quote_if_needed(dest_path)}: target file missing: {quote_if_needed(tmp_path)}"
-            )
+    tmp_path = dest_path.with_name(dest_path.name + new_uid() + tmp_suffix)
+    if make_parents:
+        make_parent_dirs(tmp_path)
+
+    yield tmp_path
+
+    # Not in a finally block so an exception inside the caller's `with` block does not
+    # commit partial output and leaves tmp_path intact for inspection.
+    if not os.path.lexists(tmp_path):
+        raise OSError(
+            f"Failure in writing file: {quote_if_needed(dest_path)}: "
+            f"target file missing: {quote_if_needed(tmp_path)}"
+        )
+
+    try:
         if backup_suffix:
             move_to_backup(dest_path, backup_suffix=backup_suffix)
-        if os.path.isdir(dest_path):
+
+        dest_is_dir = dest_path.is_dir() and not dest_path.is_symlink()
+        tmp_is_dir = tmp_path.is_dir() and not tmp_path.is_symlink()
+
+        if dest_is_dir:
             if force:
-                # If the target already exists, and is a directory, it has to be removed.
                 shutil.rmtree(dest_path)
             else:
                 raise FileExistsError(f"Destination is a directory: {quote_if_needed(dest_path)}")
+        elif tmp_is_dir and os.path.lexists(dest_path):
+            if force:
+                os.unlink(dest_path)
+            else:
+                raise FileExistsError(
+                    f"Destination exists and is not a directory: {quote_if_needed(dest_path)}"
+                )
 
         tmp_path.replace(dest_path)
+    except BaseException:
+        # Clean up staged temp output if commit itself failed.
+        rmtree_or_file(tmp_path, ignore_errors=True)
+        raise
+
+
+def _open_for_mode(path: Path, file_mode: str, mode: int, encoding: str | None = None) -> Any:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, mode)
+    try:
+        return os.fdopen(fd, file_mode, encoding=encoding)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def atomic_write_text(
@@ -572,15 +660,24 @@ def atomic_write_text(
     make_parents: bool = False,
     backup_suffix: str | None = None,
     encoding: str = "utf-8",
+    mode: int | None = None,
 ) -> None:
     """
     Atomically write a string to a file, so a partial or corrupt file never appears
     at `dest_path`. Convenience wrapper around `atomic_output_file()`.
+
+    If `mode` is provided (e.g. `0o600`), creates the staged file with that mode
+    and enforces it with `os.chmod()` before publishing.
     """
     with atomic_output_file(
         dest_path, make_parents=make_parents, backup_suffix=backup_suffix
     ) as tmp_path:
-        tmp_path.write_text(text, encoding=encoding)
+        if mode is not None and tmp_path != Path(os.devnull):
+            with _open_for_mode(tmp_path, "w", mode, encoding=encoding) as f:
+                f.write(text)
+            os.chmod(tmp_path, mode)
+        else:
+            tmp_path.write_text(text, encoding=encoding)
 
 
 def atomic_write_bytes(
@@ -588,15 +685,24 @@ def atomic_write_bytes(
     data: bytes,
     make_parents: bool = False,
     backup_suffix: str | None = None,
+    mode: int | None = None,
 ) -> None:
     """
     Atomically write bytes to a file, so a partial or corrupt file never appears
     at `dest_path`. Convenience wrapper around `atomic_output_file()`.
+
+    If `mode` is provided (e.g. `0o600`), creates the staged file with that mode
+    and enforces it with `os.chmod()` before publishing.
     """
     with atomic_output_file(
         dest_path, make_parents=make_parents, backup_suffix=backup_suffix
     ) as tmp_path:
-        tmp_path.write_bytes(data)
+        if mode is not None and tmp_path != Path(os.devnull):
+            with _open_for_mode(tmp_path, "wb", mode) as f:
+                f.write(data)
+            os.chmod(tmp_path, mode)
+        else:
+            tmp_path.write_bytes(data)
 
 
 @contextmanager
@@ -608,8 +714,11 @@ def temp_output_file(
     always_clean: bool = False,
 ) -> Generator[tuple[int, Path], None, None]:
     """
-    A context manager for convenience in creating a temporary file,
-    which is deleted when exiting the context.
+    A context manager for creating a temporary file deleted on normal exit.
+
+    The returned OS file descriptor is always closed on exit (even on exception).
+    By default (`always_clean=False`), the file itself is retained on exception for
+    debugging; pass `always_clean=True` to delete it unconditionally.
 
     Usage:
       with temp_output_file() as (fd, path):
@@ -620,25 +729,20 @@ def temp_output_file(
 
     fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=str(dir) if dir else None)
     result = (fd, Path(path))
+    exited_cleanly = False
 
-    def clean():
+    try:
+        yield result
+        exited_cleanly = True
+    finally:
+        # Always close fd so exceptions don't leak OS file descriptors; swallow OSError
+        # if the caller already closed fd.
         try:
             os.close(fd)
         except OSError:
             pass
-        try:
+        if exited_cleanly or always_clean:
             rmtree_or_file(result[1], ignore_errors=True)
-        except OSError:
-            pass
-
-    if always_clean:
-        try:
-            yield result
-        finally:
-            clean()
-    else:
-        yield result
-        clean()
 
 
 @contextmanager
@@ -650,8 +754,10 @@ def temp_output_dir(
     always_clean: bool = False,
 ) -> Generator[Path, None, None]:
     """
-    A context manager for convenience in creating a temporary directory,
-    which is deleted when exiting the context.
+    A context manager for creating a temporary directory deleted on normal exit.
+
+    By default (`always_clean=False`), the directory is retained on exception for
+    debugging; pass `always_clean=True` to delete it unconditionally.
 
     Usage:
       with temp_output_dir() as dirname:
@@ -662,21 +768,14 @@ def temp_output_dir(
 
     path = tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=str(dir) if dir else None)
     result = Path(path)
+    exited_cleanly = False
 
-    def clean():
-        try:
-            rmtree_or_file(result, ignore_errors=True)
-        except OSError:
-            pass
-
-    if always_clean:
-        try:
-            yield result
-        finally:
-            clean()
-    else:
+    try:
         yield result
-        clean()
+        exited_cleanly = True
+    finally:
+        if exited_cleanly or always_clean:
+            rmtree_or_file(result, ignore_errors=True)
 
 
 def copyfile_atomic(
@@ -684,18 +783,19 @@ def copyfile_atomic(
     dest_path: str | Path,
     make_parents: bool = False,
     backup_suffix: str | None = None,
-):
+    force: bool = False,
+) -> None:
     """
-    Copy file on local filesystem in an atomic way, so partial copies never exist. Preserves timestamps.
+    Copy a file on the local filesystem atomically so partial copies never appear at `dest_path`.
+    Preserves permission bits and nanosecond access/modification timestamps via `shutil.copystat()`.
     """
     source_path = Path(source_path)
     dest_path = Path(dest_path)
     with atomic_output_file(
-        dest_path, make_parents=make_parents, backup_suffix=backup_suffix
+        dest_path, make_parents=make_parents, backup_suffix=backup_suffix, force=force
     ) as tmp_path:
-        shutil.copyfile(str(source_path), str(tmp_path))
-        mtime = source_path.stat().st_mtime
-        os.utime(tmp_path, (mtime, mtime))
+        shutil.copyfile(source_path, tmp_path)
+        shutil.copystat(source_path, tmp_path)
 
 
 def copytree_atomic(
@@ -704,55 +804,70 @@ def copytree_atomic(
     make_parents: bool = False,
     backup_suffix: str | None = None,
     symlinks: bool = False,
-):
+    force: bool = False,
+) -> None:
     """
-    Copy a file or directory recursively, and atomically, renaming file or top-level dir when done.
-    Unlike shutil.copytree, this will not fail on a file.
+    Copy a file, symlink, or directory recursively and atomically, renaming the file or
+    top-level directory into place when complete. Unlike `shutil.copytree`, this works on
+    files and symlinks as well as directories.
     """
     source_path = Path(source_path)
     dest_path = Path(dest_path)
-    if source_path.is_dir():
+    if symlinks and source_path.is_symlink():
         with atomic_output_file(
-            dest_path, make_parents=make_parents, backup_suffix=backup_suffix
+            dest_path, make_parents=make_parents, backup_suffix=backup_suffix, force=force
         ) as tmp_path:
-            shutil.copytree(str(source_path), str(tmp_path), symlinks=symlinks)
+            os.symlink(os.readlink(source_path), tmp_path)
+    elif source_path.is_dir():
+        with atomic_output_file(
+            dest_path, make_parents=make_parents, backup_suffix=backup_suffix, force=force
+        ) as tmp_path:
+            shutil.copytree(source_path, tmp_path, symlinks=symlinks)
     else:
         copyfile_atomic(
-            source_path, dest_path, make_parents=make_parents, backup_suffix=backup_suffix
+            source_path,
+            dest_path,
+            make_parents=make_parents,
+            backup_suffix=backup_suffix,
+            force=force,
         )
 
 
-def rmtree_or_file(path: str | Path, ignore_errors: bool = False):
+def rmtree_or_file(path: str | Path, ignore_errors: bool = False) -> None:
     """
-    rmtree fails on files or symlinks. This removes the target, whatever it is.
+    Remove a file, symlink (including broken symlinks), or directory tree.
+    Unlike `shutil.rmtree`, this works on files and symlinks as well as directories.
     """
-    # TODO: Could add an rsync-based delete, as in
-    # https://github.com/vivlabs/instaclone/blob/master/instaclone/instaclone.py#L127-L143
-    if ignore_errors and not os.path.exists(path):
+    if ignore_errors and not os.path.lexists(path):
         return
     if os.path.isdir(path) and not os.path.islink(path):
         shutil.rmtree(path, ignore_errors=ignore_errors)
     else:
-        os.unlink(path)
+        try:
+            os.unlink(path)
+        except OSError:
+            if not ignore_errors:
+                raise
 
 
-def chmod_native(path: str | Path, mode_expression: str, recursive: bool = False):
+def chmod_native(path: str | Path, mode_expression: str, recursive: bool = False) -> None:
     """
-    This is ugly and will only work on POSIX, but the built-in Python os.chmod support
-    is very minimal, and neither supports fast recursive chmod nor "+X" type expressions,
-    both of which are slow for large trees. So just shell out.
+    Invoke native POSIX `chmod` for fast recursive changes and symbolic expressions such as `+X`.
+    Raises `NotImplementedError` on non-POSIX platforms.
     """
+    if os.name != "posix":
+        raise NotImplementedError("chmod_native is only supported on POSIX platforms")
     path = Path(path)
     popenargs = ["chmod"]
     if recursive:
         popenargs.append("-R")
-    popenargs.append(mode_expression)
-    popenargs.append(str(path))
+    # Terminate option parsing so leading-dash mode expressions (e.g. "-x") or filenames
+    # cannot be interpreted as CLI flags.
+    popenargs.extend(["--", mode_expression, str(path)])
     subprocess.check_call(popenargs)
 
 
-#
-# ---- Strings ----
+# Strings
 
 
 def lenb(s: str, encoding: str = "utf-8") -> int:

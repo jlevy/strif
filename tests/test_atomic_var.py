@@ -69,6 +69,56 @@ def test_value_is_immutable():
 
     assert value_is_immutable(Frozen(1))
     assert not value_is_immutable(Mutable(1))
+    assert not value_is_immutable(([1],))
+
+
+def test_atomic_var_dynamic_immutability():
+    # Matches the lazy initialization pattern documented on AtomicVar.
+    lazy_var: AtomicVar[list[str] | None] = AtomicVar(None)
+    assert lazy_var.is_immutable
+    lazy_var.set(["a"])
+    assert not lazy_var.is_immutable
+    with lazy_var.updates() as items:
+        assert items is not None
+        items.append("b")
+    assert lazy_var.value == ["a", "b"]
+
+
+def test_atomic_var_locked_str_and_repr():
+    class Pair:
+        def __init__(self) -> None:
+            self.a: int = 0
+            self.b: int = 0
+
+        def __str__(self) -> str:
+            return f"({self.a},{self.b})"
+
+    var = AtomicVar(Pair())
+    stop = threading.Event()
+    torn: list[str] = []
+
+    def writer() -> None:
+        for i in range(500):
+            with var.updates() as p:
+                p.a = i
+                p.b = -i
+        stop.set()
+
+    def reader() -> None:
+        while not stop.is_set():
+            s = str(var)
+            a_str, b_str = s.strip("()").split(",")
+            if int(a_str) + int(b_str) != 0:
+                torn.append(s)
+
+    wt = threading.Thread(target=writer)
+    rt = threading.Thread(target=reader)
+    wt.start()
+    rt.start()
+    wt.join(timeout=10)
+    rt.join(timeout=10)
+    assert not wt.is_alive() and not rt.is_alive()
+    assert torn == []
 
 
 def test_atomic_var_concurrent_updates():
