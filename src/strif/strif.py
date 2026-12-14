@@ -894,34 +894,42 @@ def lenb(s: str, encoding: str = "utf-8") -> int:
 
 
 def ensure_str(
-    s: str | bytes | bytearray,
+    s: str | bytes | bytearray | memoryview,
     encoding: str = "utf-8",
     errors: str = "strict",
 ) -> str:
     """
-    Ensure the input is a str. Decodes bytes or bytearray using the specified encoding;
-    returns str as-is. Raises TypeError for other types.
+    Ensure the input is a `str`. Decodes `bytes`, `bytearray`, or `memoryview` using
+    `encoding` and `errors`; returns an existing `str` unchanged without re-encoding.
+    Raises `TypeError` for unsupported types.
     """
     if isinstance(s, str):
         return s
-    if isinstance(s, (bytes, bytearray)):  # pyright: ignore[reportUnnecessaryIsInstance]
+    if isinstance(s, (bytes, bytearray)):
         return s.decode(encoding, errors)
-    raise TypeError(f"Expected str or bytes-like object, got {type(s).__name__}")
+    if isinstance(s, memoryview):  # pyright: ignore[reportUnnecessaryIsInstance] # Runtime guard for untyped callers.
+        return s.tobytes().decode(encoding, errors)
+    raise TypeError(  # pyright: ignore[reportUnreachable] # Runtime guard for untyped callers.
+        f"Expected str, bytes, bytearray, or memoryview, got {type(s).__name__}"
+    )
 
 
 def ensure_bytes(
-    s: str | bytes | bytearray,
+    s: str | bytes | bytearray | memoryview,
     encoding: str = "utf-8",
     errors: str = "strict",
 ) -> bytes:
     """
-    Ensure the input is bytes. Encodes str using the specified encoding;
-    converts bytearray to bytes, and returns bytes as-is. Raises TypeError for other types.
+    Ensure the input is immutable `bytes`. Encodes `str` using `encoding` and `errors`,
+    copies `bytearray` or `memoryview` to `bytes`, and returns an existing `bytes` object
+    unchanged without re-encoding. Raises `TypeError` for unsupported types.
     """
     if isinstance(s, bytes):
         return s
-    if isinstance(s, bytearray):
+    if isinstance(s, (bytearray, memoryview)):
         return bytes(s)
-    if isinstance(s, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+    if isinstance(s, str):  # pyright: ignore[reportUnnecessaryIsInstance] # Runtime guard for untyped callers.
         return s.encode(encoding, errors)
-    raise TypeError(f"Expected str or bytes-like object, got {type(s).__name__}")
+    raise TypeError(  # pyright: ignore[reportUnreachable] # Runtime guard for untyped callers.
+        f"Expected str, bytes, bytearray, or memoryview, got {type(s).__name__}"
+    )

@@ -85,75 +85,63 @@ def test_lenb():
 
 
 def test_ensure_str():
-    # Str inputs
     assert ensure_str("hello") == "hello"
     assert ensure_str("") == ""
-    assert ensure_str("café") == "café"
-
-    # Bytes inputs
     assert ensure_str(b"hello") == "hello"
     assert ensure_str(b"") == ""
     assert ensure_str("café".encode()) == "café"
     assert ensure_str(bytearray(b"hello")) == "hello"
-
-    # Idempotence
+    assert ensure_str(memoryview(b"hello")) == "hello"
+    # Non-contiguous strided memoryview must decode without BufferError.
+    assert ensure_str(memoryview(b"h_e_l_l_o")[::2]) == "hello"
     assert ensure_str(ensure_str(b"hello")) == "hello"
-    assert ensure_str(ensure_str("hello")) == "hello"
-
-    # Alternative encodings
     assert ensure_str("café".encode("latin-1"), encoding="latin-1") == "café"
 
-    # Errors parameter
     invalid_utf8 = b"\xff\xfe"
     with pytest.raises(UnicodeDecodeError):
-        ensure_str(invalid_utf8, errors="strict")
-    assert "\ufffd" in ensure_str(invalid_utf8, errors="replace")
+        ensure_str(invalid_utf8)
+    assert ensure_str(invalid_utf8, errors="replace") == "\ufffd\ufffd"
     assert ensure_str(invalid_utf8, errors="ignore") == ""
 
-    # Reject invalid/empty encoding or error handlers
     with pytest.raises(LookupError):
         ensure_str(b"hello", encoding="")
     with pytest.raises(LookupError):
         ensure_str(invalid_utf8, errors="")
 
-    # Invalid types
-    with pytest.raises(TypeError, match="Expected str or bytes-like object"):
-        ensure_str(cast(Any, 123))
-    with pytest.raises(TypeError, match="Expected str or bytes-like object"):
-        ensure_str(cast(Any, None))
+    for bad in (123, None, Path("foo")):
+        with pytest.raises(TypeError, match="Expected str, bytes, bytearray, or memoryview"):
+            ensure_str(cast(Any, bad))
 
 
 def test_ensure_bytes():
-    # Bytes inputs
     assert ensure_bytes(b"hello") == b"hello"
     assert ensure_bytes(b"") == b""
-    assert ensure_bytes(bytearray(b"hello")) == b"hello"
-
-    # Str inputs
     assert ensure_bytes("hello") == b"hello"
     assert ensure_bytes("") == b""
     assert ensure_bytes("café") == "café".encode()
-
-    # Idempotence
     assert ensure_bytes(ensure_bytes("hello")) == b"hello"
-    assert ensure_bytes(ensure_bytes(b"hello")) == b"hello"
-
-    # Alternative encodings
     assert ensure_bytes("café", encoding="latin-1") == "café".encode("latin-1")
 
-    # Errors parameter
+    # Mutable buffers must be copied into immutable bytes.
+    ba = bytearray(b"hello")
+    from_ba = ensure_bytes(ba)
+    assert type(from_ba) is bytes and from_ba == b"hello"
+    ba[0] = ord("H")
+    assert from_ba == b"hello"
+
+    mv_res = ensure_bytes(memoryview(b"h_i")[::2])
+    assert type(mv_res) is bytes and mv_res == b"hi"
+
     with pytest.raises(UnicodeEncodeError):
-        ensure_bytes("testé ☕", encoding="ascii", errors="strict")
+        ensure_bytes("testé ☕", encoding="ascii")
+    assert ensure_bytes("testé ☕", encoding="ascii", errors="replace") == b"test? ?"
     assert ensure_bytes("testé ☕", encoding="ascii", errors="ignore") == b"test "
 
-    # Reject invalid/empty encoding or error handlers
     with pytest.raises(LookupError):
         ensure_bytes("hello", encoding="")
     with pytest.raises(LookupError):
         ensure_bytes("testé ☕", encoding="ascii", errors="")
 
-    # Invalid types
-    with pytest.raises(TypeError, match="Expected str or bytes-like object"):
-        ensure_bytes(cast(Any, 123))
-    with pytest.raises(TypeError, match="Expected str or bytes-like object"):
-        ensure_bytes(cast(Any, None))
+    for bad in (123, None, Path("foo")):
+        with pytest.raises(TypeError, match="Expected str, bytes, bytearray, or memoryview"):
+            ensure_bytes(cast(Any, bad))
