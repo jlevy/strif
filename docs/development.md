@@ -42,6 +42,9 @@ make lint-check
 # Run tests:
 make test
 
+# Full verify-only handoff gate (lint-check + test, matching CI):
+make check
+
 # Delete all the build artifacts:
 make clean
 

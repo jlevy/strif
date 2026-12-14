@@ -90,8 +90,17 @@ def verify_wheel(wheel_path: Path, expect_tag: str | None = None) -> str:
     return wheel_version
 
 
+def _resolved_uv_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    cfg = env.get("UV_CONFIG_FILE")
+    if cfg:
+        env["UV_CONFIG_FILE"] = str(Path(cfg).resolve())
+    return env
+
+
 def smoke_test_wheel(wheel_path: Path, expected_version: str) -> None:
     wheel_abs = wheel_path.resolve()
+    install_env = _resolved_uv_env()
     with tempfile.TemporaryDirectory(prefix="strif-pkg-smoke-") as tmp_str:
         tmp_dir = Path(tmp_str)
         venv_dir = tmp_dir / "venv"
@@ -104,6 +113,7 @@ def smoke_test_wheel(wheel_path: Path, expected_version: str) -> None:
         subprocess.run(
             ["uv", "pip", "install", "--python", str(venv_python), "--no-deps", str(wheel_abs)],
             cwd=tmp_dir,
+            env=install_env,
             check=True,
         )
 

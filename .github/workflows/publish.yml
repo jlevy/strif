@@ -20,13 +20,15 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UV_CONFIG_FILE: uv.toml
   UV_EXCLUDE_NEWER: "14 days"
 
 jobs:
   build-and-verify:
     name: Build and verify release artifacts
     runs-on: ubuntu-latest
+    env:
+      # Scoped to build-and-verify because downstream publish jobs do not check out the repo.
+      UV_CONFIG_FILE: ${{ github.workspace }}/uv.toml
     permissions:
       contents: read
     # Provisional bound for uncached release build, lint, tests, and clean-venv smoke test.
@@ -126,4 +128,4 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(github.ref_name, '-') || contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') || contains(github.ref_name, 'dev') }}

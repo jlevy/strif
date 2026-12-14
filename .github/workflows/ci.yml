@@ -6,7 +6,6 @@ on:
   push:
     branches: ["main", "master"]
   pull_request:
-    branches: ["main", "master"]
 
 permissions:
   contents: read
@@ -19,7 +18,7 @@ concurrency:
 env:
   # Use only the checked-in resolution policy so ambient runner configuration cannot
   # make uv.lock appear stale or alter dependency selection.
-  UV_CONFIG_FILE: uv.toml
+  UV_CONFIG_FILE: ${{ github.workspace }}/uv.toml
   # Supply-chain cool-off: only consider releases older than this, so CI never
   # resolves packages too new to have been vetted.
   UV_EXCLUDE_NEWER: "14 days"
