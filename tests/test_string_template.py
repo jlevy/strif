@@ -7,23 +7,26 @@ import pytest
 from strif import StringTemplate
 
 
-def test_string_template():
+def test_string_template_core_and_typing():
     t = StringTemplate("{name} is {age} years old", ["name", "age"])
     assert t.format(name="Alice", age=30) == "Alice is 30 years old"
 
-    t = StringTemplate("{count:3d}@{price:.2f}", [("count", int), ("price", float)])
-    assert t.format(count=10, price=19.99) == " 10@19.99"
+    typed = StringTemplate("{count:3d}@{price:.2f}", [("count", int), ("price", float)])
+    assert typed.format(count=10, price=19.99) == " 10@19.99"
 
+    with pytest.raises(ValueError, match="Template must be a string"):
+        StringTemplate(cast(Any, 123), [])
     with pytest.raises(ValueError, match="Template contains unsupported variable: 'age'"):
         StringTemplate("{name} {age}", ["name"])
+    with pytest.raises(ValueError, match="forgot to provide a type"):
+        StringTemplate("{count:d}", ["count"])
 
-    t = StringTemplate("{count:d}", [("count", int)])
     with pytest.raises(
         ValueError, match=r"Invalid type for 'count': expected int but got 'not an int' \(str\)"
     ):
-        t.format(count="not an int")
+        typed.format(count="not an int", price=1.0)
     with pytest.raises(ValueError, match="expected int"):
-        t.format(count=True)
+        typed.format(count=True, price=1.0)
 
     assert not StringTemplate("", [])
     assert StringTemplate("not empty", [])

@@ -1,112 +1,113 @@
 # strif
 
-Strif is a tiny (\~1000 loc) library of \~30 string, file, and object utilities for
-modern Python. It has **zero dependencies**.
+Strif is a tiny (\~1,200 loc) library of \~40 string, file, and concurrency utilities
+for modern Python (3.11+). It has **zero dependencies**.
 
 It is simply a few functions and tricks that have repeatedly shown value in various
 projects. The goal is not to give a comprehensive suite of utilities but simply to
 complement the standard libraries and fill in a few gaps.
 
 > [!TIP]
-> 
-> ✨ **NEW:** **Version 3.1** adds `atomic_write_text()`/`atomic_write_bytes()`, exposes
-> `__version__`, and supports Python 3.10-3.14. ✨
 >
-> If you're using strif, you might also want to check out
-> [prettyfmt](https://github.com/jlevy/prettyfmt), another small library built on strif
-> that has some extra functions for pretty, human-readable outputs for objects, sizes,
-> times and dates, etc.
+> If you are using `strif`, you might also want to check out
+> [prettyfmt](https://github.com/jlevy/prettyfmt), another small library built on `strif`
+> for human-readable formatting of objects, sizes, durations, and dates.
 
 > [!TIP]
-> 
-> Given the rapid rise of supply chain attacks on Python packages, it's worth noting this
-> repository has **ZERO dependencies**. You can even have your agent review its security
-> before you use it.
+>
+> Given the rise of supply-chain attacks on Python packages, `strif` has **ZERO runtime
+> dependencies**. You can read or have an agent audit the entire codebase in minutes.
 
 ## Why Use strif (Especially with Coding Agents)
 
-Strif is a simple way to get better Python out of coding agents. It's small enough that
-once you tell an agent to use it, it adopts it consistently—so you can enforce good habits
-like atomic file writes, sortable timestamped ids, and stable hashing instead of hoping
-the agent reinvents them correctly each time. A prompt as simple as this is usually enough:
+Strif is a simple way to get better Python out of coding agents. It is small enough that
+once you tell an agent to use it, it adopts it consistently—enforcing good habits like
+atomic file writes, sortable timestamped IDs, and stable hashing instead of reinventing
+them incorrectly each time:
 
 > Run `uv add strif` and review its docs, then always use it for atomic file writes,
-> timestamps and ids, and similar best practices from now on.
+> timestamps and IDs, and similar best practices from now on.
 
 The whole library (all zero-dependency):
 
 - **Atomic file operations** with parent-dir creation and optional backups, so an
   interrupted or crashed run never leaves a partial or corrupt file in its final location.
   See `atomic_output_file()`, `atomic_write_text()`, `atomic_write_bytes()`,
-  `copyfile_atomic()`.
+  `copyfile_atomic()`, `copytree_atomic()`, `move_file()`, `move_to_backup()`,
+  `copy_to_backup()`, `make_parent_dirs()`, `rmtree_or_file()`, `chmod_native()`.
 
-- **Random and timestamped ids** in **base 36** (concise, case-insensitive, filename-safe),
-  including ISO-timestamped ids that sort by creation time.
-  See `new_uid()`, `new_timestamped_uid()`.
+- **Temporary files and directories** with automatic cleanup and safe file-descriptor
+  handling. See `temp_output_file()`, `temp_output_dir()`.
 
-- **File and string hashing** with convenient hex, base36, and base64 outputs—good for
-  cache keys and dedup. See `hash_string()`, `hash_file()`, `file_mtime_hash()`.
+- **Random and timestamped IDs** in **base 36** (concise, case-insensitive,
+  filename-safe), including UTC ISO-timestamped IDs that sort by creation time.
+  See `new_uid()`, `new_timestamped_uid()`, `iso_timestamp()`, `format_iso_timestamp()`,
+  `base36_encode()`, `clean_alphanum()`, `clean_alphanum_hash()`.
 
-- **An `AtomicVar` type**: a thread-safe variable (an `RLock` around any value) that makes
-  correct concurrent access the easy path.
+- **File and string hashing** with hex, base64, base36, and prefixed outputs—good for
+  cache keys and deduplication. See `Hash`, `hash_string()`, `hash_file()`,
+  `file_mtime_hash()`.
 
-- **String utilities** for replacing or inserting multiple substrings at once and for
-  validated, type-checked string templates.
-  See `StringTemplate`, `replace_multiple()`, `insert_multiple()`.
+- **An `AtomicVar` type**: a thread-safe variable (an `RLock` around any value) that
+  makes correct concurrent access the easy path.
 
-- **Abbreviate and quote strings** for clean logging and display.
-  See `abbrev_str()`, `single_line()`, `quote_if_needed()`.
+- **String utilities** for replacing or inserting multiple substrings at once, validated
+  string templates, and idempotent `str`/`bytes` normalization.
+  See `StringTemplate`, `replace_multiple()`, `insert_multiple()`, `ensure_str()`,
+  `ensure_bytes()`, `lenb()`.
 
-- **String/byte conversions and byte length**: safely normalize inputs that may be
-  `str`, `bytes`, `bytearray`, or `memoryview`.
-  See `ensure_str()`, `ensure_bytes()`, `lenb()`.
+- **Abbreviate, quote, and parse values** for clean logging, display, and CLI flags.
+  See `abbrev_str()`, `abbrev_list()`, `single_line()`, `is_quotable()`,
+  `quote_if_needed()`, `is_truthy()`.
 
-That's all! They are all quite simple and small, so see the pydoc strings or code for
-full docs.
+All functions are small and self-contained, so see the docstrings or source for full
+details.
 
 ## Installation
 
 ```sh
-# Use uv
+# Use uv (recommended)
 uv add strif
-# Or poetry
-poetry add strif
 # Or pip
 pip install strif
 ```
 
-## Text Abbreviations and Formatting
+## Text Abbreviations, Formatting, and Parsing
 
-- **`abbrev_str(string: str, max_len: Optional[int] = 80, indicator: str = '…')`**
+- **`abbrev_str(string: str, max_len: int | None = 80, indicator: str = '…') -> str`**
 
-  Abbreviates a string and appends an indicator if the content exceeds the allowed
-  length.
+  Abbreviates a string and appends an indicator if the content exceeds `max_len`.
 
-- **`abbrev_list(items: List[Any], max_items: int = 10, item_max_len: Optional[int] =
-  40, joiner: str = ', ', indicator: str = '…')`**
+- **`abbrev_list(items: Sequence[Any], max_items: int = 10, item_max_len: int | None = 40, joiner: str = ', ', indicator: str = '…') -> str`**
 
-  Shortens each element of a list and appends an ellipsis if the list is truncated.
+  Shortens each element of a sequence and appends `indicator` if the sequence is truncated.
 
-- **`single_line(text: str)`**
+- **`single_line(text: str) -> str`**
 
-  Converts multi-line text into a single line by replacing extra whitespace with spaces.
+  Converts multi-line text into a single line by collapsing whitespace to single spaces.
 
-- **`quote_if_needed(arg: Any)`**
+- **`is_quotable(s: str) -> bool`** and **`quote_if_needed(arg: Any, ...) -> str`**
 
-  Returns a string with quotes if needed for proper display (for example, for filenames
-  with spaces).
+  Checks whether a string needs quoting and formats strings or `Path` objects for display,
+  adding quotes only when needed for clarity (for example, filenames with spaces).
+
+- **`is_truthy(value: Any, strict: bool = True) -> bool`**
+
+  Parses common truthy and falsy strings (`"true"`, `"yes"`, `"1"`, `"on"`, `"y"`,
+  `"false"`, `"no"`, `"0"`, `"off"`, `"n"`, `""`), booleans, numbers, and non-byte sized
+  collections. Raises `ValueError` for unrecognized values when `strict=True`.
 
 ## String and Byte Conversions
 
 - **`ensure_str(s: str | bytes | bytearray | memoryview, encoding: str = 'utf-8', errors: str = 'strict') -> str`**
 
   Idempotently converts `bytes`, `bytearray`, or `memoryview` to `str` using `encoding`
-  and `errors`, returning an existing `str` as-is.
+  and `errors`, returning an existing `str` unchanged.
 
 - **`ensure_bytes(s: str | bytes | bytearray | memoryview, encoding: str = 'utf-8', errors: str = 'strict') -> bytes`**
 
   Idempotently converts `str` (encoding with `encoding` and `errors`), `bytearray`, or
-  `memoryview` to immutable `bytes`, returning an existing `bytes` object as-is.
+  `memoryview` to immutable `bytes`, returning an existing `bytes` object unchanged.
 
 - **`lenb(s: str, encoding: str = 'utf-8') -> int`**
 
@@ -115,115 +116,107 @@ pip install strif
 ## String Identifiers, Timestamps, and Hashing
 
 > [!TIP]
-> 
+>
 > These functions use [base 36](https://en.wikipedia.org/wiki/Base36). If you need a
-> readable, concise identifier, api key format, or hash format, consider base 36. In my
-> humble opinion, base 36 ids are underrated and should be used more often:
-> 
-> - Base 36 is briefer than hex and yet avoids ugly non-alphanumeric characters.
+> readable, concise identifier, API key format, or hash format, consider base 36:
 >
-> - Base 36 is case insensitive.
->   If you use identifiers for filenames, you definitely should prefer case insensitive
->   identifiers because of case-insensitive filesystems (like macOS).
->
-> - Base 36 is easier to read aloud over the phone for an auth code or to type manually.
->
-> - Base 36 is only `log(64)/log(36) - 1 = 16%` longer than base 64.
-> 
+> - Base 36 is briefer than hex and avoids non-alphanumeric characters.
+> - Base 36 is case insensitive, making it safe for filenames on case-insensitive
+>   filesystems (such as macOS and Windows).
+> - Base 36 is easier to read aloud or type manually than base 64.
+> - Base 36 is only `log(64)/log(36) - 1 ≈ 16%` longer than base 64.
 
-- **`new_uid(bits: int = 64)`**
+- **`new_uid(bits: int = 64) -> str`**
 
-  Generates a random base36 alphanumeric string with at least the specified bits of
-  randomness. Suitable for filenames (especially on case-insensitive filesystems).
-  Uses `random.SystemRandom()` for randomness.
+  Generates a random base36 alphanumeric string with at least `bits` of entropy using
+  `random.SystemRandom()`.
 
-- **`new_timestamped_uid(bits: int = 32)`**
+- **`new_timestamped_uid(bits: int = 32) -> str`**
 
-  Creates a unique ID starting with an ISO timestamp, then fractions of seconds and bits
-  of randomness. *Example*: `20150912T084555Z-378465-43vtwbx`
+  Creates a sortable unique ID starting with a fixed-width UTC timestamp, 6-digit
+  microseconds, and random base36 suffix. *Example*: `20150912T084555Z-378465-43vtwbx`.
 
-- **`iso_timestamp(microseconds: bool = True)`**
+- **`iso_timestamp(microseconds: bool = True) -> str`**
 
   Returns an ISO 8601 timestamp in UTC, e.g. `2015-09-12T08:41:12.397217Z` (with
   microseconds) or `2015-09-12T08:41:12Z` (without).
 
-- **`format_iso_timestamp(datetime_obj: datetime, microseconds: bool = True)`**
+- **`format_iso_timestamp(datetime_obj: datetime, microseconds: bool = True) -> str`**
 
-  Formats a given datetime object as an ISO 8601 timestamp, ensuring UTC formatting with
-  a trailing Z.
+  Formats a `datetime` as an ISO 8601 UTC timestamp with a trailing `Z`.
 
-- **`clean_alphanum(string: str, max_length: Optional[int] = None)`**
+- **`base36_encode(n: int) -> str`**
 
-  Converts a string to a clean identifier by keeping only the first alphanumeric
-  characters and replacing others with underscores.
+  Base 36 encodes a non-negative integer.
 
-- **`clean_alphanum_hash(string: str, max_length: int = 64, max_hash_len: Optional[int]
-  = None)`**
+- **`clean_alphanum(string: str, max_length: int | None = None) -> str`**
 
-  Combines the cleaned version of a string with a base36 SHA1 hash to minimize
-  collisions.
+  Converts a string to a readable identifier by replacing non-alphanumeric runs with
+  underscores.
+
+- **`clean_alphanum_hash(string: str, max_length: int = 64, max_hash_len: int | None = None) -> str`**
+
+  Combines the cleaned prefix of a string with a base36 SHA1 hash within `max_length` to
+  avoid collisions.
 
 ## File Hashing
 
-- **`file_mtime_hash(path: str | Path)`**
+- **`file_mtime_hash(path: str | Path) -> str`**
 
-  Computes a fast hash using a file's name, size, and high-resolution modification time,
-  without looking at file contents.
-  A useful key for fast caching of file contents.
+  Computes a fast hash from a file’s name, size, and nanosecond modification time
+  (`st_mtime_ns`), without reading file contents. Useful for fast cache keys.
 
-- **`hash_string(string: str, algorithm: str = 'sha1') -> Hash`** and
-  **`hash_file(file_path: str | Path, algorithm: str = 'sha1') -> Hash`**
+- **`hash_string(string: str, algorithm: HashAlgorithm | str = 'sha1') -> Hash`** and
+  **`hash_file(file_path: str | Path, algorithm: HashAlgorithm | str = 'sha1') -> Hash`**
 
-  Provide flexible hashing mechanisms.
-  The returned `Hash` object has properties to output the digest in hexadecimal, base36,
-  or with a prefixed algorithm name.
+  Stream-hashes files or strings and returns a frozen `Hash` object exposing `.value`,
+  `.hex`, `.base64`, `.base36`, and `.with_prefix`.
 
 ## Atomic File Operations with Optional Backups
 
 > [!TIP]
-> 
-> It’s generally good practice when creating files to write to a file with a temporary
-> name, and move it to a final location once the file is complete.
-> This way, you never leave partial, incorrect versions of files in a directory due to
-> interruptions or failures.
+>
+> When creating or replacing a file in one operation, write to a temporary file in the
+> destination directory and atomically rename it into place once complete. That way,
+> interruptions or failures never leave partial or corrupt output at the final path.
 
-- **`atomic_output_file(dest_path: str | Path, make_parents: bool = False,
-  backup_suffix: Optional[str] = None, tmp_suffix: str = '.partial')`**
+- **`atomic_output_file(dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, tmp_suffix: str = '.partial', force: bool = False)`**
 
-  A context manager for writing files or directories atomically.
-  A temporary file is created and, upon successful completion, renamed to the target
-  location.
+  Context manager for writing files, symlinks, or directories atomically. Stages output in
+  the destination directory and renames it into place on clean exit.
 
-- **`copyfile_atomic(source_path: str | Path, dest_path: str | Path, make_parents: bool
-  = False, backup_suffix: Optional[str] = None)`**
+- **`atomic_write_text(dest_path: str | Path, text: str, make_parents: bool = False, backup_suffix: str | None = None, encoding: str = 'utf-8', mode: int | None = None) -> None`** and **`atomic_write_bytes(dest_path: str | Path, data: bytes, make_parents: bool = False, backup_suffix: str | None = None, mode: int | None = None) -> None`**
 
-  Atomically copies a file while preserving its timestamps.
+  Convenience wrappers around `atomic_output_file()` for whole strings or byte buffers,
+  with optional permission enforcement (`mode=0o600`, etc.) applied before publication.
 
-- **`copytree_atomic(source_path: str | Path, dest_path: str | Path, make_parents: bool
-  = False, backup_suffix: Optional[str] = None, symlinks: bool = False)`**
+- **`copyfile_atomic(source_path: str | Path, dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, force: bool = False) -> None`**
 
-  Recursively copies a directory or file atomically.
+  Atomically copies a file while preserving permissions and nanosecond timestamps.
 
-- **`move_to_backup(path: str | Path, backup_suffix: str = '{timestamp}.bak')`** and
-  **`copy_to_backup(path: str | Path, backup_suffix: str = '{timestamp}.bak')`**
+- **`copytree_atomic(source_path: str | Path, dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, symlinks: bool = False, force: bool = False) -> None`**
 
-  Functions to move or copy an existing file or directory to a backup destination.
+  Recursively copies a directory, symlink, or regular file atomically.
 
-- **`move_file(src_path: Path, dest_path: Path, keep_backup: bool = True, backup_suffix:
-  str = '{timestamp}.bak')`**
+- **`move_to_backup(path: str | Path, backup_suffix: str | None = '{timestamp}.bak') -> Path | None`** and **`copy_to_backup(path: str | Path, backup_suffix: str | None = '{timestamp}.bak') -> Path | None`**
 
-  Moves a file to a new location, automatically creating parent directories and
-  optionally keeping a backup of the destination if it already exists.
+  Moves or atomically copies an existing file, symlink, or directory to a backup path and
+  returns the backup `Path` (or `None` if nothing existed or `backup_suffix` is `None`).
 
-- **`atomic_write_text(dest_path, text, make_parents=False, backup_suffix=None,
-  encoding='utf-8')`** and **`atomic_write_bytes(dest_path, data, make_parents=False,
-  backup_suffix=None)`**
+- **`move_file(src_path: str | Path, dest_path: str | Path, keep_backup: bool = True, backup_suffix: str = '{timestamp}.bak') -> None`**
 
-  Convenience wrappers around `atomic_output_file()` for the common case of writing a
-  whole string or bytes value atomically in a single call.
+  Moves a file, symlink, or directory to `dest_path`, creating parent directories,
+  validating `src_path` before displacing `dest_path`, and staging cross-device (`EXDEV`)
+  moves atomically.
 
-For example, it is generally a good idea to wrap an `open()` call with
-`atomic_output_file()`:
+- **`make_parent_dirs(path: str | Path, mode: int = 0o777) -> Path`**,
+  **`rmtree_or_file(path: str | Path, ignore_errors: bool = False) -> None`**, and
+  **`chmod_native(path: str | Path, mode_expression: str, recursive: bool = False) -> None`**
+
+  Helpers for creating parent directories, removing files/symlinks/directory trees
+  uniformly, and invoking POSIX `chmod` safely (with `--` option termination).
+
+Example usage:
 
 ```python
 with atomic_output_file("some-dir/my-final-output.txt") as temp_target:
@@ -231,72 +224,59 @@ with atomic_output_file("some-dir/my-final-output.txt") as temp_target:
         f.write("some contents")
 ```
 
-Or, for the common whole-value case, just:
+Or, for the common whole-value case:
 
 ```python
 atomic_write_text("some-dir/my-final-output.txt", "some contents")
 ```
 
-And this can (and in most cases should) be used in place of `shutil.copyfile`:
+And in place of `shutil.copyfile`:
 
 ```python
-copyfile_atomic(source_path, dest_path, make_parents=True, backup_suffix=None)
+copyfile_atomic(source_path, dest_path, make_parents=True)
 ```
 
-Now if there is some issue during write, the output will instead be at a temporary
-location in the same directory (with a name like
-`some-dir/my-final-output.txt.partial.XXXXX`.) This ensures integrity of the file
-appearing in the final location.
+If an exception occurs during writing, the partial output remains at a sibling temporary
+path in the same directory (with a name like `some-dir/my-final-output.txtXXXXX.partial`),
+while the final destination remains intact.
 
-There are also some handy additional options:
+With parent creation and timestamped backups:
 
 ```python
-with atomic_output_file("some-dir/my-final-output.txt",
-                        make_parents=True, backup_suffix=".old.{timestamp}") as temp_target:
+with atomic_output_file(
+    "some-dir/my-final-output.txt",
+    make_parents=True,
+    backup_suffix=".old.{timestamp}",
+) as temp_target:
     with open(temp_target, "w") as f:
         f.write("some contents")
 ```
 
-This creates parent folders as needed (a major convenience).
-And if you would have clobbered a previous output, it keeps a backup with a (fixed or
-uniquely timestamped) suffix.
+## Temporary Files and Directories
 
-Used judiciously, these options can save boilerplate coding and avoid debugging ugly
-corner case failures with zero-length or truncated files.
-
-## Syntax Sugar for Temporary Files
-
-Syntax sugar for auto-deleting temporary files or directories using `with`:
+Context managers for auto-deleting temporary files or directories on normal exit:
 
 ```python
 with temp_output_file("my-scratch.") as (fd, path):
-    # Do a bunch of stuff with the opened file descriptor or path, knowing
-    # it will be removed assuming successful termination.
-
+    # Work with the opened file descriptor or path; fd is always closed on exit,
+    # and the file is removed on normal termination.
 
 with temp_output_dir("work-dir.", dir="/var/tmp") as work_dir:
-    # Create some files in the now-existing path work_dir, and it will be
-    # deleted afterwards.
+    # Create files inside work_dir; the directory is removed on normal termination.
 ```
 
-Note these don’t delete files in case of error, which is usually what you want.
-Add `always_clean=True` if you want the temporary file or directory to be removed no
-matter what.
+By default (`always_clean=False`), temporary files and directories are retained on error
+for debugging (while `temp_output_file` still closes `fd`). Pass `always_clean=True` to
+remove them unconditionally.
 
 ## Atomic Vars
 
-`AtomicVar` is a simple zero-dependency thread-safe variable that works for any type.
-It simply combines a value with reentrant lock (`threading.RLock`) to make thread-safe
-use of the variable less error prone.
+`AtomicVar` is a simple zero-dependency thread-safe variable that works for any type. It
+pairs a value with a reentrant lock (`threading.RLock`) to make thread-safe access less
+error prone.
 
-Often the standard "Pythonic" approach is to use locks directly, but for some common use
-cases, `AtomicVar` may be simpler and more readable.
-Works on any type, including lists and dicts.
-
-Other options include `threading.Event` (for shared booleans), `threading.Queue` (for
+Other stdlib options include `threading.Event` (for shared booleans), `queue.Queue` (for
 producer-consumer queues), and `multiprocessing.Value` (for process-safe primitives).
-
-Examples:
 
 ```python
 # Immutable types are always safe:
@@ -311,42 +291,31 @@ global_flag.set(True)  # In any thread.
 if global_flag:  # In any thread.
     print("Flag is set")
 
-
-# For mutable types,consider using `copy` or `deepcopy` to access the value:
+# For mutable types, consider using `copy` or `deepcopy` to access the value:
 my_list = AtomicVar([1, 2, 3])
 my_list_copy = my_list.copy()  # In any thread.
 my_list_deepcopy = my_list.deepcopy()  # In any thread.
 
-# For mutable types, the `updates()` context manager gives a simple way to
-# lock on updates:
+# For mutable types, the `updates()` context manager locks in-place mutations:
 with my_list.updates() as value:
     value.append(5)
 
-# Or if you prefer, via a function:
+# Or via a function:
 my_list.update(lambda x: x.append(4))  # In any thread.
 
-# You can also use the var's lock directly. In particular, this encapsulates
-# locked one-time initialization:
-initialized = AtomicVar(False)
-with initialized.lock:
-    if not initialized:  # checks truthiness of underlying value
-        expensive_setup()
-        initialized.set(True)
-
-# Or:
+# Encapsulate locked one-time initialization:
 lazy_var: AtomicVar[list[str] | None] = AtomicVar(None)
 with lazy_var.lock:
     if not lazy_var:
-            lazy_var.set(expensive_calculation())
+        lazy_var.set(expensive_calculation())
 ```
 
-## Simple String Template
+## Validated String Templates
 
-A validated template string that supports only specified fields.
-Can subclass to have a type with a given set of `allowed_fields`. Provide a type with a
-field name to allow validation of int/float format strings.
-
-Examples:
+`StringTemplate` validates a template string at construction time so it allows only
+explicitly listed plain field names (rejecting positional fields and attribute/index
+traversal such as `{obj.__class__}`), with optional per-field runtime type checking and
+`strict=True` rejection of unexpected keyword arguments in `format()`.
 
 ```python
 >>> t = StringTemplate("{name} is {age} years old", ["name", "age"])
@@ -360,45 +329,40 @@ Examples:
 
 ## Multiple String Replacements
 
-`Insertion` and `Replacement` are `NamedTuple`s, so you can use named fields
-(`Insertion(offset, text)`, `Replacement(start, end, text)`) or plain positional tuples.
+`Insertion` and `Replacement` are `NamedTuple`s, so you can pass named instances
+(`Insertion(offset, text)`, `Replacement(start, end, text)`) or plain tuples.
 
-- **`insert_multiple(text: str, insertions: list[Insertion]) -> str`**
+- **`insert_multiple(text: str, insertions: Iterable[Insertion | tuple[int, str]]) -> str`**
 
-  Insert multiple strings into `text` at the given offsets, at once.
+  Simultaneously inserts multiple strings into `text` at the given offsets (supporting
+  negative offsets and clamping out-of-bounds offsets).
 
-- **`replace_multiple(text: str, replacements: list[Replacement]) -> str`**
+- **`replace_multiple(text: str, replacements: Iterable[Replacement | tuple[int, int, str]]) -> str`**
 
-  Replace multiple substrings in `text` with new strings, simultaneously.
-  Each `Replacement` is `(start_offset, end_offset, new_string)`.
+  Simultaneously replaces multiple non-overlapping substrings `(start, end, new_text)` in
+  `text`. Raises `ValueError` on negative, reversed, or overlapping ranges.
 
 ## FAQ
 
 ### Why bother, if it’s so short?
 
-Because it saves time, saves you stupid bugs and clumsy repetition, and has zero (yes
-zero) dependencies.
+Because it saves time, prevents subtle bugs and boilerplate repetition, and has zero
+runtime dependencies.
 
 ### Are there other libraries that offer these utilities?
 
-A few yes.
-Some support has improved in Python 3; for example `textwrap.shorten()` can be
-used instead of `abbrev_str()` (that said, strif also offers `abbrev_list()`).
+Yes. Standard library support has improved (for example `textwrap.shorten()` for
+word-aware truncation), and [boltons](https://github.com/mahmoud/boltons) provides a much
+larger suite of utilities. The
+[atomicwrites](https://github.com/untitaker/python-atomicwrites) library is similar to
+`atomic_output_file()` but is no longer maintained. If you prefer not to take a
+dependency, the functions are small enough to copy directly.
 
-[boltons](https://github.com/mahmoud/boltons) is a much larger library of general
-utilities. strif is intended to be much smaller.
-The [atomicwrites](https://github.com/untitaker/python-atomicwrites) library is similar
-to `atomic_output_file()` but is no longer maintained.
-For some others like the base36 tools I haven't seen equivalents elsewhere.
+### Is it tested and mature?
 
-If you don't want the dependency on strif, also feel free to just copy the bit you want!
-They're short.
-
-### Is it mature?
-
-I’ve used many of these functions in production situations for years.
-We don't have comprehensive tests currently.
-But they're mostly so small you can inspect them yourself.
+These utilities have been used in production for years and are covered by a focused,
+cross-platform test suite (`make check` and `make verify-package`) running in CI across
+Linux, macOS, and Windows on Python 3.11–3.15.
 
 * * *
 

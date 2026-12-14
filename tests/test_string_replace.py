@@ -1,43 +1,32 @@
 import pytest
 
-from strif.string_replace import Insertion, Replacement, insert_multiple, replace_multiple
-
-
-def test_named_tuple_fields_and_positional_compat():
-    # NamedTuple gives named access while staying tuple-compatible, so both the named
-    # and positional/unpacking APIs must work.
-    ins = Insertion(offset=5, text=",")
-    assert ins.offset == 5 and ins.text == ","
-    assert ins == (5, ",")
-
-    start, end, text = Replacement(0, 3, "x")
-    assert (start, end, text) == (0, 3, "x")
+from strif import Insertion, Replacement, insert_multiple, replace_multiple
 
 
 def test_insert_multiple():
-    assert insert_multiple("hello world", [Insertion(5, ",")]) == "hello, world"
+    assert insert_multiple("hello world", [Insertion(offset=5, text=",")]) == "hello, world"
     assert (
-        insert_multiple("hello world", [Insertion(0, "Start "), Insertion(11, " End")])
+        insert_multiple("hello world", [Insertion(11, " End"), Insertion(0, "Start ")])
         == "Start hello world End"
     )
-    # Out-of-bounds offset clamps to the end.
+    # Out-of-bounds offsets clamp; negative offsets index from end; plain tuples work.
     assert insert_multiple("short", [Insertion(10, " end")]) == "short end"
-    # Negative offset indexes from the end.
     assert insert_multiple("negative test", [Insertion(-1, "ss")]) == "negative tessst"
-    # Mixed positive and negative offsets must not duplicate text.
     assert insert_multiple("hello", [(0, "A"), (-1, "B")]) == "AhellBo"
     assert insert_multiple("abc", [Insertion(-100, "X")]) == "Xabc"
+    # Same-offset insertions preserve input order.
+    assert insert_multiple("ab", [(1, "1"), (1, "2")]) == "a12b"
     assert insert_multiple("no change", []) == "no change"
 
 
 def test_replace_multiple():
     assert (
         replace_multiple(
-            "The quick brown fox", [Replacement(4, 9, "slow"), Replacement(16, 19, "dog")]
+            "The quick brown fox",
+            [Replacement(start=16, end=19, text="dog"), Replacement(4, 9, "slow")],
         )
         == "The slow brown dog"
     )
-    # Out-of-bounds end clamps to the end.
     assert (
         replace_multiple("short text", [Replacement(5, 10, " longer text")]) == "short longer text"
     )
