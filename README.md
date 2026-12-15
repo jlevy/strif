@@ -231,9 +231,14 @@ pip install strif
 **Atomic publication vs. continuous availability:** All atomic file helpers ensure a
 partial or half-written payload never appears at `dest_path`. Same-device regular-file
 replacement without a non-hardlinked backup swap also keeps `dest_path` continuously
-present to concurrent readers. Replacing an existing directory (`force=True`) or rotating
-non-hardlinked backups has a brief swap window while the prior target is displaced to a
-sibling path, with automatic rollback if final publication fails.
+present to concurrent readers. Backup preparation completes before `src_path` is
+consumed, so a backup failure leaves all original paths intact. Replacing an existing
+directory (`force=True`) or rotating non-hardlinked backups has a brief swap window while
+the prior target is displaced to a sibling path, with automatic rollback if final
+publication fails; if a double fault prevents rollback, the raised `OSError` identifies
+the surviving recovery paths. With `keep_backup=False`, `move_file()` publishes using
+atomic no-replace primitives (`os.link`, `os.symlink`, or platform no-replace rename) and
+fails safely rather than overwriting an existing target.
 
 Example usage:
 
@@ -288,8 +293,12 @@ with temp_output_dir("work-dir.", dir="/var/tmp") as work_dir:
 ```
 
 By default (`always_clean=False`), temporary files and directories are retained on error
-for debugging (while `temp_output_file` still closes `fd`). Pass `always_clean=True` to
-remove them unconditionally.
+for debugging (while `temp_output_file()` still closes `fd`). Pass `always_clean=True` to
+remove them unconditionally. `temp_output_file()` owns `fd` and closes it on exit (on
+POSIX, verifying open file description identity so closing `fd` and reopening even the
+same path will not close the new handle; on Windows, guarding against different-file FD
+reuse via `samestat`); use `path` or `os.dup(fd)` if you need an independently owned
+descriptor.
 
 ## Atomic Vars
 

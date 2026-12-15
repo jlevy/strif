@@ -1,5 +1,6 @@
 import dataclasses
 import pickle
+import re
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -7,6 +8,7 @@ from typing import Any, cast
 
 import pytest
 
+import strif.string_template as string_template_mod
 from strif import StringTemplate
 
 
@@ -142,3 +144,102 @@ def test_string_template_frozen_strict_and_serialization():
         StringTemplate("{count!r:d}", [("count", int)])
     with pytest.raises(ValueError, match="Invalid type for allowed field"):
         StringTemplate("{x}", [("x", cast(Any, "not_a_type"))])
+
+
+def test_string_template_bounded_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_specs: list[tuple[Any, str]] = []
+    real_format = format
+
+    def spy_format(value: Any, format_spec: str = "") -> str:
+        seen_specs.append((value, format_spec))
+        return real_format(value, format_spec)
+
+    monkeypatch.setattr(string_template_mod, "format", spy_format, raising=False)
+
+    # Repeated nested widths and huge static widths/precisions stay O(1) at construction.
+    StringTemplate("{x:" + "{w}" * 10 + "}", ["x", ("w", int)])
+    StringTemplate("{x:999999999}", ["x"])
+    StringTemplate("{x:999999999.999999999f}", [("x", float)])
+    StringTemplate("{x:.999999999f}", [("x", Decimal)])
+    StringTemplate("{x:0999999999}", ["x"])
+    StringTemplate("{x:0>999999999}", ["x"])
+    StringTemplate("{x:9^999999999}", ["x"])
+    StringTemplate("{x:{w:999999999}}", ["x", ("w", int)])
+    StringTemplate("{x:{w:.999999999f}}", ["x", ("w", float)])
+    StringTemplate("{x:{w!s:999999999}}", ["x", ("w", int)])
+    StringTemplate("{w!s:999999999}", [("w", datetime)])
+
+    # Invalid specs with huge widths still raise ValueError without passing huge widths.
+    for bad_template, bad_fields in (
+        ("{x:0=999999999}", ["x"]),
+        ("{x:999999999d}", ["x"]),
+        ("{x:<0999999999}", [("x", Decimal)]),
+        ("{x:10<999999999}", ["x"]),
+        ("{x:{w!s:999999999}}", ["x", ("w", datetime)]),
+    ):
+        with pytest.raises(ValueError, match="Invalid template"):
+            StringTemplate(bad_template, bad_fields)
+
+    assert seen_specs
+    for _value, spec in seen_specs:
+        for digits in re.findall(r"\d+", spec):
+            assert int(digits) < 1_000_000, f"unbounded format spec passed to format(): {spec!r}"
+
+    # Verify zero-pad flag and fill+align prefix preservation in bounded specs.
+    specs_only = [spec for _value, spec in seen_specs]
+    assert "01" in specs_only
+    assert "0>1" in specs_only
+    assert "<01" in specs_only
+    assert "0=1" in specs_only
+    assert "1.1f" in specs_only
+
+    # Datetime strftime specs with literal digits are left untouched.
+    seen_specs.clear()
+    dt_tpl = StringTemplate("{dt:%Y-%m-%d 2026}", [("dt", datetime)])
+    assert any(spec == "%Y-%m-%d 2026" for _value, spec in seen_specs)
+    assert dt_tpl.format(dt=datetime(2026, 5, 1)) == "2026-05-01 2026"
+
+
+def test_string_template_dynamic_presentation_types() -> None:
+    dyn_prec_kind = StringTemplate("{x:.2{kind}}", [("x", int), ("kind", str)])
+    assert dyn_prec_kind.format(x=42, kind="f") == "42.00"
+
+    dyn_base = StringTemplate("{x:#{base}}", [("x", int), ("base", str)])
+    assert dyn_base.format(x=42, base="x") == "0x2a"
+
+    dyn_full = StringTemplate(
+        "{x:{width}.{prec}{kind}}", [("x", int), ("width", int), ("prec", int), ("kind", str)]
+    )
+    assert dyn_full.format(x=42, width=8, prec=2, kind="f") == "   42.00"
+
+    dyn_align_kind = StringTemplate(
+        "{x:*{align}{width}.{prec}{kind}}",
+        [("x", int), ("align", str), ("width", int), ("prec", int), ("kind", str)],
+    )
+    assert dyn_align_kind.format(x=7, align=">", width=6, prec=1, kind="f") == "***7.0"
+
+    dyn_after_dot = StringTemplate("{x:.{prec}}", [("x", int), ("prec", str)])
+    assert dyn_after_dot.format(x=42, prec="2f") == "42.00"
+
+    dyn_zero_kind = StringTemplate(
+        "{x:0{width}{kind}}", [("x", int), ("width", int), ("kind", str)]
+    )
+    assert dyn_zero_kind.format(x=42, width=5, kind="d") == "00042"
+
+    dyn_str_kind = StringTemplate("{x:.2{kind}}", ["x", ("kind", str)])
+    assert dyn_str_kind.format(x="hello", kind="s") == "he"
+
+    dyn_dt = StringTemplate("{dt:{fmt}}", [("dt", datetime), ("fmt", str)])
+    assert dyn_dt.format(dt=datetime(2026, 5, 1), fmt="%Y-%m-%d") == "2026-05-01"
+
+    # Provably invalid specs still fail at construction.
+    for bad_template, bad_fields in (
+        ("{x:{width}d}", [("x", str), ("width", int)]),
+        ("{x:???{kind}}", [("x", int), ("kind", str)]),
+        ("{x:{width:{precision}}}", ["x", "width", "precision"]),
+        ("{x:{w!r}}", [("x", int), ("w", str)]),
+        ("{x:{d}}", [("x", int), ("d", date)]),
+        ("{x:.{prec}}", [("x", int), ("prec", int)]),
+    ):
+        with pytest.raises(ValueError, match="Invalid template"):
+            StringTemplate(bad_template, bad_fields)
