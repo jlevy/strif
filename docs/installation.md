@@ -1,10 +1,9 @@
-## Installing uv and Python
+# Installing uv and Python
 
-This project is set up to use [**uv**](https://docs.astral.sh/uv/), the new package
-manager for Python. `uv` replaces traditional use of `pyenv`, `pipx`, `poetry`, `pip`,
-etc. This is a quick cheat sheet on that:
+This project uses [**uv**](https://docs.astral.sh/uv/) for Python and dependency
+management, replacing traditional use of `pyenv`, `pipx`, `poetry`, and `pip`.
 
-On macOS or Linux, if you don’t have `uv` installed, a quick way to install it:
+On macOS or Linux, if you don’t have `uv` installed:
 
 ```shell
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -20,10 +19,10 @@ brew install uv
 See [uv’s docs](https://docs.astral.sh/uv/getting-started/installation/) for more
 installation methods and platforms.
 
-Now you can use uv to install a current Python environment:
+Install a supported Python version (3.11+):
 
 ```shell
-uv python install 3.13 # Or pick another version.
+uv python install 3.14  # Or another supported 3.11+ version.
 ```
 
 <!-- This document follows common-doc-guidelines.md.

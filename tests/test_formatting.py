@@ -1,5 +1,6 @@
 import shlex
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
@@ -21,6 +22,9 @@ from strif import (
 def test_quote_if_needed():
     assert is_quotable("") is True
     assert is_quotable("foo") is False
+    assert is_quotable("~/my/path/file.txt") is False
+    assert is_quotable("foo bar") is True
+
     assert quote_if_needed("foo") == "foo"
     assert quote_if_needed("item_3") == "item_3"
     assert quote_if_needed("foo bar") == "'foo bar'"
@@ -35,19 +39,17 @@ def test_quote_if_needed():
     assert quote_if_needed("~/my/path/file.txt") == "~/my/path/file.txt"
 
 
-def test_abbrev_str():
+def test_abbrev_str_and_list():
     assert abbrev_str("short text") == "short text"
     assert abbrev_str("") == ""
     assert abbrev_str("a" * 100, max_len=10) == "aaaaaaaaa…"
     assert abbrev_str("hello world", max_len=8) == "hello w…"
     assert abbrev_str("hello", max_len=None) == "hello"
     assert abbrev_str("hello", max_len=0) == "hello"
-    assert abbrev_str("hello", max_len=1) == "h"  # Too short for indicator
+    assert abbrev_str("hello", max_len=1) == "h"
     with pytest.raises(ValueError):
         abbrev_str("hello", max_len=-1)
 
-
-def test_abbrev_list():
     assert abbrev_list([]) == "[]"
     assert abbrev_list(("a", "b", "c")) == "a, b, c"
     assert abbrev_list(["a" * 50, "b"], item_max_len=10) == "aaaaaaaaa…, b"
@@ -60,28 +62,62 @@ def test_abbrev_list():
         abbrev_list(["a"], max_items=-1)
 
 
-def test_single_line():
+def test_single_line_and_lenb():
     assert single_line("hello\nworld") == "hello world"
     assert single_line("  spaces  \t tabs  \n newlines  ") == "spaces tabs newlines"
     assert single_line("\n\n\n") == ""
 
-
-def test_is_truthy_bytes_and_numbers():
-    assert is_truthy(Decimal("0")) is False
-    assert is_truthy(Decimal("0.5")) is True
-    with pytest.raises(ValueError):
-        is_truthy(b"false")
-    with pytest.raises(ValueError):
-        is_truthy(memoryview(b"false"))
-    with pytest.raises(ValueError, match="'  NOPE  '"):
-        is_truthy("  NOPE  ")
-
-
-def test_lenb():
     assert lenb("hello") == 5
     assert lenb("👋") == 4
     assert lenb("café", encoding="utf-8") == 5
     assert lenb("café", encoding="latin-1") == 4
+
+
+def test_is_truthy():
+    for val in (
+        True,
+        "true",
+        "yes",
+        "1",
+        "on",
+        "y",
+        "True",
+        "  YES  ",
+        1,
+        3.14,
+        Decimal("0.5"),
+        Fraction(1, 2),
+        [1],
+        {"a": 1},
+    ):
+        assert is_truthy(val) is True
+
+    falsy_values: tuple[Any, ...] = (
+        None,
+        False,
+        "false",
+        "no",
+        "0",
+        "off",
+        "n",
+        "",
+        "   ",
+        0,
+        0.0,
+        Decimal("0"),
+        Fraction(0, 1),
+        [],
+        {},
+    )
+    for val in falsy_values:
+        assert is_truthy(val) is False
+
+    for bad in (object(), b"false", bytearray(b"0"), memoryview(b"false"), "  NOPE  "):
+        with pytest.raises(ValueError):
+            is_truthy(bad, strict=True)
+    with pytest.raises(ValueError, match="'  NOPE  '"):
+        is_truthy("  NOPE  ")
+    assert is_truthy(object(), strict=False) is True
 
 
 def test_ensure_str():
