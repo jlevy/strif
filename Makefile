@@ -9,9 +9,9 @@
 UV_CONFIG_FILE := $(CURDIR)/uv.toml
 export UV_CONFIG_FILE
 
-# Safe default for every dependency resolution invoked through this Makefile.
-UV_EXCLUDE_NEWER ?= 14 days
-export UV_EXCLUDE_NEWER
+# Keep uv.toml as the single source of truth for exclude-newer so an ambient
+# UV_EXCLUDE_NEWER never makes uv.lock appear stale under --locked targets.
+unexport UV_EXCLUDE_NEWER
 
 .PHONY: default install install-locked lint lint-check test check upgrade build verify-package clean
 
@@ -40,9 +40,10 @@ check: lint-check test
 upgrade:
 	uv sync --upgrade --all-extras --all-groups
 
+# install-locked verifies uv.lock; --no-sync reuses that synced interpreter for the build.
 build: install-locked
 	rm -rf dist/
-	py="$$(uv run --locked --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')" && \
+	py="$$(uv run --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')" && \
 		uv build --no-build-isolation --python "$$py"
 
 verify-package: build

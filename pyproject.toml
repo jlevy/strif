@@ -59,6 +59,7 @@ dev = [
     "rich>=15.0.0",
     "basedpyright>=1.39.9",
     "funlog>=0.2.1",
+    "packaging>=26.4",
 ]
 
 # ---- Build system ----
@@ -151,6 +152,7 @@ ignore = [
 # https://marketplace.visualstudio.com/items?itemName=detachhead.basedpyright
 # https://docs.basedpyright.com/latest/configuration/config-files/#sample-pyprojecttoml-file
 include = ["src", "tests", "devtools"]
+pythonVersion = "3.11"
 # By default BasedPyright is very strict, so you almost certainly want to disable
 # some of the rules.
 # First, these turn off warnings about (yes) how you ignore warnings:

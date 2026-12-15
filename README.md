@@ -1,7 +1,7 @@
 # strif
 
-Strif is a tiny (\~1,200 loc) library of \~40 string, file, and concurrency utilities
-for modern Python (3.11+). It has **zero dependencies**.
+Strif is a compact (\~2,600 lines across 5 modules) library of \~40 string, file, and
+concurrency utilities for modern Python (3.11+). It has **zero dependencies**.
 
 It is simply a few functions and tricks that have repeatedly shown value in various
 projects. The goal is not to give a comprehensive suite of utilities but simply to
@@ -210,40 +210,77 @@ pip install strif
 
   Moves or atomically copies an existing file, symlink, or directory to a backup path and
   returns the backup `Path` (or `None` if nothing existed or `backup_suffix` is `None`).
-  `copy_to_backup()` follows symlinks by default (`symlinks=False`) to capture a
-  standalone snapshot; pass `symlinks=True` to preserve symlinks as links.
+  `copy_to_backup()` preserves mode, timestamps, and (on Linux) extended attributes and
+  POSIX ACLs consistently for both files and directories. It follows symlinks by default
+  (`symlinks=False`) to capture a standalone snapshot; pass `symlinks=True` to preserve
+  symlinks as links.
 
 - **`move_file(src_path: str | Path, dest_path: str | Path, keep_backup: bool = True, backup_suffix: str = '{timestamp}.bak') -> None`**
 
   Moves a file, symlink, or directory to `dest_path`, creating parent directories and
-  validating `src_path` before displacing `dest_path`. Same-device regular-file
-  replacement publishes atomically (preserving continuous availability when hardlinked
-  backups are supported); cross-device (`EXDEV`) moves stage the complete payload beside
-  `dest_path` before committing and honor no-clobber semantics when `keep_backup=False`.
+  validating `src_path` before displacing `dest_path`. Same-device moves rename directly;
+  cross-device (`EXDEV`) moves stage a complete copy beside `dest_path` (preserving mode,
+  timestamps, and Linux extended attributes and POSIX ACLs, and handling Windows junctions
+  safely via standard library copy helpers) before committing and removing `src_path`.
+  Honors no-clobber semantics when `keep_backup=False`.
 
 - **`make_parent_dirs(path: str | Path, mode: int = 0o777) -> Path`**,
   **`rmtree_or_file(path: str | Path, ignore_errors: bool = False) -> None`**, and
   **`chmod_native(path: str | Path, mode_expression: str, recursive: bool = False) -> None`**
 
-  Helpers for creating parent directories, removing files/symlinks/directory trees
+  Helpers for creating parent directories, removing files, symlinks, and directory trees
   uniformly, and invoking POSIX `chmod` safely (with `--` option termination).
 
-**Atomic publication vs. continuous availability:** All atomic file helpers ensure a
-partial or half-written payload never appears at `dest_path`. Same-device regular-file
-replacement without a non-hardlinked backup swap also keeps `dest_path` continuously
-present to concurrent readers. Backup preparation completes before `src_path` is
-consumed, so a backup failure leaves all original paths intact. Replacing an existing
-directory (`force=True`) or rotating non-hardlinked backups has a brief swap window while
-the prior target is displaced to a sibling path, with automatic rollback if final
-publication fails; if a double fault prevents rollback, the raised `OSError` identifies
-the surviving recovery paths. With `keep_backup=False`, `move_file()` publishes using
-atomic no-replace primitives (`os.link`, `os.symlink`, or platform no-replace rename) and
-fails safely rather than overwriting an existing target.
+### Concurrency, Atomicity, and Metadata Contract
+
+**Guaranteed:**
+
+- **Atomic publication (no partial files):** All atomic write, copy, and move helpers
+  stage output beside `dest_path` before publishing, so a partial or half-written payload
+  never appears at `dest_path`.
+- **Single-writer and concurrent-reader replacement:** Same-device regular-file
+  replacement with `backup_suffix=None` (and `force=False` on `atomic_output_file()` and
+  `copyfile_atomic()`) replaces `dest_path` with a single `os.replace()`, keeping
+  `dest_path` continuously visible to concurrent readers.
+- **Safe no-clobber (`keep_backup=False`):** `move_file(..., keep_backup=False)` tries
+  native platform no-replace rename first (`renameat2` on Linux, `renameatx_np` on macOS,
+  `os.rename` on Windows), then falls back on POSIX to `os.link` (for regular files, when
+  available), `os.symlink` (for symlinks), and `os.mkdir` followed by `os.rename` (for
+  directories, which introduces a brief empty-directory reservation window). If a target
+  already exists, it fails safely rather than overwriting it.
+- **Rollback on failed replacement:** Backup preparation completes before `src_path` is
+  consumed, and failed publication rolls back displaced targets automatically. If a double
+  fault prevents rollback, the raised error identifies the surviving recovery paths.
+
+**Limitations and non-goals:**
+
+- **Swap window for backups and directory replacement:** Rotating an existing target to
+  `backup_path` (when `backup_suffix` is set) or replacing an existing directory
+  (`force=True`) uses a unified rename-first rotation: `dest_path` is briefly absent while
+  the prior target is moved aside before the new payload is renamed into place.
+- **Cross-device `move_file()` assumes no concurrent writer on `src_path`:** Like `mv(1)`
+  and `shutil.move()`, a cross-device move stages a copy beside `dest_path`, publishes it,
+  and removes `src_path`; it does not defend against an uncoordinated concurrent writer
+  mutating `src_path` during the move.
+- **Metadata policy:** `copy_to_backup()` and cross-device `move_file()` preserve mode,
+  timestamps, and (on Linux) extended attributes and POSIX ACLs consistently for both
+  files and directories. `copyfile_atomic()` preserves nanosecond timestamps and defaults
+  to the umask-masked source mode (`preserve_mode=False`), or verbatim source mode when
+  `preserve_mode=True`.
+- **Hidden recovery names and cleanup warnings:** Failed or hard-killed operations may
+  leave sibling recovery entries named `.<name>.<uid>.old` (a displaced target or backup)
+  or `<name><uid>.partial` (an incomplete staged payload). If post-commit cleanup of a
+  displaced entry fails, the operation stays committed and emits a `RuntimeWarning` naming
+  the leftover path.
+- **Crash durability:** Atomic rename provides atomic visibility to other processes, not
+  `fsync` durability across power loss.
 
 Example usage:
 
 ```python
-with atomic_output_file("some-dir/my-final-output.txt") as temp_target:
+from strif import atomic_output_file
+
+with atomic_output_file("some-dir/my-final-output.txt", make_parents=True) as temp_target:
     with open(temp_target, "w") as f:
         f.write("some contents")
 ```
@@ -251,12 +288,21 @@ with atomic_output_file("some-dir/my-final-output.txt") as temp_target:
 Or, for the common whole-value case:
 
 ```python
-atomic_write_text("some-dir/my-final-output.txt", "some contents")
+from strif import atomic_write_text
+
+atomic_write_text("some-dir/my-final-output.txt", "some contents", make_parents=True)
 ```
 
 And in place of `shutil.copyfile`:
 
 ```python
+from pathlib import Path
+
+from strif import copyfile_atomic
+
+source_path = Path("source.txt")
+source_path.write_text("some contents")
+dest_path = Path("some-dir/copied-output.txt")
 copyfile_atomic(source_path, dest_path, make_parents=True)
 ```
 
@@ -267,6 +313,8 @@ while the final destination remains intact.
 With parent creation and timestamped backups:
 
 ```python
+from strif import atomic_output_file
+
 with atomic_output_file(
     "some-dir/my-final-output.txt",
     make_parents=True,
@@ -282,23 +330,28 @@ Context managers for auto-deleting temporary files or directories on normal exit
 
 ```python
 import os
+import tempfile
+
+from strif import temp_output_dir, temp_output_file
 
 with temp_output_file("my-scratch.") as (fd, path):
     # fd is always closed on exit; the file is removed on normal termination.
     os.write(fd, b"data")
 
-with temp_output_dir("work-dir.", dir="/var/tmp") as work_dir:
+with temp_output_dir("work-dir.", dir=tempfile.gettempdir()) as work_dir:
     # Create files inside work_dir; the directory is removed on normal termination.
     (work_dir / "item").write_text("data")
 ```
 
 By default (`always_clean=False`), temporary files and directories are retained on error
 for debugging (while `temp_output_file()` still closes `fd`). Pass `always_clean=True` to
-remove them unconditionally. `temp_output_file()` owns `fd` and closes it on exit (on
-POSIX, verifying open file description identity so closing `fd` and reopening even the
-same path will not close the new handle; on Windows, guarding against different-file FD
-reuse via `samestat`); use `path` or `os.dup(fd)` if you need an independently owned
-descriptor.
+remove them unconditionally. `temp_output_file()` owns `fd` and closes it on exit. On
+POSIX, it holds an internal duplicate file descriptor until context exit to verify
+open-file-description identity (so closing `fd` early and reopening even the same path
+will not close the new handle); because that duplicate stays open until exit, each context
+uses two descriptors and closing `fd` inside the block does not release `flock` locks or
+unlinked disk space until exit. On Windows, it guards against different-file FD reuse via
+`samestat`. Use `path` or `os.dup(fd)` if you need an independently owned descriptor.
 
 ## Atomic Vars
 
@@ -310,6 +363,8 @@ Other stdlib options include `threading.Event` (for shared booleans), `queue.Que
 producer-consumer queues), and `multiprocessing.Value` (for process-safe primitives).
 
 ```python
+from strif import AtomicVar
+
 # Immutable types are always safe:
 count = AtomicVar(0)
 count.update(lambda x: x + 5)  # In any thread.
@@ -334,11 +389,16 @@ with my_list.updates() as value:
 # Or via a function:
 my_list.update(lambda x: x.append(4))  # In any thread.
 
+
+def load_items() -> list[str]:
+    return ["a", "b"]
+
+
 # Encapsulate locked one-time initialization:
 lazy_var: AtomicVar[list[str] | None] = AtomicVar(None)
 with lazy_var.lock:
     if not lazy_var:
-        lazy_var.set(expensive_calculation())
+        lazy_var.set(load_items())
 ```
 
 ## Validated String Templates
@@ -349,6 +409,7 @@ traversal such as `{obj.__class__}`), with optional per-field runtime type check
 `strict=True` rejection of unexpected keyword arguments in `format()`.
 
 ```python
+>>> from strif import StringTemplate
 >>> t = StringTemplate("{name} is {age} years old", ["name", "age"])
 >>> t.format(name="Alice", age=30)
 'Alice is 30 years old'
@@ -381,8 +442,31 @@ traversal such as `{obj.__class__}`), with optional per-field runtime type check
 - **`clean_alphanum_hash()` and `file_mtime_hash()`:** Now reserve 1 character for the
   `"_"` separator so truncated outputs stay within `max_length` (shortening truncated
   prefixes by 1 character) and omit the leading `"_"` when the input is empty or
-  `max_length` leaves no room for a prefix. Persisted caches keyed by these functions
-  (such as `kash` `DirStore`) will see a one-time cache miss on long keys.
+  `max_length` leaves no room for a prefix. Because `file_mtime_hash()` hashes
+  `"{name}-{size}-{mtime_ns}"`, its key changes whenever the filename and decimal byte size
+  together exceed 11 characters—meaning persisted caches keyed by `file_mtime_hash()`
+  (such as `kash` `DirStore`) will see a one-time cache miss for nearly every real file.
+  If you need to read pre-`3.2.0` keys during migration, use these helpers:
+
+  ```python
+  from pathlib import Path
+
+  from strif import clean_alphanum, hash_string
+
+
+  def legacy_clean_alphanum_hash(s: str, max_length: int = 64) -> str:
+      """Key format produced by strif <= 3.1.0."""
+      digest = hash_string(s, "sha1").base36
+      if max_length < len(digest) + 1:
+          return digest
+      return f"{clean_alphanum(s, max_length=max_length - len(digest))}_{digest}"
+
+
+  def legacy_file_mtime_hash(path: str | Path) -> str:
+      path = Path(path)
+      st = path.stat()
+      return legacy_clean_alphanum_hash(f"{path.name}-{st.st_size}-{st.st_mtime_ns}")
+  ```
 
 - **`is_truthy()` on binary inputs:** Under `strict=True` (the default), `bytes`,
   `bytearray`, and `memoryview` raise `ValueError` instead of falling through to `Sized`
@@ -390,12 +474,61 @@ traversal such as `{obj.__class__}`), with optional per-field runtime type check
   binary text explicitly with `ensure_str()` first, or pass `strict=False` for `bool()`
   fallback.
 
-- **Stricter validation and normalized return values:** `Hash.with_prefix` normalizes
-  algorithm names to lowercase (`sha256:...`), `move_to_backup()` and `copy_to_backup()`
-  return `Path | None`, `StringTemplate` rejects `bool` for `int` fields and blocks
-  attribute or item traversal, `new_timestamped_uid()` emits 6-digit UTC microseconds
-  without offset digits, and negative `replace_multiple()` offsets or an empty
-  `backup_suffix` raise `ValueError`.
+- **`AtomicVar.is_immutable`:** Tracks the current value dynamically unless overridden:
+  tuples containing mutable elements (such as `AtomicVar(([1],))`) are treated as mutable,
+  and after `v = AtomicVar([1]); v.set(None)`, `v.updates()` raises `ValueError` instead
+  of yielding `None`. Assigning `v.is_immutable = None` clears an explicit override and
+  returns to dynamic inference.
+
+- **`StringTemplate`:** `allowed_fields` is now stored as a `tuple` (so
+  `t.allowed_fields == ["a"]` is `False` and `repr(t)` shows a tuple). Positional fields
+  (`{}` and `{0}`) raise `ValueError` instead of `IndexError`. Attribute or item traversal
+  (`{a.b}`, `{a[0]}`), `bool` values for `int` fields, and invalid names in
+  `allowed_fields` (even when unused) are rejected. Unpickling now validates state, so
+  `v3.1.0` pickles containing newly disallowed patterns or field names no longer load.
+
+- **`Hash.algorithm` canonicalization:** `Hash.algorithm` itself (and therefore
+  `Hash.with_prefix`) is canonicalized via `hashlib`, not only lowercased—for example,
+  `"SHA256"` becomes `"sha256"` and `"sha512-256"` becomes `"sha512_256"`.
+
+- **New `ValueError` checks:** `clean_alphanum_hash(..., max_hash_len=0)` (previously
+  returned the full hash), negative `max_length`, `max_len`, or `max_items`, `new_uid(0)`,
+  `base36_encode(-1)`, empty `backup_suffix`, and reversed ranges (`start > end`) or a
+  negative `end` after a valid `start` in `replace_multiple()` now raise `ValueError`.
+
+- **Changed return values and formatting:** `clean_alphanum()` compiles its regex with
+  `re.ASCII` (non-ASCII case-folding characters such as `ſ`, `İ`, `ı`, and `K` are no
+  longer passed through); `new_uid()` is 1 character shorter for some non-default bit
+  lengths (31, 62, and 129 bits); `new_timestamped_uid()` emits 6-digit UTC microseconds
+  without timezone offset digits; `is_quotable("")` returns `True`; `abbrev_list()` applies
+  its `indicator` to truncated items; `insert_multiple()` normalizes negative offsets from
+  the end of `text` and clamps out-of-bounds offsets; and `move_to_backup()` and
+  `copy_to_backup()` return `Path | None`.
+
+- **File-operation changes:**
+  - **Copy modes, timestamps, and metadata:** `copyfile_atomic()` and single-file
+    `copytree_atomic()` now preserve the source modification time and apply the source
+    mode masked by the process umask (previously `0o666 & ~umask` with copy time); pass
+    `preserve_mode=True` to `copyfile_atomic()` for verbatim source mode.
+    `copy_to_backup()` preserves mode, timestamps, and (on Linux) extended attributes and
+    POSIX ACLs consistently for both files and directories.
+  - **Dangling symlinks:** `copy_to_backup()` raises `FileNotFoundError` when following a
+    dangling symlink (previously a no-op; pass `symlinks=True` to copy the link itself),
+    `move_to_backup()` moves the link (previously a no-op), and `move_file()` onto a
+    dangling symlink backs it up—or raises `FileExistsError` with `keep_backup=False`—instead
+    of silently overwriting it.
+  - **`move_file()` errors and self-moves:** Moving a path onto itself is now a no-op
+    (previously an error); moving a directory into itself raises `ValueError` (previously
+    `shutil.Error`); and an existing destination whose backup path overlaps `src_path`
+    raises `ValueError`.
+  - **`copytree_atomic()` symlink-to-directory:** `copytree_atomic(link_to_dir, dest, symlinks=True)`
+    now creates a symlink at `dest` instead of copying the target directory.
+  - **`temp_output_file()` descriptor cleanup:** Always closes `fd` when the `with` block
+    raises—even with `always_clean=False` (previously left open)—and holds an internal
+    duplicate descriptor on POSIX until context exit.
+  - **Recovery files and cleanup warnings:** Interrupted or failed replacements may leave
+    sibling `.<name>.<uid>.old` or `<name><uid>.partial` entries, and post-commit cleanup
+    failures emit a `RuntimeWarning`.
 
 ## FAQ
 
@@ -415,10 +548,12 @@ dependency, the functions are small enough to copy directly.
 
 ### Is it tested and mature?
 
-Yes. These utilities have been used in production for years and are backed by a focused
-cross-platform test suite covering all 42 public exports, along with failure-injection and
-concurrency paths. CI runs linting, type-checking, and packaged-artifact verification on
-Linux, and runs the test suite across Linux (Python 3.11–3.15), macOS, and Windows.
+Yes, with a distinction between core and newer paths. The long-standing string, hashing,
+ID, and atomic-write utilities have been used in production for years; the hardened
+`move_file()` and backup-rotation paths were updated in `v3.2.0`. All 42 public exports
+are covered by a cross-platform test suite that includes failure-injection and concurrency
+tests. CI runs linting, type checking, and packaged-artifact verification on Linux, and
+runs the test suite across Linux (Python 3.11–3.15), macOS, and Windows.
 
 * * *
 
