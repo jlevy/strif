@@ -5,7 +5,7 @@ title: "strif v3.2: engineering review, tooling refresh, core fixes, and test ov
 kind: epic
 status: open
 priority: 1
-version: 18
+version: 19
 labels: []
 dependencies: []
 child_order_hints:
@@ -26,6 +26,7 @@ child_order_hints:
   - is-01m9vmcefwy5c08qsvv85ycma6
   - is-01m9vnpxxm2awyr1zv29f1ydk7
   - is-01m9vpa70cawb51n2jstpjgwff
+  - is-01m9vpe6zy8vsf9k2g99bajhfx
 created_at: 2026-12-14T18:08:07.357Z
-updated_at: 2026-12-15T01:50:44.746Z
+updated_at: 2026-12-15T01:52:55.798Z
 ---
