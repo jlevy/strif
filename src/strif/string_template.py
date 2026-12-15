@@ -1,6 +1,8 @@
+import decimal
+import functools
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -19,14 +21,16 @@ _DIGIT_RUN_RE = re.compile(r"\d+")
 _NON_TRAILING_STR_CANDIDATES = ("", ">", "1")
 _TRAILING_STR_CANDIDATES = ("", "s", "f", "d", "x", ">", "1")
 _TRAILING_AFTER_DOT_STR_CANDIDATES = ("1", "1f")
+_INT_MAX = 2**31 - 1
+_MAX_DYNAMIC_PROBE_CHARS = 20_000
 
 
-def _digit_run_exceeds_maxsize(digits: str) -> bool:
-    """Return True if a decimal digit run exceeds `sys.maxsize` (including Unicode digits)."""
+def _digit_run_exceeds_limit(digits: str, limit: int) -> bool:
+    """Return True if a decimal digit run exceeds `limit` (including Unicode digits)."""
     value = 0
     for ch in digits.lstrip("0"):
         d = int(ch)
-        if value > (sys.maxsize - d) // 10:
+        if value > (limit - d) // 10:
             return True
         value = value * 10 + d
     return False
@@ -34,7 +38,7 @@ def _digit_run_exceeds_maxsize(digits: str) -> bool:
 
 def _check_literal_digit_overflow(spec: str, sample: Any) -> None:
     """
-    Reject literal widths or precisions exceeding `sys.maxsize` in standard format specs
+    Reject literal widths or precisions exceeding Python's native formatting limits
     before clamping bounds them for O(1) validation.
     """
     if not spec or not isinstance(sample, _STANDARD_FORMAT_TYPES):
@@ -42,9 +46,21 @@ def _check_literal_digit_overflow(spec: str, sample: Any) -> None:
 
     prefix_match = _ALIGN_PREFIX_RE.match(spec)
     rest = spec[len(prefix_match.group(1)) :] if prefix_match else spec
+    is_decimal = isinstance(sample, Decimal)
+    is_numeric = isinstance(sample, (int, float))
     for match in _DIGIT_RUN_RE.finditer(rest):
-        if _digit_run_exceeds_maxsize(match.group(0)):
+        digits = match.group(0)
+        if _digit_run_exceeds_limit(digits, sys.maxsize):
             raise ValueError("Too many decimal digits in format string")
+        if is_decimal and _digit_run_exceeds_limit(digits, decimal.MAX_PREC):
+            raise ValueError("format specification exceeds internal limits of _decimal")
+        if (
+            is_numeric
+            and match.start() > 0
+            and rest[match.start() - 1] == "."
+            and _digit_run_exceeds_limit(digits, _INT_MAX)
+        ):
+            raise ValueError("precision too big")
 
 
 def _bound_format_spec_for_validation(spec: str, sample: Any) -> str:
@@ -61,19 +77,14 @@ def _bound_format_spec_for_validation(spec: str, sample: Any) -> str:
 
     def clamp(match: re.Match[str]) -> str:
         digits = match.group(0)
-        if match.start() > 0 and rest[match.start() - 1] == ".":
-            return "0" if digits == "0" else "1"
         if (
             not prefix
             and match.start() == 0
             and rest[match.end() : match.end() + 1] in _ALIGN_CHARS
         ):
             return "11"
-        if digits == "0":
-            return "0"
-        if digits.startswith("0") and len(digits) > 1:
-            return "01"
-        return "1"
+        significant = digits.lstrip("0")
+        return digits[: len(digits) - len(significant)] + ("1" if significant else "")
 
     return prefix + _DIGIT_RUN_RE.sub(clamp, rest)
 
@@ -105,11 +116,33 @@ def _sample_value_for_type(expected_type: type | None, *, for_format_spec: bool 
 def _is_valid_field_name(name: str) -> bool:
     return (
         bool(name)
-        and not name.isdigit()
+        and not name.isdecimal()
         and "." not in name
         and "[" not in name
         and "]" not in name
     )
+
+
+def _is_valid_field_type(expected_type: Any) -> bool:
+    if not isinstance(expected_type, type):
+        return False
+    try:
+        isinstance(_UNSENT, expected_type)
+    except TypeError:
+        return False
+    return True
+
+
+@functools.lru_cache(maxsize=256)
+def _build_field_types(
+    allowed_fields: tuple[str | tuple[str, type | None], ...],
+) -> dict[str, type | None]:
+    return {
+        entry[0] if isinstance(entry, tuple) else entry: (
+            entry[1] if isinstance(entry, tuple) else None
+        )
+        for entry in allowed_fields
+    }
 
 
 @dataclass(frozen=True)
@@ -118,7 +151,12 @@ class StringTemplate:
     A validated template string that supports only specified plain field names
     (no positional fields and no attribute or item traversal).
     Can subclass to have a type with a given set of `allowed_fields`.
-    Provide a type with a field name to validate non-string format specs (e.g., `d`, `f`).
+
+    Untyped fields are validated as `str`; pass `(name, type)` in `allowed_fields` to
+    validate non-string format specs (e.g., `d`, `f`). Dynamic format tokens (nested
+    replacement fields inside a format spec) are validated by sampling representative
+    values, assuming each nested field supplies a single token. Unpickling and copying
+    re-validate the restored template state.
 
     Examples:
     >>> t = StringTemplate("{name} is {age} years old", ["name", "age"])
@@ -139,7 +177,7 @@ class StringTemplate:
     strict: bool = False
     """If True, raise a `ValueError` in `format()` when unexpected keyword arguments are passed."""
 
-    def __post_init__(self) -> None:
+    def _validate(self) -> None:
         if not isinstance(self.template, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError("Template must be a string")
 
@@ -150,18 +188,25 @@ class StringTemplate:
         field_types: dict[str, type | None] = {}
         for entry in frozen_fields:
             if isinstance(entry, tuple):
+                if len(entry) != 2:
+                    raise ValueError(
+                        f"Invalid allowed field entry: expected (name, type) pair, got {entry!r}"
+                    )
                 field_name, expected_type = entry
             else:
                 field_name, expected_type = entry, None
             if not isinstance(field_name, str) or not _is_valid_field_name(field_name):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ValueError(f"Invalid allowed field name: {field_name!r}")
-            if expected_type is not None and not isinstance(expected_type, type):  # pyright: ignore[reportUnnecessaryIsInstance]
+            if expected_type is not None and not _is_valid_field_type(expected_type):
                 raise ValueError(
                     f"Invalid type for allowed field '{field_name}': expected a type, got {expected_type!r}"
                 )
             field_types[field_name] = expected_type
 
         self._validate_template_fragment(self.template, field_types)
+
+    def __post_init__(self) -> None:
+        self._validate()
 
     def __setstate__(
         self,
@@ -172,21 +217,35 @@ class StringTemplate:
             for mapping in (inst_dict, slot_state):
                 if mapping:
                     for key, value in mapping.items():
-                        if key != "_field_types_cache":
-                            object.__setattr__(self, key, value)
+                        object.__setattr__(self, key, value)
         else:
             for key, value in state.items():
-                if key != "_field_types_cache":
-                    object.__setattr__(self, key, value)
-        self.__post_init__()
+                object.__setattr__(self, key, value)
+        self._validate()
 
     @classmethod
     def _expand_sample_format_specs(
         cls, format_spec: str, field_types: dict[str, type | None]
-    ) -> list[str] | None:
+    ) -> Iterator[str] | None:
+        """
+        Lazily yield representative concrete format-spec candidates by substituting sample
+        values for nested fields in `format_spec`, or return `None` if any nested field has
+        an unsamplable custom type.
+
+        Rules:
+        - Base candidates substitute each non-trailing str/untyped field with `""`, `">"`, or
+          `"1"` (keeping `"1"` directly after `"."` for precision), and the trailing
+          str/untyped field (if any) with representative presentation/align/width tokens.
+        - Additional align-probe candidates assign `">"` to one eligible non-trailing
+          str/untyped field that can land at index 0 or 1 (after an optional fill character,
+          accounting for repr/ascii quotes and non-str typed fields) while trying `""` and
+          `"1"` for other non-trailing str/untyped fields.
+        - Base candidates are always yielded first (at most O(1) candidates); align probes
+          stop once rendered/scanned probe characters exceed `_MAX_DYNAMIC_PROBE_CHARS` so
+          both accepted and rejected templates stay O(n) in template length.
+        """
         parsed_spec = list(_FORMATTER.parse(format_spec))
         nested_fields: dict[str, tuple[type | None, bool]] = {}
-        occurrence_counts: dict[str, int] = {}
         trailing_str_field: str | None = None
         if parsed_spec:
             last_field = parsed_spec[-1][1]
@@ -204,7 +263,6 @@ class StringTemplate:
             after_dot = literal.endswith(".")
             prev = nested_fields.get(nested_field)
             nested_fields[nested_field] = (expected, after_dot or (prev[1] if prev else False))
-            occurrence_counts[nested_field] = occurrence_counts.get(nested_field, 0) + 1
 
         non_trailing_str_count = sum(
             1
@@ -215,8 +273,8 @@ class StringTemplate:
         )
         # Identify non-trailing str/untyped fields that can land at index 0 or 1 of the
         # rendered spec to supply an align token (e.g. `*{align}{sign}8{kind}`).
-        # Deduplicate plain single-occurrence fields per (min_prefix_len, after_dot) slot
-        # so candidate generation stays non-exponential even with many adjacent fields.
+        # Deduplicate plain fields per (min_prefix_len, after_dot) slot so candidate
+        # generation stays bounded even with many adjacent fields.
         align_fields_at_1: list[str] = []
         align_fields_at_0: list[str] = []
         seen_align_slots: set[tuple[int, bool]] = set()
@@ -233,7 +291,6 @@ class StringTemplate:
                 and is_str_like
                 and nested_field != trailing_str_field
                 and nested_field not in seen_align_names
-                and occurrence_counts[nested_field] == 1
             ):
                 after_dot = literal.endswith(".")
                 is_plain = not nested_spec and nested_conv is None
@@ -293,37 +350,39 @@ class StringTemplate:
                 if nested_conv is not None:
                     val = _FORMATTER.convert_field(val, nested_conv)
                 if nested_spec:
-                    _check_literal_digit_overflow(nested_spec, val)
                     bounded_nested = _bound_format_spec_for_validation(nested_spec, val)
                     parts.append(format(val, bounded_nested))
                 else:
                     parts.append(format(val, ""))
             return "".join(parts)
 
-        candidates: list[str] = []
-        seen_candidates: set[str] = set()
+        spec_len = len(format_spec)
 
-        def add_candidate(
-            str_default: str,
-            trailing_default: str | None,
-            align_field: str | None = None,
-        ) -> None:
-            candidate = build_candidate(str_default, trailing_default, align_field)
-            if candidate not in seen_candidates:
-                seen_candidates.add(candidate)
-                candidates.append(candidate)
+        def iter_candidates() -> Iterator[str]:
+            seen_candidates: set[str] = set()
+            for str_default in str_defaults:
+                for trailing_default in trailing_defaults:
+                    candidate = build_candidate(str_default, trailing_default)
+                    if candidate not in seen_candidates:
+                        seen_candidates.add(candidate)
+                        yield candidate
 
-        for str_default in str_defaults:
-            for trailing_default in trailing_defaults:
-                add_candidate(str_default, trailing_default)
+            probe_chars = 0
+            for align_field in align_fields:
+                if non_trailing_str_count >= 2 or nested_fields[align_field][1]:
+                    for other_default in ("", "1"):
+                        for trailing_default in trailing_defaults:
+                            if probe_chars + spec_len > _MAX_DYNAMIC_PROBE_CHARS:
+                                return
+                            candidate = build_candidate(
+                                other_default, trailing_default, align_field
+                            )
+                            probe_chars += max(len(candidate), spec_len)
+                            if candidate not in seen_candidates:
+                                seen_candidates.add(candidate)
+                                yield candidate
 
-        for align_field in align_fields:
-            if non_trailing_str_count >= 2 or nested_fields[align_field][1]:
-                for other_default in ("", "1"):
-                    for trailing_default in trailing_defaults:
-                        add_candidate(other_default, trailing_default, align_field)
-
-        return candidates
+        return iter_candidates()
 
     @classmethod
     def _validate_template_fragment(
@@ -342,7 +401,7 @@ class StringTemplate:
         for _literal, field_name, format_spec, conversion in parsed:
             if field_name is None:
                 continue
-            if field_name == "" or field_name.isdigit():
+            if field_name == "" or field_name.isdecimal():
                 raise ValueError(f"Positional fields are not supported in template: {field_name!r}")
             if "." in field_name or "[" in field_name or "]" in field_name:
                 raise ValueError(
@@ -372,44 +431,61 @@ class StringTemplate:
                                 _check_literal_digit_overflow(literal, sample)
                         else:
                             _check_literal_digit_overflow(format_spec, sample)
-                        candidates = (
+                        candidates: Iterator[str] | None = (
                             cls._expand_sample_format_specs(format_spec, field_types)
                             if has_nested
-                            else [format_spec]
+                            else iter((format_spec,))
                         )
                     except (ValueError, TypeError) as e:
                         raise ValueError(
                             "Invalid template (forgot to provide a type when using "
-                            f"non-str format strings?): {e}"
+                            f"non-str format strings?): invalid format spec {format_spec!r} "
+                            f"for field {field_name!r}: {e}"
                         ) from None
                     if candidates is not None:
                         last_err: Exception | None = None
-                        for candidate in candidates:
-                            try:
-                                format(sample, _bound_format_spec_for_validation(candidate, sample))
-                                last_err = None
-                                break
-                            except (ValueError, TypeError) as e:
-                                last_err = e
-                        if last_err is not None:
+                        last_bounded: str | None = None
+                        try:
+                            for candidate in candidates:
+                                bounded = _bound_format_spec_for_validation(candidate, sample)
+                                try:
+                                    format(sample, bounded)
+                                    last_err = None
+                                    break
+                                except (ValueError, TypeError) as e:
+                                    last_err = e
+                                    last_bounded = bounded
+                        except (ValueError, TypeError) as e:
                             raise ValueError(
                                 "Invalid template (forgot to provide a type when using "
-                                f"non-str format strings?): {last_err}"
+                                f"non-str format strings?): invalid format spec {format_spec!r} "
+                                f"for field {field_name!r}: {e}"
+                            ) from None
+                        if last_err is not None:
+                            if not has_nested and last_bounded == format_spec:
+                                raise ValueError(
+                                    "Invalid template (forgot to provide a type when using "
+                                    f"non-str format strings?): invalid format spec {format_spec!r} "
+                                    f"for field {field_name!r}: {last_err}"
+                                ) from None
+                            raise ValueError(
+                                "Invalid template (forgot to provide a type when using "
+                                f"non-str format strings?): invalid format spec {format_spec!r} "
+                                f"for field {field_name!r} (for object of type "
+                                f"{type(sample).__name__!r})"
                             ) from None
 
-    def _field_types(self) -> dict[str, type | None]:
-        return {
-            entry[0] if isinstance(entry, tuple) else entry: (
-                entry[1] if isinstance(entry, tuple) else None
-            )
-            for entry in self.allowed_fields
-        }
-
     def format(self, **kwargs: Any) -> str:
-        field_types = self._field_types()
-        unexpected_keys = sorted(set(kwargs.keys()) - field_types.keys())
-        if self.strict and unexpected_keys:
-            raise ValueError(f"Unexpected keyword arguments: {', '.join(unexpected_keys)}")
+        allowed = (
+            self.allowed_fields
+            if isinstance(self.allowed_fields, tuple)
+            else tuple(self.allowed_fields)
+        )
+        field_types = _build_field_types(allowed)
+        if self.strict:
+            unexpected_keys = sorted(kwargs.keys() - field_types.keys())
+            if unexpected_keys:
+                raise ValueError(f"Unexpected keyword arguments: {', '.join(unexpected_keys)}")
 
         for name, expected_type in field_types.items():
             if name in kwargs and expected_type is not None:

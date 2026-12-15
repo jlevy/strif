@@ -132,6 +132,8 @@ def test_base36_and_clean_alphanum():
 
     assert clean_alphanum("Hello, World! 123") == "Hello_World_123"
     assert clean_alphanum("Hello, World!", max_length=5) == "Hello"
+    # Non-ASCII case-folding characters (Kelvin, long s, dotted/dotless i) are replaced.
+    assert clean_alphanum("\u212a\u017f\u0130\u0131") == "_"
     with pytest.raises(ValueError):
         clean_alphanum("abc", max_length=-1)
 
@@ -176,9 +178,12 @@ def test_file_mtime_hash(tmp_path: Path):
     assert len(h1) <= 64
     assert file_mtime_hash(f) == h1
 
+    # Pin exact nanosecond precision in the hash input, deterministic on any filesystem.
+    st1 = f.stat()
+    assert h1 == clean_alphanum_hash(f"{f.name}-{st1.st_size}-{st1.st_mtime_ns}")
+
     # Changing mtime by whole seconds (safe on 1s-resolution filesystems such as HFS+)
     # changes the hash.
-    st1 = f.stat()
     os.utime(f, ns=(st1.st_atime_ns, st1.st_mtime_ns + 4_000_000_000))
     st2 = f.stat()
     assert st2.st_mtime_ns != st1.st_mtime_ns
