@@ -436,103 +436,14 @@ traversal such as `{obj.__class__}`), with optional per-field runtime type check
 
 ## Upgrading from v3.1.0
 
-- **Python 3.11+ required:** Python 3.10 reached end of life; `strif==3.1.0` is the last
-  release supporting Python 3.10.
+`v3.2.0` drops end-of-life Python 3.10 (`strif==3.1.0` is the final release supporting
+3.10), fixes `clean_alphanum_hash()` / `file_mtime_hash()` length truncation (which changes
+truncated cache keys), rejects binary inputs in `is_truthy(..., strict=True)`, and tightens
+`StringTemplate`, `AtomicVar`, and file-operation validation.
 
-- **`clean_alphanum_hash()` and `file_mtime_hash()`:** Now reserve 1 character for the
-  `"_"` separator so truncated outputs stay within `max_length` (shortening truncated
-  prefixes by 1 character) and omit the leading `"_"` when the input is empty or
-  `max_length` leaves no room for a prefix. Because `file_mtime_hash()` hashes
-  `"{name}-{size}-{mtime_ns}"` with `max_length=64` and a 30–31 character base36 SHA-1
-  digest, its key changes whenever the cleaned `clean_alphanum()` prefix exceeds the
-  remaining ~33 characters (most real files, though punctuation runs collapse under
-  `clean_alphanum()` and digest length varies). Persisted caches keyed by
-  `file_mtime_hash()` (such as `kash` `DirStore`) will see a one-time cache miss on
-  truncated keys; rather than branching on raw filename length, look up the new key first
-  and fall back to these pre-`3.2.0` helpers on a miss:
-
-  ```python
-  from pathlib import Path
-
-  from strif import clean_alphanum, hash_string
-
-
-  def legacy_clean_alphanum_hash(s: str, max_length: int = 64) -> str:
-      """Key format produced by strif <= 3.1.0."""
-      digest = hash_string(s, "sha1").base36
-      if max_length < len(digest) + 1:
-          return digest
-      return f"{clean_alphanum(s, max_length=max_length - len(digest))}_{digest}"
-
-
-  def legacy_file_mtime_hash(path: str | Path) -> str:
-      path = Path(path)
-      st = path.stat()
-      return legacy_clean_alphanum_hash(f"{path.name}-{st.st_size}-{st.st_mtime_ns}")
-  ```
-
-- **`is_truthy()` on binary inputs:** Under `strict=True` (the default), `bytes`,
-  `bytearray`, and `memoryview` raise `ValueError` instead of falling through to `Sized`
-  length truthiness (so `is_truthy(b"false")` no longer silently returns `True`). Decode
-  binary text explicitly with `ensure_str()` first, or pass `strict=False` for `bool()`
-  fallback.
-
-- **`AtomicVar.is_immutable`:** Tracks the current value dynamically unless overridden:
-  tuples containing mutable elements (such as `AtomicVar(([1],))`) are treated as mutable,
-  and after `v = AtomicVar([1]); v.set(None)`, `v.updates()` raises `ValueError` instead
-  of yielding `None`. Assigning `v.is_immutable = None` clears an explicit override and
-  returns to dynamic inference.
-
-- **`StringTemplate`:** `allowed_fields` is now stored as a `tuple` (so
-  `t.allowed_fields == ["a"]` is `False` and `repr(t)` shows a tuple). Positional fields
-  (`{}` and `{0}`) raise `ValueError` instead of `IndexError`. Attribute or item traversal
-  (`{a.b}`, `{a[0]}`), `bool` values for `int` fields, and invalid names in
-  `allowed_fields` (even when unused) are rejected. Unpickling now validates state, so
-  `v3.1.0` pickles containing newly disallowed patterns or field names no longer load.
-
-- **`Hash.algorithm` canonicalization:** `Hash.algorithm` itself (and therefore
-  `Hash.with_prefix`) is canonicalized via `hashlib`, not only lowercased—for example,
-  `"SHA256"` becomes `"sha256"` and `"sha512-256"` becomes `"sha512_256"`.
-
-- **New `ValueError` checks:** `clean_alphanum_hash(..., max_hash_len=0)` (previously
-  returned the full hash), negative `max_length`, `max_len`, or `max_items`, `new_uid(0)`,
-  `base36_encode(-1)`, empty `backup_suffix`, and reversed ranges (`start > end`) or a
-  negative `end` after a valid `start` in `replace_multiple()` now raise `ValueError`.
-
-- **Changed return values and formatting:** `clean_alphanum()` compiles its regex with
-  `re.ASCII` (non-ASCII case-folding characters such as `ſ`, `İ`, `ı`, and `K` are no
-  longer passed through); `new_uid()` is 1 character shorter for some non-default bit
-  lengths (31, 62, and 129 bits); `new_timestamped_uid()` emits 6-digit UTC microseconds
-  without timezone offset digits; `is_quotable("")` returns `True`; `abbrev_list()` applies
-  its `indicator` to truncated items; `insert_multiple()` normalizes negative offsets from
-  the end of `text` and clamps out-of-bounds offsets; and `move_to_backup()` and
-  `copy_to_backup()` return `Path | None`.
-
-- **File-operation changes:**
-  - **Copy modes, timestamps, and metadata:** `copyfile_atomic()` and single-file
-    `copytree_atomic()` now preserve separate nanosecond `atime` and `mtime` timestamps
-    (previously copying source `mtime` to both timestamps as floating-point seconds) and
-    apply the source mode masked by the process umask (previously `0o666 & ~umask`); pass
-    `preserve_mode=True` to `copyfile_atomic()` for verbatim source mode.
-    `copy_to_backup()` preserves mode, timestamps, and (on Linux) extended attributes and
-    POSIX ACLs consistently for both files and directories.
-  - **Dangling symlinks:** `copy_to_backup()` raises `FileNotFoundError` when following a
-    dangling symlink (previously a no-op; pass `symlinks=True` to copy the link itself),
-    `move_to_backup()` moves the link (previously a no-op), and `move_file()` onto a
-    dangling symlink backs it up—or raises `FileExistsError` with `keep_backup=False`—instead
-    of silently overwriting it.
-  - **`move_file()` errors and self-moves:** Moving a path onto itself is now a no-op
-    (previously an error); moving a directory into itself raises `ValueError` (previously
-    `shutil.Error`); and an existing destination whose backup path overlaps `src_path`
-    raises `ValueError`.
-  - **`copytree_atomic()` symlink-to-directory:** `copytree_atomic(link_to_dir, dest, symlinks=True)`
-    now creates a symlink at `dest` instead of copying the target directory.
-  - **`temp_output_file()` descriptor cleanup:** Always closes `fd` when the `with` block
-    raises—even with `always_clean=False` (previously left open)—and holds an internal
-    duplicate descriptor on POSIX until context exit.
-  - **Recovery files and cleanup warnings:** Interrupted or failed replacements may leave
-    sibling `.<name>.<uid>.old` or `<name><uid>.partial` entries, and post-commit cleanup
-    failures emit a `RuntimeWarning`.
+See the full migration details and pre-`3.2.0` cache-key compatibility helper in the
+[v3.2.0 release notes](https://github.com/jlevy/strif/releases/tag/v3.2.0) (and
+[GitHub Releases](https://github.com/jlevy/strif/releases)).
 
 ## FAQ
 

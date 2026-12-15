@@ -7,8 +7,6 @@ from typing import Any
 
 import pytest
 
-from strif import hash_string
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 README_PATH = REPO_ROOT / "README.md"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
@@ -142,7 +140,7 @@ def test_readme_python_blocks_execute_cleanly_in_isolation(
 ):
     readme_text = README_PATH.read_text(encoding="utf-8")
     blocks = _extract_readme_python_blocks(readme_text)
-    assert len(blocks) >= 8, f"Expected at least 8 ```python blocks in README.md, got {len(blocks)}"
+    assert len(blocks) >= 7, f"Expected at least 7 ```python blocks in README.md, got {len(blocks)}"
 
     script_blocks: list[tuple[int, str]] = []
     doctest_blocks: list[tuple[int, str]] = []
@@ -155,33 +153,12 @@ def test_readme_python_blocks_execute_cleanly_in_isolation(
     assert script_blocks, "Expected runnable script blocks in README.md"
     assert doctest_blocks, "Expected at least one doctest block in README.md"
 
-    recipe_namespace: dict[str, Any] | None = None
     for idx, (line_no, code) in enumerate(script_blocks):
         block_dir = tmp_path / f"readme_block_{idx}"
         block_dir.mkdir()
         monkeypatch.chdir(block_dir)
         namespace: dict[str, Any] = {}
         exec(compile(code, f"README.md:{line_no}", "exec"), namespace)
-        if "legacy_clean_alphanum_hash" in namespace:
-            recipe_namespace = namespace
-
-    # Verify the v3.1.0 migration recipe actually runs and reproduces pre-3.2.0 formatting.
-    assert recipe_namespace is not None, "Expected legacy hash migration recipe in README.md"
-    legacy_clean_alphanum_hash = recipe_namespace["legacy_clean_alphanum_hash"]
-    legacy_file_mtime_hash = recipe_namespace["legacy_file_mtime_hash"]
-
-    assert legacy_clean_alphanum_hash("foo") == f"foo_{hash_string('foo', 'sha1').base36}"
-    long_input = "a" * 50
-    long_legacy = legacy_clean_alphanum_hash(long_input, max_length=64)
-    assert len(long_legacy) == 65  # v3.1.0 did not subtract 1 for the "_" separator.
-
-    sample_file = tmp_path / "sample-data.txt"
-    sample_file.write_text("hello", encoding="utf-8")
-    st = sample_file.stat()
-    expected_legacy_mtime = legacy_clean_alphanum_hash(
-        f"{sample_file.name}-{st.st_size}-{st.st_mtime_ns}"
-    )
-    assert legacy_file_mtime_hash(sample_file) == expected_legacy_mtime
 
     # Verify every doctest block in a fresh empty namespace.
     parser = doctest.DocTestParser()

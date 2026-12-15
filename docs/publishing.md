@@ -69,9 +69,9 @@ exact bytes to PyPI via OIDC trusted publishing, and creates the matching GitHub
    - **Major** (e.g., `v3.2.0` → `v4.0.0`): Breaking changes
 
    Documented exception: `v3.2.0` remains a minor release despite dropping end-of-life
-   Python 3.10 and shipping stricter validation and cache-key bug fixes; see “Upgrading
-   from v3.1.0” in [README.md](../README.md#upgrading-from-v310). Any release with
-   behavioral or breaking changes (including documented exceptions) requires curated
+   Python 3.10 and shipping stricter validation and cache-key bug fixes; see the
+   [v3.2.0 release notes](https://github.com/jlevy/strif/releases/tag/v3.2.0). Any release
+   with behavioral or breaking changes (including documented exceptions) requires curated
    release notes with an upgrade and breaking-changes summary in step 8.
 
 ### Create the Release
