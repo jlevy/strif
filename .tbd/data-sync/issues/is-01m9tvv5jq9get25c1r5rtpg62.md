@@ -3,9 +3,9 @@ type: is
 id: is-01m9tvv5jq9get25c1r5rtpg62
 title: Upgrade simple-modern-uv (v0.2.25 -> v0.5.0+), uv.toml, Python >=3.11, verify-only lint, and hardened CI/publish workflows
 kind: chore
-status: in_progress
+status: closed
 priority: 1
-version: 5
+version: 6
 delegate: antigravity-7bc8be6f@macbookpro
 labels: []
 dependencies:
@@ -16,9 +16,14 @@ dependencies:
 parent_id: is-01m9tvv45xxs6z0y8f8rays90d
 hold: null
 hold_until: null
+review: null
 created_at: 2026-12-14T18:08:08.790Z
-updated_at: 2026-12-14T22:30:44.397Z
+updated_at: 2026-12-15T22:53:12.889Z
 started_at: 2026-12-14T18:08:47.447Z
+closed_at: 2026-12-15T22:53:12.889Z
+close_reason: "Merged into master (f9920c7) via Stack #16 (#11, #12, #13, #14, #15, #18)."
+resolution: null
+duplicate_of: null
 ---
 
 ## Notes

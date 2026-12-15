@@ -3,18 +3,23 @@ type: is
 id: is-01ks9qsd85d8tr84krx5dc6s22
 title: Add Windows and macOS to the CI matrix
 kind: task
-status: in_progress
+status: closed
 priority: 2
-version: 3
+version: 4
 delegate: antigravity-7bc8be6f@macbookpro
 labels: []
 dependencies: []
 parent_id: is-01ks9qpwke3tyatft5y2bzrb58
 hold: null
 hold_until: null
+review: null
 created_at: 2026-05-23T06:19:02.277Z
-updated_at: 2026-12-14T22:30:45.848Z
+updated_at: 2026-12-15T22:53:12.899Z
 started_at: 2026-12-14T18:08:48.074Z
+closed_at: 2026-12-15T22:53:12.899Z
+close_reason: "Merged into master (f9920c7) via Stack #16 (#11, #12, #13, #14, #15, #18)."
+resolution: null
+duplicate_of: null
 ---
 CI currently runs ubuntu-latest only. strif is a FILE-operations library and os.replace / atomic-rename semantics differ on Windows (renaming/replacing an open or locked file behaves differently than POSIX). This is exactly the kind of library where cross-OS CI catches real bugs.
 
