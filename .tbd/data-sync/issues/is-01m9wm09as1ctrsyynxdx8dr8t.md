@@ -3,9 +3,9 @@ type: is
 id: is-01m9wm09as1ctrsyynxdx8dr8t
 title: "Address PR #18 review G: filesystem correctness and crash safety"
 kind: task
-status: in_progress
+status: closed
 priority: 1
-version: 13
+version: 14
 delegate: antigravity-7bc8be6f@spud10.local
 labels: []
 dependencies: []
@@ -24,8 +24,13 @@ child_order_hints:
   - is-01m9wm0trn18m2p5cy1rcq0srr
 hold: null
 hold_until: null
+review: null
 created_at: 2026-12-15T10:29:36.721Z
-updated_at: 2026-12-15T10:29:57.085Z
+updated_at: 2026-12-15T11:17:25.933Z
 started_at: 2026-12-15T10:29:57.084Z
+closed_at: 2026-12-15T11:17:25.933Z
+close_reason: All Review G findings dispositioned at d3df680 (deferred F8 tracked open as strif-9ldk).
+resolution: null
+duplicate_of: null
 ---
 Track all findings from PR #18 Review G (https://github.com/jlevy/strif/pull/18#pullrequestreview-6343882827).

@@ -3,9 +3,9 @@ type: is
 id: is-01m9wky92btfabmy3mwq6bms1m
 title: "Address PR #18 review E: StringTemplate, AtomicVar, hashing, and tests"
 kind: task
-status: in_progress
+status: closed
 priority: 1
-version: 16
+version: 17
 delegate: antigravity-7bc8be6f@spud10.local
 labels: []
 dependencies: []
@@ -27,8 +27,13 @@ child_order_hints:
   - is-01m9wkz3edx5bjzmyb01gew05j
 hold: null
 hold_until: null
+review: null
 created_at: 2026-12-15T10:28:30.921Z
-updated_at: 2026-12-15T10:29:00.371Z
+updated_at: 2026-12-15T11:17:17.704Z
 started_at: 2026-12-15T10:29:00.359Z
+closed_at: 2026-12-15T11:17:17.704Z
+close_reason: All Review E findings dispositioned at d3df680 (deferred F8 tracked open as strif-9ldk).
+resolution: null
+duplicate_of: null
 ---
 Track all findings from PR #18 Review E (https://github.com/jlevy/strif/pull/18#pullrequestreview-6343750216).

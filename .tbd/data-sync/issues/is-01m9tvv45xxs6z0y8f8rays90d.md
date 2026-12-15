@@ -1,11 +1,11 @@
 ---
 type: is
 id: is-01m9tvv45xxs6z0y8f8rays90d
-title: "strif v4.0: engineering review, tooling refresh, core fixes, and test overhaul"
+title: "strif v3.2: engineering review, tooling refresh, core fixes, and test overhaul"
 kind: epic
 status: open
 priority: 1
-version: 24
+version: 25
 labels: []
 dependencies: []
 child_order_hints:
@@ -32,5 +32,5 @@ child_order_hints:
   - is-01m9wkz61qnjb8dzktn9k5j49w
   - is-01m9wm09as1ctrsyynxdx8dr8t
 created_at: 2026-12-14T18:08:07.357Z
-updated_at: 2026-12-15T10:29:36.721Z
+updated_at: 2026-12-15T10:33:35.589Z
 ---

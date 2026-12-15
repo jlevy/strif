@@ -3,9 +3,9 @@ type: is
 id: is-01m9wkz61qnjb8dzktn9k5j49w
 title: "Address PR #18 review F: portability, CI/publish, Makefile, docs, and coverage"
 kind: task
-status: in_progress
+status: closed
 priority: 1
-version: 21
+version: 22
 delegate: antigravity-7bc8be6f@spud10.local
 labels: []
 dependencies: []
@@ -32,8 +32,13 @@ child_order_hints:
   - is-01m9wm06wn7bj4yce741rhvjwc
 hold: null
 hold_until: null
+review: null
 created_at: 2026-12-15T10:29:00.596Z
-updated_at: 2026-12-15T10:29:36.487Z
+updated_at: 2026-12-15T11:17:22.738Z
 started_at: 2026-12-15T10:29:36.486Z
+closed_at: 2026-12-15T11:17:22.738Z
+close_reason: All Review F findings dispositioned at d3df680 (deferred F8 tracked open as strif-9ldk).
+resolution: null
+duplicate_of: null
 ---
 Track all findings from PR #18 Review F (https://github.com/jlevy/strif/pull/18#pullrequestreview-6343827293).
