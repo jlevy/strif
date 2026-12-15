@@ -92,12 +92,17 @@ class AtomicVar(Generic[T]):
     def is_immutable(self) -> bool:
         """
         Whether the current value is treated as immutable. Tracks the current value
-        dynamically unless `is_immutable` was explicitly specified at construction.
+        dynamically unless overridden at construction or by explicit assignment.
         """
         with self.lock:
             if self._explicit_is_immutable is not None:
                 return self._explicit_is_immutable
             return value_is_immutable(self._value)
+
+    @is_immutable.setter
+    def is_immutable(self, value: bool) -> None:
+        with self.lock:
+            self._explicit_is_immutable = bool(value)
 
     @property
     def value(self) -> T:

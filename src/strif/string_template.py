@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from string import Formatter
@@ -12,21 +12,21 @@ _VALID_CONVERSIONS = (None, "s", "r", "a")
 _UNSENT = object()
 
 
-def _sample_value_for_type(expected_type: type | None) -> Any:
+def _sample_value_for_type(expected_type: type | None, *, for_format_spec: bool = False) -> Any:
     """
-    Return a safe sample value for validating a static format specification,
+    Return a safe sample value for validating a format specification,
     or `_UNSENT` if the type cannot be sampled without invoking unknown constructors.
     """
     if expected_type is None or expected_type is str:
-        return "sample"
+        return "1" if for_format_spec else "sample"
     if expected_type is bool:
-        return False
+        return True if for_format_spec else False
     if expected_type is int:
-        return 0
+        return 1 if for_format_spec else 0
     if expected_type is float:
-        return 0.0
+        return 1.0 if for_format_spec else 0.0
     if expected_type is Decimal:
-        return Decimal(0)
+        return Decimal(1) if for_format_spec else Decimal(0)
     if expected_type is datetime:
         return datetime(2000, 1, 1)
     if expected_type is date:
@@ -73,10 +73,6 @@ class StringTemplate:
     strict: bool = False
     """If True, raise a `ValueError` in `format()` when unexpected keyword arguments are passed."""
 
-    _field_types_cache: dict[str, type | None] = field(
-        init=False, repr=False, compare=False, hash=False
-    )
-
     def __post_init__(self) -> None:
         if not isinstance(self.template, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError("Template must be a string")
@@ -99,13 +95,69 @@ class StringTemplate:
                 )
             field_types[field_name] = expected_type
 
-        object.__setattr__(self, "_field_types_cache", field_types)
         self._validate_template_fragment(self.template, field_types)
+
+    def __setstate__(
+        self,
+        state: dict[str, Any] | tuple[dict[str, Any] | None, dict[str, Any] | None],
+    ) -> None:
+        if isinstance(state, tuple):
+            inst_dict, slot_state = state
+            for mapping in (inst_dict, slot_state):
+                if mapping:
+                    for key, value in mapping.items():
+                        if key != "_field_types_cache":
+                            object.__setattr__(self, key, value)
+        else:
+            for key, value in state.items():
+                if key != "_field_types_cache":
+                    object.__setattr__(self, key, value)
+        self.__post_init__()
+
+    @classmethod
+    def _expand_sample_format_specs(
+        cls, format_spec: str, field_types: dict[str, type | None]
+    ) -> list[str] | None:
+        parsed_spec = list(_FORMATTER.parse(format_spec))
+        nested_fields: dict[str, tuple[type | None, bool]] = {}
+        has_str_field = False
+        for literal, nested_field, _nested_spec, _nested_conv in parsed_spec:
+            if nested_field is None:
+                continue
+            expected = field_types[nested_field]
+            if _sample_value_for_type(expected, for_format_spec=True) is _UNSENT:
+                return None
+            after_dot = literal.endswith(".")
+            prev = nested_fields.get(nested_field)
+            nested_fields[nested_field] = (expected, after_dot or (prev[1] if prev else False))
+            if expected is None or expected is str:
+                has_str_field = True
+
+        # String/untyped nested fields can supply align, sign, fill, or width tokens, so try
+        # representative candidates (always using "1" directly after "." for precision).
+        str_defaults = ("", ">", "1") if has_str_field else ("1",)
+        candidates: list[str] = []
+        for str_default in str_defaults:
+            sample_values: dict[str, Any] = {}
+            for nested_field, (expected, after_dot) in nested_fields.items():
+                if expected is None or expected is str:
+                    sample_values[nested_field] = "1" if after_dot else str_default
+                else:
+                    sample_values[nested_field] = _sample_value_for_type(
+                        expected, for_format_spec=True
+                    )
+            candidates.append(format_spec.format(**sample_values))
+        return candidates
 
     @classmethod
     def _validate_template_fragment(
-        cls, fragment: str, field_types: dict[str, type | None]
+        cls,
+        fragment: str,
+        field_types: dict[str, type | None],
+        _depth: int = 0,
     ) -> None:
+        if _depth > 1:
+            raise ValueError("Invalid template: Max string recursion exceeded")
         try:
             parsed = list(_FORMATTER.parse(fragment))
         except ValueError as e:
@@ -126,30 +178,54 @@ class StringTemplate:
                 raise ValueError(f"Unknown conversion specifier: {conversion!r}")
 
             if format_spec:
-                if "{" in format_spec or "}" in format_spec:
-                    cls._validate_template_fragment(format_spec, field_types)
-                else:
-                    # Conversion specifiers (!r, !s, !a) convert the value to str before
-                    # format_spec is applied.
-                    sample = (
-                        "sample"
-                        if conversion is not None
-                        else _sample_value_for_type(field_types[field_name])
-                    )
-                    if sample is not _UNSENT:
-                        try:
-                            format(sample, format_spec)
-                        except (ValueError, TypeError) as e:
+                has_nested = "{" in format_spec or "}" in format_spec
+                if has_nested:
+                    cls._validate_template_fragment(format_spec, field_types, _depth + 1)
+
+                # Conversion specifiers (!r, !s, !a) convert the value to str before
+                # format_spec is applied.
+                sample = (
+                    "sample"
+                    if conversion is not None
+                    else _sample_value_for_type(field_types[field_name])
+                )
+                if sample is not _UNSENT:
+                    try:
+                        candidates = (
+                            cls._expand_sample_format_specs(format_spec, field_types)
+                            if has_nested
+                            else [format_spec]
+                        )
+                    except (ValueError, TypeError) as e:
+                        raise ValueError(
+                            "Invalid template (forgot to provide a type when using "
+                            f"non-str format strings?): {e}"
+                        ) from None
+                    if candidates is not None:
+                        last_err: Exception | None = None
+                        for candidate in candidates:
+                            try:
+                                format(sample, candidate)
+                                last_err = None
+                                break
+                            except (ValueError, TypeError) as e:
+                                last_err = e
+                        if last_err is not None:
                             raise ValueError(
                                 "Invalid template (forgot to provide a type when using "
-                                f"non-str format strings?): {e}"
+                                f"non-str format strings?): {last_err}"
                             ) from None
 
     def _field_types(self) -> dict[str, type | None]:
-        return self._field_types_cache
+        return {
+            entry[0] if isinstance(entry, tuple) else entry: (
+                entry[1] if isinstance(entry, tuple) else None
+            )
+            for entry in self.allowed_fields
+        }
 
     def format(self, **kwargs: Any) -> str:
-        field_types = self._field_types_cache
+        field_types = self._field_types()
         unexpected_keys = sorted(set(kwargs.keys()) - field_types.keys())
         if self.strict and unexpected_keys:
             raise ValueError(f"Unexpected keyword arguments: {', '.join(unexpected_keys)}")
