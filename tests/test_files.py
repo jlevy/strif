@@ -1066,9 +1066,11 @@ def test_move_file_exdev_source_substituted_with_dir_not_deleted(
         return res
 
     monkeypatch.setattr(os, "replace", exdev_replace)
-    monkeypatch.setattr(shutil, "copyfileobj", hook_copyfileobj)
-    monkeypatch.setattr(shutil, "copyfile", hook_copyfile)
-    monkeypatch.setattr(shutil, "copytree", hook_copytree)
+    if orig_kind == "dir":
+        monkeypatch.setattr(shutil, "copytree", hook_copytree)
+    else:
+        monkeypatch.setattr(shutil, "copyfileobj", hook_copyfileobj)
+        monkeypatch.setattr(shutil, "copyfile", hook_copyfile)
 
     with pytest.raises(OSError, match="Source changed"):
         move_file(src, dst, keep_backup=True, backup_suffix=".bak")
