@@ -1,3 +1,4 @@
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
@@ -10,6 +11,44 @@ __all__ = ["StringTemplate"]
 _FORMATTER = Formatter()
 _VALID_CONVERSIONS = (None, "s", "r", "a")
 _UNSENT = object()
+_STANDARD_FORMAT_TYPES = (str, int, float, bool, Decimal)
+_ALIGN_CHARS = ("<", ">", "=", "^")
+_ALIGN_PREFIX_RE = re.compile(r"^(.?[<>=^])", re.DOTALL)
+_DIGIT_RUN_RE = re.compile(r"\d+")
+_NON_TRAILING_STR_CANDIDATES = ("", ">", "1")
+_TRAILING_STR_CANDIDATES = ("", "s", "f", "d", "x", ">", "1")
+_TRAILING_AFTER_DOT_STR_CANDIDATES = ("1", "1f")
+
+
+def _bound_format_spec_for_validation(spec: str, sample: Any) -> str:
+    """
+    Clamp numeric widths and precisions in standard format specs so validation stays O(1)
+    regardless of rendered output size, while preserving format-flag validity.
+    """
+    if not spec or not isinstance(sample, _STANDARD_FORMAT_TYPES):
+        return spec
+
+    prefix_match = _ALIGN_PREFIX_RE.match(spec)
+    prefix = prefix_match.group(1) if prefix_match else ""
+    rest = spec[len(prefix) :]
+
+    def clamp(match: re.Match[str]) -> str:
+        digits = match.group(0)
+        if match.start() > 0 and rest[match.start() - 1] == ".":
+            return "0" if digits == "0" else "1"
+        if (
+            not prefix
+            and match.start() == 0
+            and rest[match.end() : match.end() + 1] in _ALIGN_CHARS
+        ):
+            return "11"
+        if digits == "0":
+            return "0"
+        if digits.startswith("0") and len(digits) > 1:
+            return "01"
+        return "1"
+
+    return prefix + _DIGIT_RUN_RE.sub(clamp, rest)
 
 
 def _sample_value_for_type(expected_type: type | None, *, for_format_spec: bool = False) -> Any:
@@ -120,7 +159,14 @@ class StringTemplate:
     ) -> list[str] | None:
         parsed_spec = list(_FORMATTER.parse(format_spec))
         nested_fields: dict[str, tuple[type | None, bool]] = {}
-        has_str_field = False
+        trailing_str_field: str | None = None
+        if parsed_spec:
+            last_field = parsed_spec[-1][1]
+            if last_field is not None:
+                last_type = field_types[last_field]
+                if last_type is None or last_type is str:
+                    trailing_str_field = last_field
+
         for literal, nested_field, _nested_spec, _nested_conv in parsed_spec:
             if nested_field is None:
                 continue
@@ -130,23 +176,52 @@ class StringTemplate:
             after_dot = literal.endswith(".")
             prev = nested_fields.get(nested_field)
             nested_fields[nested_field] = (expected, after_dot or (prev[1] if prev else False))
-            if expected is None or expected is str:
-                has_str_field = True
 
-        # String/untyped nested fields can supply align, sign, fill, or width tokens, so try
-        # representative candidates (always using "1" directly after "." for precision).
-        str_defaults = ("", ">", "1") if has_str_field else ("1",)
+        has_other_str_field = any(
+            (expected is None or expected is str) and not after_dot and name != trailing_str_field
+            for name, (expected, after_dot) in nested_fields.items()
+        )
+        # String/untyped nested fields can supply align, sign, fill, width, or (at the
+        # trailing position) presentation-type tokens, so try representative candidates
+        # (keeping "1" directly after "." for precision).
+        str_defaults = _NON_TRAILING_STR_CANDIDATES if has_other_str_field else ("1",)
+        if trailing_str_field is not None:
+            trailing_after_dot = nested_fields[trailing_str_field][1]
+            trailing_defaults: tuple[str | None, ...] = (
+                _TRAILING_AFTER_DOT_STR_CANDIDATES
+                if trailing_after_dot
+                else _TRAILING_STR_CANDIDATES
+            )
+        else:
+            trailing_defaults = (None,)
+
         candidates: list[str] = []
         for str_default in str_defaults:
-            sample_values: dict[str, Any] = {}
-            for nested_field, (expected, after_dot) in nested_fields.items():
-                if expected is None or expected is str:
-                    sample_values[nested_field] = "1" if after_dot else str_default
-                else:
-                    sample_values[nested_field] = _sample_value_for_type(
-                        expected, for_format_spec=True
-                    )
-            candidates.append(format_spec.format(**sample_values))
+            for trailing_default in trailing_defaults:
+                sample_values: dict[str, Any] = {}
+                for nested_field, (expected, after_dot) in nested_fields.items():
+                    if nested_field == trailing_str_field and trailing_default is not None:
+                        sample_values[nested_field] = trailing_default
+                    elif expected is None or expected is str:
+                        sample_values[nested_field] = "1" if after_dot else str_default
+                    else:
+                        sample_values[nested_field] = _sample_value_for_type(
+                            expected, for_format_spec=True
+                        )
+                parts: list[str] = []
+                for literal, nested_field, nested_spec, nested_conv in parsed_spec:
+                    parts.append(literal)
+                    if nested_field is None:
+                        continue
+                    val = sample_values[nested_field]
+                    if nested_conv is not None:
+                        val = _FORMATTER.convert_field(val, nested_conv)
+                    if nested_spec:
+                        bounded_nested = _bound_format_spec_for_validation(nested_spec, val)
+                        parts.append(format(val, bounded_nested))
+                    else:
+                        parts.append(format(val, ""))
+                candidates.append("".join(parts))
         return candidates
 
     @classmethod
@@ -205,7 +280,7 @@ class StringTemplate:
                         last_err: Exception | None = None
                         for candidate in candidates:
                             try:
-                                format(sample, candidate)
+                                format(sample, _bound_format_spec_for_validation(candidate, sample))
                                 last_err = None
                                 break
                             except (ValueError, TypeError) as e:

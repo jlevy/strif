@@ -7,6 +7,7 @@ More information: https://github.com/jlevy/strif
 
 import atexit
 import base64
+import ctypes
 import errno
 import hashlib
 import math
@@ -17,6 +18,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Generator, Sequence, Sized
 from contextlib import contextmanager
@@ -24,6 +26,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+
+_fcntl: Any
+if sys.platform != "win32":
+    import fcntl as _fcntl
+else:
+    _fcntl = None
 
 __all__ = (
     "DEV_NULL",
@@ -441,6 +449,10 @@ _LINK_UNSUPPORTED_WINERRORS = frozenset((1, 50))  # ERROR_INVALID_FUNCTION, ERRO
 _NO_CLOBBER_COLLISION_ERRNOS = frozenset(
     (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR, errno.EISDIR, errno.EACCES)
 )
+_DARWIN_AT_FDCWD = -2
+_DARWIN_RENAME_EXCL = 4
+_LINUX_AT_FDCWD = -100
+_LINUX_RENAME_NOREPLACE = 1
 
 
 def _is_link_unsupported_error(e: OSError) -> bool:
@@ -448,6 +460,74 @@ def _is_link_unsupported_error(e: OSError) -> bool:
         e.errno in _LINK_UNSUPPORTED_ERRNOS
         or getattr(e, "winerror", None) in _LINK_UNSUPPORTED_WINERRORS
     )
+
+
+def _rename_noreplace_posix(src: Path, dest: Path) -> None:
+    """
+    Atomically rename `src` to `dest` on POSIX without overwriting an existing target.
+    Raises `FileExistsError` on collision (including an empty directory) and `OSError`
+    (e.g. `EXDEV`, `ENOTSUP`, `EINVAL`, `ENOSYS`) if unsupported or failed.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename_fn: Any
+    if sys.platform == "darwin":
+        rename_fn = getattr(libc, "renameatx_np", None)
+        at_fdcwd = _DARWIN_AT_FDCWD
+        flags = _DARWIN_RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        rename_fn = getattr(libc, "renameat2", None)
+        at_fdcwd = _LINUX_AT_FDCWD
+        flags = _LINUX_RENAME_NOREPLACE
+    else:
+        rename_fn = None
+        at_fdcwd = 0
+        flags = 0
+
+    if rename_fn is None:
+        raise OSError(
+            errno.ENOTSUP,
+            "Atomic no-replace rename is not supported on this platform",
+            str(dest),
+        )
+
+    rename_fn.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    rename_fn.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    rc: int = rename_fn(at_fdcwd, os.fsencode(src), at_fdcwd, os.fsencode(dest), flags)
+    if rc == 0:
+        return
+
+    err = ctypes.get_errno()
+    if err == errno.EEXIST or (
+        err in (errno.ENOTEMPTY, errno.ENOTDIR, errno.EISDIR) and os.path.lexists(dest)
+    ):
+        raise FileExistsError(err, os.strerror(err), str(dest))
+    raise OSError(err, os.strerror(err), str(src), None, str(dest))
+
+
+def _rename_noreplace_nt(src: Path, dest: Path) -> None:
+    """
+    Atomically rename `src` to `dest` on Windows, where `os.rename()` is natively
+    non-replacing (raising `FileExistsError` if `dest` exists).
+    """
+    if os.path.lexists(dest):
+        raise FileExistsError(f"Destination file already exists: {quote_if_needed(dest)}")
+    try:
+        os.rename(src, dest)
+    except FileExistsError:
+        raise
+    except OSError as e:
+        if e.errno in _NO_CLOBBER_COLLISION_ERRNOS and os.path.lexists(dest):
+            raise FileExistsError(
+                f"Destination file already exists: {quote_if_needed(dest)}"
+            ) from e
+        raise
 
 
 def _validate_suffix(suffix: str, param_name: str, *, allow_empty: bool = False) -> None:
@@ -469,19 +549,108 @@ def _is_real_dir(path: Path) -> bool:
     return path.is_dir() and not path.is_symlink()
 
 
+def _same_inode(a_stat: os.stat_result, path: Path) -> bool:
+    try:
+        return os.path.samestat(a_stat, os.lstat(path))
+    except OSError:
+        return False
+
+
+def _same_parent_dir(a: Path, b: Path) -> bool:
+    if a.parent.resolve() == b.parent.resolve():
+        return True
+    try:
+        return os.path.samestat(os.stat(a.parent), os.stat(b.parent))
+    except OSError:
+        return False
+
+
+def _same_source_identity(orig_stat: os.stat_result, cur_stat: os.stat_result) -> bool:
+    return os.path.samestat(orig_stat, cur_stat) and stat.S_IFMT(cur_stat.st_mode) == stat.S_IFMT(
+        orig_stat.st_mode
+    )
+
+
+def _format_recovery_paths(*paths: Path | None) -> str:
+    surviving = [quote_if_needed(p) for p in paths if p is not None and os.path.lexists(p)]
+    if not surviving:
+        return ""
+    return f"; surviving recovery paths: {', '.join(surviving)}"
+
+
 def _displace_path(dest: Path) -> Path:
     displaced = dest.with_name(f".{dest.name}.{new_uid()}.old")
     os.replace(dest, displaced)
     return displaced
 
 
-def _restore_displaced(displaced: Path | None, dest: Path) -> None:
+def _restore_displaced(
+    displaced: Path | None,
+    dest: Path,
+    orig_err: BaseException | None = None,
+) -> None:
     if displaced is None:
         return
     try:
         os.replace(displaced, dest)
-    except OSError:
+    except OSError as rollback_err:
+        note = _format_recovery_paths(displaced, dest)
+        if orig_err is not None:
+            raise OSError(
+                rollback_err.errno,
+                f"Rollback failed after error ({orig_err}): {rollback_err}{note}",
+                str(dest),
+            ) from orig_err
+        raise OSError(
+            rollback_err.errno,
+            f"Rollback failed: {rollback_err}{note}",
+            str(dest),
+        ) from rollback_err
+
+
+def _rollback_hardlinked_backup(
+    backup_path: Path,
+    displaced_backup: Path | None,
+    orig_err: BaseException,
+) -> None:
+    try:
+        os.unlink(backup_path)
+    except FileNotFoundError:
         pass
+    except OSError as rollback_err:
+        note = _format_recovery_paths(backup_path, displaced_backup)
+        raise OSError(
+            rollback_err.errno,
+            f"Rollback failed after error ({orig_err}): {rollback_err}{note}",
+            str(backup_path),
+        ) from orig_err
+    _restore_displaced(displaced_backup, backup_path, orig_err)
+
+
+def _rollback_moved_backup(
+    dest: Path,
+    backup_path: Path,
+    displaced_backup: Path | None,
+    orig_err: BaseException,
+) -> None:
+    if os.path.lexists(dest):
+        note = _format_recovery_paths(backup_path, displaced_backup)
+        raise OSError(
+            errno.EEXIST,
+            f"Rollback could not restore {quote_if_needed(dest)} after error "
+            f"({orig_err}) because destination is occupied{note}",
+            str(dest),
+        ) from orig_err
+    try:
+        os.replace(backup_path, dest)
+    except OSError as rollback_err:
+        note = _format_recovery_paths(backup_path, displaced_backup)
+        raise OSError(
+            rollback_err.errno,
+            f"Rollback failed after error ({orig_err}): {rollback_err}{note}",
+            str(dest),
+        ) from orig_err
+    _restore_displaced(displaced_backup, backup_path, orig_err)
 
 
 def _replace_with_recovery(staged: Path, dest: Path, *, allow_dir_replace: bool) -> None:
@@ -509,8 +678,8 @@ def _replace_with_recovery(staged: Path, dest: Path, *, allow_dir_replace: bool)
 
     try:
         staged.replace(dest)
-    except BaseException:
-        _restore_displaced(displaced, dest)
+    except BaseException as err:
+        _restore_displaced(displaced, dest, err)
         raise
 
     if displaced is not None:
@@ -546,20 +715,15 @@ def _commit_with_backup(
         except FileNotFoundError:
             _restore_displaced(displaced_backup, backup_path)
             displaced_backup = None
-        except BaseException:
-            _restore_displaced(displaced_backup, backup_path)
+        except BaseException as err:
+            _restore_displaced(displaced_backup, backup_path, err)
             raise
 
     try:
         _replace_with_recovery(staged, dest, allow_dir_replace=allow_dir_replace)
-    except BaseException:
-        if moved_to_backup and not os.path.lexists(dest):
-            try:
-                os.replace(backup_path, dest)
-            except OSError:
-                pass
-            else:
-                _restore_displaced(displaced_backup, backup_path)
+    except BaseException as err:
+        if moved_to_backup:
+            _rollback_moved_backup(dest, backup_path, displaced_backup, err)
         raise
 
     if displaced_backup is not None:
@@ -567,22 +731,28 @@ def _commit_with_backup(
 
 
 def _paths_overlap(a: Path, b: Path, a_stat: os.stat_result) -> bool:
-    if a.parent.resolve() == b.parent.resolve() and a.name == b.name:
+    if not _same_parent_dir(a, b):
+        return False
+    if a.name == b.name:
         return True
     if os.path.lexists(b):
         try:
             b_stat = os.lstat(b)
         except OSError:
             return False
-        if os.path.samestat(a_stat, b_stat):
+        if os.path.samestat(a_stat, b_stat) and (
+            a.name.casefold() == b.name.casefold() or a_stat.st_nlink == 1
+        ):
             return True
     return False
 
 
-def _publish_no_clobber(src: Path, dest: Path, *, is_staged: bool) -> None:
+def _publish_no_clobber(src: Path, dest: Path) -> None:
     """
     Publish `src` to `dest` without overwriting any existing or concurrently created target.
     Raises `FileExistsError` on collision while leaving both `src` and `dest` intact.
+    Once `os.link()` or `os.symlink()` commits `dest`, never unlinks `dest` if removing `src`
+    fails, so a competing writer's replacement at `dest` can never be deleted.
     """
     src_stat = os.lstat(src)
     if stat.S_ISREG(src_stat.st_mode):
@@ -593,54 +763,84 @@ def _publish_no_clobber(src: Path, dest: Path, *, is_staged: bool) -> None:
         except OSError as e:
             if not _is_link_unsupported_error(e):
                 raise
-            if os.path.lexists(dest):
-                raise FileExistsError(
-                    f"Destination file already exists: {quote_if_needed(dest)}"
-                ) from e
-            try:
-                os.rename(src, dest)
-            except OSError as rename_err:
-                if rename_err.errno in _NO_CLOBBER_COLLISION_ERRNOS and os.path.lexists(dest):
-                    raise FileExistsError(
-                        f"Destination file already exists: {quote_if_needed(dest)}"
-                    ) from rename_err
-                raise
+            if os.name == "nt":
+                _rename_noreplace_nt(src, dest)
+            else:
+                _rename_noreplace_posix(src, dest)
             return
-
-        try:
-            os.unlink(src)
-        except BaseException:
-            if not is_staged and os.path.lexists(src):
-                try:
-                    os.unlink(dest)
-                except OSError:
-                    pass
-            raise
+        os.unlink(src)
         return
 
     if stat.S_ISLNK(src_stat.st_mode):
         os.symlink(os.readlink(src), dest, target_is_directory=src.is_dir())
-        try:
-            os.unlink(src)
-        except BaseException:
-            if not is_staged and os.path.lexists(src):
-                try:
-                    os.unlink(dest)
-                except OSError:
-                    pass
-            raise
+        os.unlink(src)
         return
 
-    if os.path.lexists(dest):
-        raise FileExistsError(f"Destination file already exists: {quote_if_needed(dest)}")
+    if os.name == "nt":
+        _rename_noreplace_nt(src, dest)
+    else:
+        _rename_noreplace_posix(src, dest)
+
+
+def _move_same_inode_with_backup(
+    src_path: Path,
+    dest_path: Path,
+    dest_stat: os.stat_result,
+    backup_path: Path,
+) -> None:
+    """
+    Complete `move_file()` when `src_path` and `dest_path` are distinct hard-link names for
+    the same inode (where POSIX `rename()` would be a no-op). Prepares `backup_path` before
+    unlinking `src_path`.
+    """
+    if _same_inode(dest_stat, backup_path):
+        os.unlink(src_path)
+        return
+
+    bak_tmp = dest_path.with_name(f".{dest_path.name}.{new_uid()}.bak_tmp")
+    if stat.S_ISREG(dest_stat.st_mode):
+        try:
+            os.link(dest_path, bak_tmp)
+        except OSError as e:
+            if not _is_link_unsupported_error(e):
+                raise
+            try:
+                _stage_copy(dest_path, bak_tmp, symlinks=True, preserve_mode=True)
+            except BaseException:
+                rmtree_or_file(bak_tmp, ignore_errors=True)
+                raise
+    else:
+        try:
+            _stage_copy(dest_path, bak_tmp, symlinks=True, preserve_mode=True)
+        except BaseException:
+            rmtree_or_file(bak_tmp, ignore_errors=True)
+            raise
+
+    displaced_backup: Path | None = None
+    if os.path.lexists(backup_path):
+        try:
+            displaced_backup = _displace_path(backup_path)
+        except FileNotFoundError:
+            displaced_backup = None
+        except BaseException:
+            rmtree_or_file(bak_tmp, ignore_errors=True)
+            raise
+
     try:
-        os.rename(src, dest)
-    except OSError as e:
-        if e.errno in _NO_CLOBBER_COLLISION_ERRNOS and os.path.lexists(dest):
-            raise FileExistsError(
-                f"Destination file already exists: {quote_if_needed(dest)}"
-            ) from e
+        bak_tmp.replace(backup_path)
+    except BaseException as err:
+        rmtree_or_file(bak_tmp, ignore_errors=True)
+        _restore_displaced(displaced_backup, backup_path, err)
         raise
+
+    try:
+        os.unlink(src_path)
+    except BaseException as err:
+        _rollback_hardlinked_backup(backup_path, displaced_backup, err)
+        raise
+
+    if displaced_backup is not None:
+        rmtree_or_file(displaced_backup, ignore_errors=True)
 
 
 def _move_file_same_device(
@@ -651,7 +851,7 @@ def _move_file_same_device(
     backup_path: Path | None,
 ) -> None:
     if backup_path is None:
-        _publish_no_clobber(src_path, dest_path, is_staged=False)
+        _publish_no_clobber(src_path, dest_path)
         return
 
     try:
@@ -660,9 +860,14 @@ def _move_file_same_device(
         os.replace(src_path, dest_path)
         return
 
-    # Keep a regular file dest_path live via hardlink while attempting os.replace().
-    # Only applies when src_path is not a directory (replacing a file with a dir fails with ENOTDIR).
+    # Case 1: Regular file dest_path and non-dir src_path. Keep dest_path continuously live
+    # by committing the hardlinked backup BEFORE replacing dest_path with src_path.
     if stat.S_ISREG(dest_stat.st_mode) and not stat.S_ISDIR(src_stat.st_mode):
+        if _same_inode(dest_stat, backup_path):
+            # backup_path already links dest_path's inode; replace dest_path directly.
+            os.replace(src_path, dest_path)
+            return
+
         bak_tmp = dest_path.with_name(f".{dest_path.name}.{new_uid()}.bak_tmp")
         try:
             os.link(dest_path, bak_tmp)
@@ -673,29 +878,113 @@ def _move_file_same_device(
             if not _is_link_unsupported_error(e):
                 raise
         else:
+            displaced_backup: Path | None = None
+            if os.path.lexists(backup_path):
+                try:
+                    displaced_backup = _displace_path(backup_path)
+                except FileNotFoundError:
+                    displaced_backup = None
+                except BaseException:
+                    rmtree_or_file(bak_tmp, ignore_errors=True)
+                    raise
+
+            try:
+                bak_tmp.replace(backup_path)
+            except BaseException as err:
+                rmtree_or_file(bak_tmp, ignore_errors=True)
+                _restore_displaced(displaced_backup, backup_path, err)
+                raise
+
             try:
                 os.replace(src_path, dest_path)
-            except BaseException:
-                rmtree_or_file(bak_tmp, ignore_errors=True)
+            except BaseException as err:
+                _rollback_hardlinked_backup(backup_path, displaced_backup, err)
                 raise
-            _replace_with_recovery(bak_tmp, backup_path, allow_dir_replace=True)
+
+            if displaced_backup is not None:
+                rmtree_or_file(displaced_backup, ignore_errors=True)
             return
 
-    # Non-regular dest_path, directory src_path, or hardlinks unsupported: displace dest_path
-    # recoverably and restore immediately on EXDEV or any other failure.
+    # Case 2: Non-regular dest_path, directory src_path, or hardlinks unsupported.
+    # Commit dest_path -> backup_path BEFORE touching src_path so any backup failure leaves
+    # src_path, dest_path, and any prior backup_path intact at their original paths.
+    displaced_backup = None
+    if os.path.lexists(backup_path):
+        try:
+            displaced_backup = _displace_path(backup_path)
+        except FileNotFoundError:
+            displaced_backup = None
+
     try:
-        displaced_dest = _displace_path(dest_path)
+        dest_path.replace(backup_path)
     except FileNotFoundError:
+        _restore_displaced(displaced_backup, backup_path)
         os.replace(src_path, dest_path)
         return
+    except BaseException as err:
+        _restore_displaced(displaced_backup, backup_path, err)
+        raise
 
     try:
         os.replace(src_path, dest_path)
-    except BaseException:
-        _restore_displaced(displaced_dest, dest_path)
+    except BaseException as err:
+        _rollback_moved_backup(dest_path, backup_path, displaced_backup, err)
         raise
 
-    _replace_with_recovery(displaced_dest, backup_path, allow_dir_replace=True)
+    if displaced_backup is not None:
+        rmtree_or_file(displaced_backup, ignore_errors=True)
+
+
+def _remove_moved_source(src_path: Path, orig_stat: os.stat_result) -> None:
+    """
+    Remove `src_path` after a cross-device move only if it still refers to the exact
+    original file or directory captured in `orig_stat`. Never switches from unlinking a
+    non-directory source to recursive directory removal.
+    """
+    stale_errno: int = getattr(errno, "ESTALE", errno.EINVAL)
+    try:
+        cur_stat = os.lstat(src_path)
+    except FileNotFoundError:
+        return
+
+    if not _same_source_identity(orig_stat, cur_stat):
+        raise OSError(
+            stale_errno,
+            f"Source changed during cross-device move; refusing to remove "
+            f"{quote_if_needed(src_path)}",
+            str(src_path),
+        )
+
+    if not stat.S_ISDIR(orig_stat.st_mode):
+        try:
+            os.unlink(src_path)
+        except FileNotFoundError:
+            return
+        return
+
+    claimed = src_path.with_name(f".{src_path.name}.{new_uid()}.moving")
+    try:
+        os.replace(src_path, claimed)
+    except FileNotFoundError:
+        return
+    claimed_stat = os.lstat(claimed)
+    if not _same_source_identity(orig_stat, claimed_stat):
+        try:
+            os.replace(claimed, src_path)
+        except OSError as restore_err:
+            raise OSError(
+                stale_errno,
+                f"Source changed during cross-device move and could not restore "
+                f"{quote_if_needed(claimed)} to {quote_if_needed(src_path)}",
+                str(src_path),
+            ) from restore_err
+        raise OSError(
+            stale_errno,
+            f"Source changed during cross-device move; refusing to remove "
+            f"{quote_if_needed(src_path)}",
+            str(src_path),
+        )
+    shutil.rmtree(claimed)
 
 
 def move_to_backup(
@@ -782,21 +1071,37 @@ def move_file(
 
     src_stat = os.lstat(src_path)
     dest_exists = os.path.lexists(dest_path)
-    is_case_only_rename = False
-    if dest_exists and src_path.parent.resolve() == dest_path.parent.resolve():
-        if src_path.name == dest_path.name:
-            return
-        dest_stat = os.lstat(dest_path)
-        # On case-insensitive filesystems (macOS APFS/HFS+, Windows NTFS), foo.txt -> FOO.txt
-        # resolves to the same directory entry and must rename in place without backing up src.
-        if os.path.samestat(src_stat, dest_stat) and (
-            src_path.name.casefold() == dest_path.name.casefold() or src_stat.st_nlink == 1
-        ):
-            is_case_only_rename = True
+    dest_stat: os.stat_result | None = None
+    same_inode_dest = False
+    if dest_exists:
+        try:
+            dest_stat = os.lstat(dest_path)
+        except FileNotFoundError:
+            dest_exists = False
+        else:
+            if _same_parent_dir(src_path, dest_path):
+                if src_path.name == dest_path.name:
+                    return
+                # On case-insensitive filesystems (macOS APFS/HFS+, Windows NTFS), foo.txt -> FOO.txt
+                # resolves to the same directory entry and must rename in place without backing up src.
+                if os.path.samestat(src_stat, dest_stat) and (
+                    src_path.name.casefold() == dest_path.name.casefold() or src_stat.st_nlink == 1
+                ):
+                    os.replace(src_path, dest_path)
+                    return
+            if os.path.samestat(src_stat, dest_stat):
+                same_inode_dest = True
 
-    if is_case_only_rename:
-        os.replace(src_path, dest_path)
-        return
+    if stat.S_ISDIR(src_stat.st_mode):
+        src_resolved = src_path.resolve()
+        dest_parent_resolved = dest_path.parent.resolve(strict=False)
+        if dest_parent_resolved == src_resolved or dest_parent_resolved.is_relative_to(
+            src_resolved
+        ):
+            raise ValueError(
+                f"Cannot move directory {quote_if_needed(src_path)} into itself "
+                f"({quote_if_needed(dest_path)})"
+            )
 
     backup_path: Path | None = None
     if keep_backup:
@@ -810,8 +1115,13 @@ def move_file(
     elif dest_exists:
         raise FileExistsError(f"Destination file already exists: {quote_if_needed(dest_path)}")
 
+    if same_inode_dest:
+        assert backup_path is not None and dest_stat is not None
+        _move_same_inode_with_backup(src_path, dest_path, dest_stat, backup_path)
+        return
+
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    same_device = src_stat.st_dev == os.lstat(dest_path.parent).st_dev
+    same_device = src_stat.st_dev == os.stat(dest_path.parent).st_dev
 
     if same_device:
         try:
@@ -826,13 +1136,13 @@ def move_file(
     try:
         _stage_copy(src_path, staged, symlinks=True, preserve_mode=True)
         if backup_path is None:
-            _publish_no_clobber(staged, dest_path, is_staged=True)
+            _publish_no_clobber(staged, dest_path)
         else:
             _commit_with_backup(staged, dest_path, backup_path, allow_dir_replace=True)
     except BaseException:
         rmtree_or_file(staged, ignore_errors=True)
         raise
-    rmtree_or_file(src_path)
+    _remove_moved_source(src_path, src_stat)
 
 
 def make_parent_dirs(path: str | Path, mode: int = 0o777) -> Path:
@@ -986,6 +1296,35 @@ def atomic_write_bytes(
             tmp_path.write_bytes(data)
 
 
+def _is_same_open_file_description(
+    probe_fd: int | None, fd: int, orig_stat: os.stat_result
+) -> bool:
+    """
+    Verify that `fd` still refers to the open file created by `temp_output_file()`.
+    On POSIX, compares Open File Description identity against `probe_fd` (a `dup` of `fd`)
+    by toggling `O_NONBLOCK`, so closing `fd` and reopening even the same path returns `False`.
+    On non-POSIX platforms, falls back to `os.path.samestat()`.
+    """
+    if not os.path.samestat(orig_stat, os.fstat(fd)):
+        return False
+    o_nonblock: int = getattr(os, "O_NONBLOCK", 0)
+    if probe_fd is None or _fcntl is None or not o_nonblock:
+        return True
+    probe_fl: int = _fcntl.fcntl(probe_fd, _fcntl.F_GETFL)
+    fd_fl: int = _fcntl.fcntl(fd, _fcntl.F_GETFL)
+    if fd_fl != probe_fl:
+        return False
+    toggled_fl = probe_fl ^ o_nonblock
+    _fcntl.fcntl(probe_fd, _fcntl.F_SETFL, toggled_fl)
+    try:
+        return bool(_fcntl.fcntl(fd, _fcntl.F_GETFL) == toggled_fl)
+    finally:
+        try:
+            _fcntl.fcntl(probe_fd, _fcntl.F_SETFL, probe_fl)
+        except OSError:
+            pass
+
+
 @contextmanager
 def temp_output_file(
     prefix: str = "tmp",
@@ -997,7 +1336,12 @@ def temp_output_file(
     """
     A context manager for creating a temporary file deleted on normal exit.
 
-    The returned OS file descriptor is always closed on exit (even on exception).
+    This context manager owns the returned OS file descriptor `fd` and always closes it on
+    exit (even on exception). On POSIX, exit verifies Open File Description identity so even
+    closing `fd` and reopening the same path will not close the caller's new handle; on
+    Windows, exit guards against different-file FD reuse via `os.path.samestat()`. Callers
+    that need an independently owned handle should open `path` or call `os.dup(fd)`.
+
     By default (`always_clean=False`), the file itself is retained on exception for
     debugging; pass `always_clean=True` to delete it unconditionally.
 
@@ -1009,8 +1353,11 @@ def temp_output_file(
         Path(dir).mkdir(parents=True, exist_ok=True)
 
     fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=str(dir) if dir else None)
+    probe_fd: int | None = None
     try:
         orig_stat = os.fstat(fd)
+        if os.name == "posix" and _fcntl is not None:
+            probe_fd = os.dup(fd)
     except BaseException:
         try:
             os.close(fd)
@@ -1026,12 +1373,18 @@ def temp_output_file(
         exited_cleanly = True
     finally:
         # Always close fd so exceptions don't leak OS file descriptors, while verifying it
-        # still refers to the temp file we opened so a reused fd is never closed.
+        # still refers to our original Open File Description so a reused fd is never closed.
         try:
-            if os.path.samestat(orig_stat, os.fstat(fd)):
+            if _is_same_open_file_description(probe_fd, fd, orig_stat):
                 os.close(fd)
         except OSError:
             pass
+        finally:
+            if probe_fd is not None:
+                try:
+                    os.close(probe_fd)
+                except OSError:
+                    pass
         if exited_cleanly or always_clean:
             rmtree_or_file(result[1], ignore_errors=True)
 
@@ -1075,10 +1428,12 @@ def _copy_file_to_staged(
     *,
     preserve_mode: bool = False,
 ) -> None:
+    st = os.stat(source_path)
+    if stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+        raise shutil.SpecialFileError(f"`{source_path}` is a named pipe or socket")
     if tmp_path == Path(os.devnull):
         shutil.copyfile(source_path, tmp_path)
         return
-    st = os.stat(source_path)
     if os.name == "posix":
         src_mode = stat.S_IMODE(st.st_mode) & 0o777
         with source_path.open("rb") as src_f:
