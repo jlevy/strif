@@ -4,8 +4,9 @@
 
 .DEFAULT_GOAL := default
 
-# Use only the checked-in project configuration. Otherwise uv merges user- and
-# system-level settings into uv.lock, which can make it fail on another machine.
+# Use only the checked-in uv.toml (which sets required-version and exclude-newer).
+# Otherwise uv merges user- and system-level settings into uv.lock, which can make
+# it fail on another machine.
 UV_CONFIG_FILE := $(CURDIR)/uv.toml
 export UV_CONFIG_FILE
 
@@ -34,17 +35,20 @@ lint-check:
 test:
 	uv run --locked pytest
 
-# Single verify-only handoff gate, matching CI.
-check: lint-check test
+# Verify-only handoff gate, matching CI (does not modify files or uv.lock).
+check:
+	uv lock --check
+	uv run --locked python devtools/lint.py --check
+	uv run --locked pytest
 
 upgrade:
 	uv sync --upgrade --all-extras --all-groups
 
 # install-locked verifies uv.lock; --no-sync reuses that synced interpreter for the build.
 build: install-locked
-	rm -rf dist/
 	py="$$(uv run --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')" && \
-		uv build --no-build-isolation --python "$$py"
+		uv build --clear --no-build-isolation --offline --python "$$py"
+	rm -f dist/.gitignore
 
 verify-package: build
 	uv run --locked python devtools/verify_package.py --dist-dir dist

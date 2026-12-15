@@ -117,6 +117,13 @@ def test_publish_workflow_guards_every_privileged_job_and_checks_master_ancestry
     assert not _WRITE_PERMISSION_RE.search(build_job)
     assert "git merge-base --is-ancestor" in build_job
     assert EXPECTED_TAG_PUSH_GUARD in build_job
+    assert "require-checksums: true" in build_job
+
+    publish_job = jobs["publish-pypi"]
+    assert "actions/checkout@" not in publish_job, "publish-pypi must remain checkout-free"
+    assert 'UV_NO_CONFIG: "1"' in publish_job
+    assert "require-checksums: true" in publish_job
+    assert "cache-mode: none" in text
 
 
 def test_workflows_and_makefile_keep_uv_toml_single_source_of_truth_and_aligned_build():
@@ -126,11 +133,14 @@ def test_workflows_and_makefile_keep_uv_toml_single_source_of_truth_and_aligned_
             f"{workflow_path.name} should rely on uv.toml instead of setting UV_EXCLUDE_NEWER"
         )
         assert "UV_CONFIG_FILE: ${{ github.workspace }}/uv.toml" in text
-        assert "uv build --no-build-isolation --python" in text
+        assert "require-checksums: true" in text
+        assert "uv build --clear --no-build-isolation --offline --python" in text
 
     makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
     assert re.search(r"^unexport UV_EXCLUDE_NEWER\s*$", makefile_text, re.MULTILINE)
     assert not re.search(r"^export UV_EXCLUDE_NEWER\b", makefile_text, re.MULTILINE)
+    assert "uv lock --check" in makefile_text
+    assert "uv build --clear --no-build-isolation --offline --python" in makefile_text
     assert "--locked --no-sync" not in makefile_text
     assert "--no-sync --locked" not in makefile_text
 

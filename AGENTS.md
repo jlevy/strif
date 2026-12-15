@@ -72,15 +72,15 @@ The `Makefile` wraps the common commands:
 make install         # uv sync --all-extras --all-groups (install all deps into .venv)
 make lint            # auto-format and lint: codespell, ruff check --fix, ruff format, basedpyright
 make lint-check      # check-only variant, matching CI (fails instead of fixing)
-make test            # uv run pytest
-make check           # verify-only handoff gate: lint-check + test
-make build           # locked, non-isolated uv build (wheel and sdist)
+make test            # uv run --locked pytest
+make check           # verify-only handoff gate: uv lock --check, locked lint-check, and pytest
+make build           # locked, non-isolated, offline uv build (wheel and sdist)
 make verify-package  # build + verify sdist hygiene, wheel contents, and clean-venv smoke test
 ```
 
 Or call uv directly with the checked-in configuration:
-`UV_CONFIG_FILE=uv.toml uv run pytest tests/test_files.py` or
-`UV_CONFIG_FILE=uv.toml uv add --dev --exclude-newer "14 days" some-package`.
+`UV_CONFIG_FILE="$PWD/uv.toml" uv run pytest tests/test_files.py` or
+`UV_CONFIG_FILE="$PWD/uv.toml" uv add --dev some-package`.
 
 ## Architecture Overview
 
@@ -106,10 +106,12 @@ Or call uv directly with the checked-in configuration:
 - **Lint/format**: ruff (line length 100) plus codespell; type checking is
   [basedpyright](https://docs.basedpyright.com/). Tool settings live in
   `pyproject.toml`; project-owned uv settings live in `uv.toml`. Run `make check` before
-  pushing.
+  handing off changes.
 - **Dependencies**: add dev dependencies with
-  `UV_CONFIG_FILE=uv.toml uv add --dev --exclude-newer "14 days"`. Commit `uv.lock`.
-  Don’t use pip, poetry, or requirements.txt.
+  `UV_CONFIG_FILE="$PWD/uv.toml" uv add --dev`; `uv.toml` enforces the 14-day cool-off.
+  Keep any approved fresh-release exception package-scoped in `uv.toml` via
+  `exclude-newer-package`. Commit `uv.lock`. Don’t use pip, poetry, or
+  `requirements.txt`.
 - **Versioning**: the version comes from git tags via dynamic versioning; never edit a
   version number in `pyproject.toml`.
 - **Publishing**: releases are published to PyPI by tagging `vX.Y.Z` (see

@@ -45,7 +45,7 @@ make lint-check
 # Run tests against the locked uv.lock:
 make test
 
-# Full verify-only handoff gate (lint-check and test against the locked uv.lock, matching CI):
+# Full verify-only handoff gate, matching CI (uv lock --check, lint-check, and test):
 make check
 
 # Delete all the build artifacts:
@@ -97,8 +97,10 @@ Before adding or upgrading any dependency, follow
 cross-ecosystem guide on installing dependencies safely.
 Its key defaults:
 
-- **Cool-off period:** Don’t install or upgrade to a release less than 14 days old
-  (absent a documented exception); most malicious publishes are caught within days.
+- **Cool-off period:** As a balanced default, do not install or upgrade to a release
+  less than 14 days old unless a reviewed exception applies; the delay targets the
+  window when newly compromised or broken releases are most likely to be detected and
+  yanked, though age alone is not proof that a package is safe.
   uv supports a relative
   [dependency cooldown](https://docs.astral.sh/uv/concepts/resolution/#dependency-cooldowns)
   such as `"14 days"`. This project records `exclude-newer` in `uv.toml` as the single
@@ -108,19 +110,28 @@ Its key defaults:
   the committed lockfile or break `--locked` targets.
   Because uv records the cooldown span in `uv.lock`, do not override `UV_EXCLUDE_NEWER`
   in the shell for a one-off `make upgrade`—doing so produces a lockfile that `--locked`
-  checks and CI reject. To change the window (for example, to `"30 days"`), edit
-  `exclude-newer` in `uv.toml` in a reviewed commit and re-lock. For a reviewed emergency
-  exception on a single package (such as an urgent security fix), add a temporary
-  `[exclude-newer-package]` entry in `uv.toml` (for example, `package_name = false` or an
-  ISO 8601 timestamp), run `uv lock --upgrade-package package_name`, record why the gate
-  was bypassed, and remove the exception once the package ages past the window.
+  checks and CI reject.
+  To change the window (for example, to `"30 days"`), edit `exclude-newer` in `uv.toml`
+  in a reviewed commit and re-lock.
+  For an approved fresh-release exception on a single package, keep the global gate
+  intact with a package-scoped `exclude-newer-package` entry in `uv.toml`: use a
+  timestamped cutoff (`package-name = "YYYY-MM-DDTHH:MM:SSZ"`) for a third-party release
+  such as a CVE fix and remove it once the release clears the normal window, or
+  `package-name = false` only for a standing first-party exemption.
+  Then run `UV_CONFIG_FILE="$PWD/uv.toml" uv lock --upgrade-package package-name` and
+  commit `uv.toml` and `uv.lock` together so `--locked` CI reproduces the exact
+  resolution.
 
-- **Vet before adding:** Confirm the package is actually needed and its name is spelled
-  correctly (typosquats are common), and prefer a little first-party code over a new
-  dependency.
+- **Vet before adding:** Confirm the package is needed, verify its canonical repository
+  and spelling (typosquats are common), inspect release notes and lockfile diffs, and
+  prefer small, well-tested first-party code over an unnecessary dependency (without
+  reimplementing cryptography or security-sensitive parsers).
 
-- **Pin, lock, and audit:** Commit your `uv.lock`, pin GitHub Actions to a commit SHA or
-  immutable tag, and run a vulnerability audit (e.g. `pip-audit`) after changes.
+- **Pin, lock, and audit:** Commit your `uv.lock`, pin GitHub Actions to full commit
+  SHAs, and run a vulnerability audit
+  (`uv audit --locked --config-file uv.toml --preview-features audit-command` or
+  `pip-audit`) after dependency changes.
+  Advisory audits catch known vulnerabilities but are not malware scanners.
 
 ## Publishing Releases
 
