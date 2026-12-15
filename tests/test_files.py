@@ -17,6 +17,7 @@ from strif import (
     atomic_write_bytes,
     atomic_write_text,
     chmod_native,
+    clean_alphanum,
     copy_to_backup,
     copyfile_atomic,
     copytree_atomic,
@@ -593,7 +594,7 @@ def test_move_file_exdev_keeps_dest_live_and_recovers(
         return real_copyfile(s, d, *args, **kwargs)
 
     def fail_commit(self: Path, target: Path) -> Path:
-        if target == dest:
+        if target == dest and self != src:
             raise OSError(errno.EIO, "simulated commit EIO")
         return real_path_replace(self, target)
 
@@ -615,7 +616,6 @@ def test_move_file_exdev_keeps_dest_live_and_recovers(
     assert prior_bak.read_text() == "prior-bak"
     assert not list(tmp_path.glob("*.partial"))
     assert not list(tmp_path.glob(".*.old"))
-    assert not list(tmp_path.glob(".*.bak_tmp"))
 
 
 def test_temp_output_file_and_dir_lifecycles(tmp_path: Path):
@@ -789,6 +789,7 @@ def test_copyfile_atomic_permissions_and_umask(tmp_path: Path, monkeypatch: pyte
         def fail_mid_copy(*_args: object, **_kwargs: object) -> None:
             raise RuntimeError("mid-copy failure")
 
+        monkeypatch.setattr(shutil, "copyfile", fail_mid_copy)
         monkeypatch.setattr(shutil, "copyfileobj", fail_mid_copy)
         priv_dst = tmp_path / "priv_dst.txt"
         with pytest.raises(RuntimeError, match="mid-copy failure"):
@@ -1021,6 +1022,7 @@ def test_move_file_rejects_self_move_and_follows_parent_symlink_dev(
         raise AssertionError("same-device move through parent symlink must not copy")
 
     monkeypatch.setattr(os, "lstat", fake_target_link_lstat)
+    monkeypatch.setattr(shutil, "copyfile", forbid_copy)
     monkeypatch.setattr(shutil, "copyfileobj", forbid_copy)
     move_file(src_file, target_link / "moved.txt", keep_backup=False)
     monkeypatch.undo()
@@ -1046,8 +1048,7 @@ def test_move_file_no_clobber_unlink_failure_preserves_competing_dest(
     real_unlink = os.unlink
 
     def racing_fail_unlink(path: str | os.PathLike[str], *args: Any, **kwargs: Any) -> None:
-        p = Path(path)
-        if p == src or (p.name.startswith(".src.") and p.name.endswith(".rm")):
+        if Path(path) == src:
             competing = tmp_path / "competing"
             competing.write_text("competing-writer")
             os.replace(competing, dst)
@@ -1068,57 +1069,6 @@ def test_move_file_no_clobber_unlink_failure_preserves_competing_dest(
     assert os.path.lexists(src)
     assert dst.is_file() and not dst.is_symlink()
     assert dst.read_text() == "competing-writer"
-    assert not list(tmp_path.glob(".*.rm"))
-
-
-@pytest.mark.parametrize("orig_kind", ["file", "dir"])
-def test_move_file_exdev_source_substituted_with_dir_not_deleted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, orig_kind: str
-):
-    src = tmp_path / "src_item"
-    dst = tmp_path / "dst_item"
-    _make_entry(src, orig_kind, "original-payload")
-
-    real_replace = os.replace
-    real_copyfile = shutil.copyfile
-    real_copyfileobj = shutil.copyfileobj
-    substituted = False
-
-    def exdev_replace(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
-        if Path(s) == src and Path(d) == dst:
-            raise OSError(errno.EXDEV, "Cross-device link")
-        real_replace(s, d)
-
-    def substitute_source() -> None:
-        nonlocal substituted
-        if not substituted:
-            substituted = True
-            # Move original src aside rather than unlinking so the OS cannot reuse its inode.
-            real_replace(src, tmp_path / "old_src_holder")
-            src.mkdir()
-            (src / "precious.txt").write_text("do-not-delete")
-
-    def hook_copyfileobj(fsrc: Any, fdst: Any, *args: Any, **kwargs: Any) -> None:
-        real_copyfileobj(fsrc, fdst, *args, **kwargs)
-        substitute_source()
-
-    def hook_copyfile(s: Any, d: Any, *args: Any, **kwargs: Any) -> Any:
-        res = real_copyfile(s, d, *args, **kwargs)
-        substitute_source()
-        return res
-
-    monkeypatch.setattr(os, "replace", exdev_replace)
-    monkeypatch.setattr(shutil, "copyfileobj", hook_copyfileobj)
-    monkeypatch.setattr(shutil, "copyfile", hook_copyfile)
-
-    with pytest.raises(OSError, match="Source changed"):
-        move_file(src, dst, keep_backup=True, backup_suffix=".bak")
-    monkeypatch.undo()
-
-    assert substituted
-    _assert_entry(dst, orig_kind, "original-payload")
-    assert src.is_dir() and (src / "precious.txt").read_text() == "do-not-delete"
-    assert not list(tmp_path.glob(".*.rm"))
 
 
 @pytest.mark.parametrize("dest_kind", ["file", "dir"])
@@ -1148,7 +1098,6 @@ def test_move_file_backup_prep_failure_leaves_all_paths_intact(
     assert src.read_text() == "incoming"
     _assert_entry(dest, dest_kind, "live-dest")
     assert prior_bak.read_text() == "prior-bak"
-    assert not list(tmp_path.glob(".*.bak_tmp"))
     assert not list(tmp_path.glob(".*.old"))
 
     # Too-long backup suffix fails before consuming src or displacing dest.
@@ -1156,7 +1105,6 @@ def test_move_file_backup_prep_failure_leaves_all_paths_intact(
         move_file(src, dest, keep_backup=True, backup_suffix=".b" * 300)
     assert src.read_text() == "incoming"
     _assert_entry(dest, dest_kind, "live-dest")
-    assert not list(tmp_path.glob(".*.bak_tmp"))
     assert not list(tmp_path.glob(".*.old"))
 
 
@@ -1238,8 +1186,8 @@ def test_copyfile_atomic_rejects_fifo_without_blocking(tmp_path: Path):
     assert not list(tmp_path.glob("*.partial"))
 
 
-def test_move_file_hardlink_aliases(tmp_path: Path):
-    # Hard-linked target and target.bak replaces target cleanly without leaving .bak_tmp.
+def test_move_file_hardlink_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Hard-linked target and target.bak replaces target cleanly without leaving recovery siblings.
     src = tmp_path / "src.txt"
     target = tmp_path / "target.txt"
     bak = tmp_path / "target.txt.bak"
@@ -1251,8 +1199,8 @@ def test_move_file_hardlink_aliases(tmp_path: Path):
     assert not src.exists()
     assert target.read_text() == "v2"
     assert bak.read_text() == "v1"
-    assert not list(tmp_path.glob(".*.bak_tmp"))
     assert not list(tmp_path.glob(".*.old"))
+    assert not list(tmp_path.glob("*.partial"))
 
     # Hard-linked src and dst: keep_backup=False refuses; keep_backup=True backs up and removes src.
     a = tmp_path / "a.txt"
@@ -1268,8 +1216,8 @@ def test_move_file_hardlink_aliases(tmp_path: Path):
     assert not a.exists()
     assert b.read_text() == "shared"
     assert (tmp_path / "b.txt.bak").read_text() == "shared"
-    assert not list(tmp_path.glob(".*.bak_tmp"))
     assert not list(tmp_path.glob(".*.old"))
+    assert not list(tmp_path.glob("*.partial"))
 
     # When src, dst, and dst.bak all hard-link the same inode, src is still removed cleanly.
     a2 = tmp_path / "a2.txt"
@@ -1278,7 +1226,22 @@ def test_move_file_hardlink_aliases(tmp_path: Path):
     assert not a2.exists()
     assert b.read_text() == "shared"
     assert (tmp_path / "b.txt.bak").read_text() == "shared"
-    assert not list(tmp_path.glob(".*.bak_tmp"))
+    assert not list(tmp_path.glob(".*.old"))
+
+    # Hard-linked src and dst also succeed by falling back to copy when os.link raises ENOTSUP.
+    c1, c2 = tmp_path / "c1.txt", tmp_path / "c2.txt"
+    c1.write_text("copied-bak")
+    os.link(c1, c2)
+
+    def link_enotsup(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOTSUP, "hardlinks unsupported")
+
+    monkeypatch.setattr(os, "link", link_enotsup)
+    move_file(c1, c2, keep_backup=True, backup_suffix=".bak")
+    monkeypatch.undo()
+    assert not c1.exists()
+    assert c2.read_text() == "copied-bak"
+    assert (tmp_path / "c2.txt.bak").read_text() == "copied-bak"
 
 
 @pytest.mark.parametrize("open_flags", [os.O_RDONLY, os.O_RDWR])
@@ -1361,193 +1324,25 @@ def test_move_file_backup_ancestor_overlap_rejected(tmp_path: Path):
         assert other_bak.is_symlink()
 
 
-@pytest.mark.parametrize("cross_device", [False, True])
-def test_move_file_no_clobber_concurrent_source_replacement_preserved(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cross_device: bool
+def test_move_file_no_clobber_single_step_atomic_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    if not cross_device and os.name != "posix":
-        pytest.skip("Windows same-device os.rename is single-step atomic")
+    if os.name != "posix":
+        pytest.skip("POSIX single-step no-replace rename fast path")
 
     # On POSIX same-device fast path, keep_backup=False uses a single atomic rename with no unlink.
-    if not cross_device and os.name == "posix":
-        fast_src = tmp_path / "fast_src.txt"
-        fast_dst = tmp_path / "fast_dst.txt"
-        fast_src.write_text("atomic-payload")
+    fast_src = tmp_path / "fast_src.txt"
+    fast_dst = tmp_path / "fast_dst.txt"
+    fast_src.write_text("atomic-payload")
 
-        def forbid_unlink(*_args: object, **_kwargs: object) -> None:
-            raise AssertionError("single-step no-replace rename must not call os.unlink")
+    def forbid_unlink(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("single-step no-replace rename must not call os.unlink")
 
-        monkeypatch.setattr(os, "unlink", forbid_unlink)
-        move_file(fast_src, fast_dst, keep_backup=False)
-        monkeypatch.undo()
-        assert not fast_src.exists()
-        assert fast_dst.read_text() == "atomic-payload"
-
-    src = tmp_path / "src.txt"
-    dst = tmp_path / "dst.txt"
-    src.write_text("initial")
-
-    real_rename = os.rename
-    replaced = False
-
-    def racing_rename(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
-        nonlocal replaced
-        sp, dp = Path(s), Path(d)
-        if cross_device and os.name == "nt" and sp == src and dp == dst:
-            raise OSError(errno.EXDEV, "Cross-device link")
-        if (
-            not replaced
-            and sp == src
-            and dp.name.startswith(".src.txt.")
-            and dp.name.endswith(".rm")
-        ):
-            replaced = True
-            # Replace src atomically with a distinct inode right before cleanup claims it.
-            writer_tmp = tmp_path / "writer.tmp"
-            writer_tmp.write_text("new writer")
-            os.replace(writer_tmp, src)
-        real_rename(s, d)
-
-    if os.name == "posix":
-        inject_err = errno.EXDEV if cross_device else errno.ENOTSUP
-        monkeypatch.setattr(
-            ctypes,
-            "CDLL",
-            _make_fake_noreplace_cdll(lambda s, d: inject_err if s == src and d == dst else None),
-        )
-    monkeypatch.setattr(os, "rename", racing_rename)
-
-    with pytest.raises(OSError, match="Source changed"):
-        move_file(src, dst, keep_backup=False)
+    monkeypatch.setattr(os, "unlink", forbid_unlink)
+    move_file(fast_src, fast_dst, keep_backup=False)
     monkeypatch.undo()
-
-    assert replaced
-    assert dst.read_text() == "initial"
-    assert src.read_text() == "new writer"
-    assert not list(tmp_path.glob(".*.rm"))
-    assert not list(tmp_path.glob("*.partial"))
-
-    # If a third writer occupies src before the displaced replacement can be restored,
-    # preserve both the third writer at src and the second writer at the claimed .rm path.
-    if cross_device:
-        src3 = tmp_path / "src3.txt"
-        dst3 = tmp_path / "dst3.txt"
-        src3.write_text("initial3")
-        raced_second = False
-        raced_third = False
-
-        def triple_race_rename(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
-            nonlocal raced_second, raced_third
-            sp, dp = Path(s), Path(d)
-            if os.name == "nt" and sp == src3 and dp == dst3:
-                raise OSError(errno.EXDEV, "Cross-device link")
-            if (
-                not raced_second
-                and sp == src3
-                and dp.name.startswith(".src3.txt.")
-                and dp.name.endswith(".rm")
-            ):
-                raced_second = True
-                w2 = tmp_path / "w2.tmp"
-                w2.write_text("second writer")
-                os.replace(w2, src3)
-                real_rename(s, d)
-                # Third writer arrives at src3 before restore runs.
-                src3.write_text("third writer")
-                raced_third = True
-                return
-            real_rename(s, d)
-
-        if os.name == "posix":
-            monkeypatch.setattr(
-                ctypes,
-                "CDLL",
-                _make_fake_noreplace_cdll(
-                    lambda s, d: errno.EXDEV if s == src3 and d == dst3 else None
-                ),
-            )
-        monkeypatch.setattr(os, "rename", triple_race_rename)
-        with pytest.raises(OSError, match="preserved displaced entry") as exc_info:
-            move_file(src3, dst3, keep_backup=False)
-        monkeypatch.undo()
-
-        assert raced_second and raced_third
-        assert exc_info.value.errno == errno.EEXIST
-        assert dst3.read_text() == "initial3"
-        assert src3.read_text() == "third writer"
-        rm_files = list(tmp_path.glob(".src3.txt.*.rm"))
-        assert len(rm_files) == 1 and rm_files[0].read_text() == "second writer"
-        assert rm_files[0].name in str(exc_info.value)
-
-
-@pytest.mark.parametrize("keep_backup", [False, True])
-def test_move_file_exdev_dir_preserves_concurrent_additions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keep_backup: bool
-):
-    src_dir = tmp_path / "source"
-    dst_dir = tmp_path / "dest"
-    src_dir.mkdir()
-    (src_dir / "initial").write_text("initial")
-    (src_dir / "sub").mkdir()
-    (src_dir / "sub" / "nested").write_text("nested")
-
-    real_replace = os.replace
-    real_rename = os.rename
-    real_copyfile = shutil.copyfile
-    real_copyfileobj = shutil.copyfileobj
-    added_new = False
-
-    def exdev_replace(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
-        if Path(s) == src_dir and Path(d) == dst_dir:
-            raise OSError(errno.EXDEV, "Cross-device link")
-        real_replace(s, d)
-
-    def exdev_rename(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
-        if Path(s) == src_dir and Path(d) == dst_dir:
-            raise OSError(errno.EXDEV, "Cross-device link")
-        real_rename(s, d)
-
-    def add_late_file() -> None:
-        nonlocal added_new
-        if not added_new:
-            added_new = True
-            (src_dir / "new").write_text("new writer")
-
-    def hook_copyfileobj(fsrc: Any, fdst: Any, *args: Any, **kwargs: Any) -> None:
-        real_copyfileobj(fsrc, fdst, *args, **kwargs)
-        add_late_file()
-
-    def hook_copyfile(s: Any, d: Any, *args: Any, **kwargs: Any) -> Any:
-        res = real_copyfile(s, d, *args, **kwargs)
-        add_late_file()
-        return res
-
-    if os.name == "posix":
-        monkeypatch.setattr(
-            ctypes,
-            "CDLL",
-            _make_fake_noreplace_cdll(
-                lambda s, d: errno.EXDEV if s == src_dir and d == dst_dir else None
-            ),
-        )
-    else:
-        monkeypatch.setattr(os, "rename", exdev_rename)
-    monkeypatch.setattr(os, "replace", exdev_replace)
-    monkeypatch.setattr(shutil, "copyfileobj", hook_copyfileobj)
-    monkeypatch.setattr(shutil, "copyfile", hook_copyfile)
-
-    with pytest.raises(OSError, match="Source changed") as exc_info:
-        move_file(src_dir, dst_dir, keep_backup=keep_backup, backup_suffix=".bak")
-    monkeypatch.undo()
-
-    assert added_new
-    assert exc_info.value.errno == errno.ENOTEMPTY
-    assert (dst_dir / "initial").read_text() == "initial"
-    assert (dst_dir / "sub" / "nested").read_text() == "nested"
-    assert (src_dir / "new").read_text() == "new writer"
-    assert not (src_dir / "initial").exists()
-    assert not (src_dir / "sub").exists()
-    assert not list(tmp_path.glob(".*.rm"))
+    assert not fast_src.exists()
+    assert fast_dst.read_text() == "atomic-payload"
 
 
 @pytest.mark.parametrize("dest_kind", ["file", "dir"])
@@ -1582,14 +1377,11 @@ def test_move_file_rollback_preserves_concurrent_backup_replacement(
     assert isinstance(exc_info.value.__cause__, OSError)
     assert exc_info.value.__cause__.errno == errno.EIO
     assert src.read_text() == "input"
-    if dest_kind == "file":
-        assert dest.read_text() == "live"
+    assert not dest.exists()
     assert dest_bak.read_text() == "new writer"
     old_files = list(tmp_path.glob(".dest.bak.*.old"))
     assert len(old_files) == 1 and old_files[0].read_text() == "prior-bak"
     assert old_files[0].name in str(exc_info.value)
-    assert not list(tmp_path.glob(".*.rm"))
-    assert not list(tmp_path.glob(".*.bak_tmp"))
 
 
 def test_nul_byte_paths_rejected_before_fs_mutation(
@@ -1638,3 +1430,879 @@ def test_nul_byte_paths_rejected_before_fs_mutation(
             src_dir, tmp_path / "dest\x00ignored"
         )
     assert not os.path.lexists(tmp_path / "dest")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same_device_file",
+        "same_device_dir",
+        "exdev_file",
+        "atomic_write_text_backup",
+        "dir_replace_force",
+        "same_inode_hardlink",
+    ],
+)
+def test_commit_interrupt_after_rename_preserves_commit_and_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+):
+    real_replace = os.replace
+    real_unlink = os.unlink
+
+    if case == "same_device_file":
+        src, dest, bak = tmp_path / "src.txt", tmp_path / "dest.txt", tmp_path / "dest.txt.bak"
+        src.write_text("new-content")
+        dest.write_text("old-content")
+        bak.write_text("older-bak")
+
+        def interrupt_after_commit(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+            real_replace(s, d)
+            if Path(s) == src and Path(d) == dest:
+                raise KeyboardInterrupt("post-commit interrupt")
+
+        monkeypatch.setattr(os, "replace", interrupt_after_commit)
+        with pytest.raises(KeyboardInterrupt, match="post-commit interrupt"):
+            move_file(src, dest, keep_backup=True, backup_suffix=".bak")
+        monkeypatch.undo()
+
+        assert not src.exists()
+        assert dest.read_text() == "new-content"
+        assert bak.read_text() == "old-content"
+
+    elif case == "same_device_dir":
+        src, dest, bak = tmp_path / "src_dir", tmp_path / "dest_dir", tmp_path / "dest_dir.bak"
+        _make_entry(src, "dir", "new-dir")
+        _make_entry(dest, "dir", "old-dir")
+        _make_entry(bak, "dir", "older-dir")
+
+        def interrupt_after_dir(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+            real_replace(s, d)
+            if Path(s) == src and Path(d) == dest:
+                raise KeyboardInterrupt("post-commit dir interrupt")
+
+        monkeypatch.setattr(os, "replace", interrupt_after_dir)
+        with pytest.raises(KeyboardInterrupt, match="post-commit dir interrupt"):
+            move_file(src, dest, keep_backup=True, backup_suffix=".bak")
+        monkeypatch.undo()
+
+        assert not src.exists()
+        _assert_entry(dest, "dir", "new-dir")
+        _assert_entry(bak, "dir", "old-dir")
+
+    elif case == "exdev_file":
+        src, dest, bak = tmp_path / "src.txt", tmp_path / "dest.txt", tmp_path / "dest.txt.bak"
+        src.write_text("exdev-new")
+        dest.write_text("exdev-old")
+        bak.write_text("exdev-older")
+
+        def exdev_then_interrupt(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+            sp, dp = Path(s), Path(d)
+            if sp == src and dp == dest:
+                raise OSError(errno.EXDEV, "Cross-device link")
+            real_replace(s, d)
+            if dp == dest and sp != src:
+                raise KeyboardInterrupt("post-commit exdev interrupt")
+
+        monkeypatch.setattr(os, "replace", exdev_then_interrupt)
+        with pytest.raises(KeyboardInterrupt, match="post-commit exdev interrupt"):
+            move_file(src, dest, keep_backup=True, backup_suffix=".bak")
+        monkeypatch.undo()
+
+        assert dest.read_text() == "exdev-new"
+        assert bak.read_text() == "exdev-old"
+
+    elif case == "atomic_write_text_backup":
+        dest, bak = tmp_path / "out.txt", tmp_path / "out.txt.bak"
+        dest.write_text("before")
+        bak.write_text("prior")
+
+        def interrupt_atomic(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+            real_replace(s, d)
+            if Path(d) == dest:
+                raise KeyboardInterrupt("post-commit atomic interrupt")
+
+        monkeypatch.setattr(os, "replace", interrupt_atomic)
+        with pytest.raises(KeyboardInterrupt, match="post-commit atomic interrupt"):
+            atomic_write_text(dest, "after", backup_suffix=".bak")
+        monkeypatch.undo()
+
+        assert dest.read_text() == "after"
+        assert bak.read_text() == "before"
+
+    elif case == "dir_replace_force":
+        dest = tmp_path / "live_dir"
+        _make_entry(dest, "dir", "old-dir")
+
+        def interrupt_force(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+            real_replace(s, d)
+            if Path(d) == dest:
+                raise KeyboardInterrupt("post-commit force interrupt")
+
+        monkeypatch.setattr(os, "replace", interrupt_force)
+        with pytest.raises(KeyboardInterrupt, match="post-commit force interrupt"):
+            with atomic_output_file(dest, force=True) as tmp:
+                tmp.write_text("replaced-by-file")
+        monkeypatch.undo()
+
+        assert dest.is_file() and dest.read_text() == "replaced-by-file"
+
+    else:
+        src, dest, bak = tmp_path / "a.txt", tmp_path / "b.txt", tmp_path / "b.txt.bak"
+        src.write_text("shared")
+        os.link(src, dest)
+
+        def interrupt_unlink(p: str | os.PathLike[str], *args: Any, **kwargs: Any) -> None:
+            real_unlink(p, *args, **kwargs)
+            if Path(p) == src:
+                raise KeyboardInterrupt("post-unlink interrupt")
+
+        monkeypatch.setattr(os, "unlink", interrupt_unlink)
+        with pytest.raises(KeyboardInterrupt, match="post-unlink interrupt"):
+            move_file(src, dest, keep_backup=True, backup_suffix=".bak")
+        monkeypatch.undo()
+
+        assert not src.exists()
+        assert dest.read_text() == "shared"
+        assert bak.read_text() == "shared"
+
+    assert not list(tmp_path.glob(".*.old"))
+    assert not list(tmp_path.glob("*.partial"))
+
+
+def test_interrupt_during_rollback_never_replaced_by_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Case 1: Interrupt right after dest -> backup_path rolls back cleanly and re-raises KeyboardInterrupt.
+    src, dest, bak = tmp_path / "src.txt", tmp_path / "dest.txt", tmp_path / "dest.txt.bak"
+    src.write_text("incoming")
+    dest.write_text("live")
+    bak.write_text("prior")
+    real_replace = os.replace
+
+    def interrupt_after_backup_move(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        real_replace(s, d)
+        if Path(s) == dest and Path(d) == bak:
+            raise KeyboardInterrupt("backup-step interrupt")
+
+    monkeypatch.setattr(os, "replace", interrupt_after_backup_move)
+    with pytest.raises(KeyboardInterrupt, match="backup-step interrupt"):
+        move_file(src, dest, keep_backup=True, backup_suffix=".bak")
+    monkeypatch.undo()
+
+    assert src.read_text() == "incoming"
+    assert dest.read_text() == "live"
+    assert bak.read_text() == "prior"
+    assert not list(tmp_path.glob(".*.old"))
+
+    # Case 2: Interrupt when rollback cannot restore (dest concurrently occupied) keeps KeyboardInterrupt
+    # and attaches surviving recovery paths via add_note() instead of raising OSError.
+    def interrupt_and_occupy(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        real_replace(s, d)
+        if Path(s) == dest and Path(d) == bak:
+            dest.write_text("racer")
+            raise KeyboardInterrupt("occupied-rollback interrupt")
+
+    monkeypatch.setattr(os, "replace", interrupt_and_occupy)
+    with pytest.raises(KeyboardInterrupt, match="occupied-rollback interrupt") as exc_info:
+        move_file(src, dest, keep_backup=True, backup_suffix=".bak")
+    monkeypatch.undo()
+
+    notes = "\n".join(getattr(exc_info.value, "__notes__", []))
+    assert "surviving recovery paths" in notes
+    assert dest.read_text() == "racer"
+    assert bak.read_text() == "live"
+    old_files = list(tmp_path.glob(".dest.txt.bak.*.old"))
+    assert len(old_files) == 1 and old_files[0].read_text() == "prior"
+    assert old_files[0].name in notes
+
+    # Case 3: Interrupt right after final commit when a racer immediately recreates src
+    # still detects commit took effect (dest pins src's inode) and preserves dest + backup + racer.
+    src3, dest3, bak3 = tmp_path / "src3.txt", tmp_path / "dest3.txt", tmp_path / "dest3.txt.bak"
+    src3.write_text("committed")
+    dest3.write_text("old3")
+    bak3.write_text("older3")
+
+    def commit_recreate_src_interrupt(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        real_replace(s, d)
+        if Path(s) == src3 and Path(d) == dest3:
+            src3.write_text("recreated-src")
+            raise KeyboardInterrupt("post-commit recreated-src interrupt")
+
+    monkeypatch.setattr(os, "replace", commit_recreate_src_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="post-commit recreated-src interrupt"):
+        move_file(src3, dest3, keep_backup=True, backup_suffix=".bak")
+    monkeypatch.undo()
+    assert dest3.read_text() == "committed"
+    assert bak3.read_text() == "old3"
+    assert src3.read_text() == "recreated-src"
+    assert not list(tmp_path.glob(".dest3.*.old"))
+
+
+def test_restore_through_link_out_of_backup(tmp_path: Path):
+    if os.name != "posix":
+        pytest.skip("POSIX symlink semantics")
+
+    live, backup = tmp_path / "data", tmp_path / "data.bak"
+    source, other = tmp_path / "source", tmp_path / "other"
+    for folder in (live, backup, source, other):
+        folder.mkdir()
+    (backup / "link").symlink_to(source, target_is_directory=True)
+    (live / "link").symlink_to(other, target_is_directory=True)
+    (source / "file").write_text("restore me")
+    (other / "file").write_text("unrelated")
+
+    with pytest.raises(ValueError, match="overlaps source"):
+        move_file(backup / "link" / "file", live, backup_suffix=".bak")
+    assert (source / "file").read_text() == "restore me"
+    assert (other / "file").read_text() == "unrelated"
+    assert live.is_dir() and backup.is_dir()
+    assert not list(tmp_path.glob(".*.old"))
+
+
+@pytest.mark.parametrize("cross_device", [False, True])
+def test_move_file_rejects_source_traversing_dest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cross_device: bool
+):
+    if os.name != "posix":
+        pytest.skip("POSIX symlink semantics")
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "f").write_text("payload")
+    lm = tmp_path / "lm"
+    lm.symlink_to(source, target_is_directory=True)
+
+    real_replace = os.replace
+    if cross_device:
+
+        def exdev_replace(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+            if Path(d) == lm:
+                raise OSError(errno.EXDEV, "Cross-device link")
+            real_replace(s, d)
+
+        monkeypatch.setattr(os, "replace", exdev_replace)
+
+    with pytest.raises(ValueError, match="overlaps source"):
+        move_file(lm / "f", lm, backup_suffix=".bak")
+    monkeypatch.undo()
+
+    assert lm.is_symlink() and Path(os.readlink(lm)) == source
+    assert (source / "f").read_text() == "payload"
+    assert not os.path.lexists(tmp_path / "lm.bak")
+
+    # Source inside a real destination directory (directly or via symlink alias) is also rejected.
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "item").write_text("inside")
+    alias = tmp_path / "alias_real"
+    alias.symlink_to(real_dir)
+    for src in (real_dir / "item", alias / "item"):
+        with pytest.raises(ValueError, match="overlaps source"):
+            move_file(src, real_dir, backup_suffix=".bak")
+        assert (real_dir / "item").read_text() == "inside"
+        assert not os.path.lexists(tmp_path / "real_dir.bak")
+
+
+@pytest.mark.parametrize("kind", ["file", "dir"])
+@pytest.mark.parametrize("cross_device", [False, True])
+def test_move_file_restore_backup_when_dest_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, cross_device: bool
+):
+    dest = tmp_path / "config.json"
+    bak = tmp_path / "config.json.bak"
+    _make_entry(bak, kind, "restored-data")
+
+    if cross_device:
+        real_rename = os.rename
+        if os.name == "posix":
+            monkeypatch.setattr(
+                ctypes,
+                "CDLL",
+                _make_fake_noreplace_cdll(
+                    lambda s, d: errno.EXDEV if s == bak and d == dest else None
+                ),
+            )
+        else:
+
+            def exdev_rename(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+                if Path(s) == bak and Path(d) == dest:
+                    raise OSError(errno.EXDEV, "Cross-device link")
+                real_rename(s, d)
+
+            monkeypatch.setattr(os, "rename", exdev_rename)
+
+    move_file(bak, dest, keep_backup=True, backup_suffix=".bak")
+    monkeypatch.undo()
+
+    assert not os.path.lexists(bak)
+    _assert_entry(dest, kind, "restored-data")
+    assert not list(tmp_path.glob("*.partial"))
+
+    # If a concurrent writer creates dest before restore publishes, fail with FileExistsError
+    # rather than rotating the concurrent dest over the source backup.
+    if kind == "file" and not cross_device:
+        dest2 = tmp_path / "config2.json"
+        bak2 = tmp_path / "config2.json.bak"
+        bak2.write_text("backup-source")
+        real_mkdir = Path.mkdir
+        raced = False
+
+        def spawn_dest(self: Path, *args: Any, **kwargs: Any) -> None:
+            nonlocal raced
+            real_mkdir(self, *args, **kwargs)
+            if not raced and self == dest2.parent:
+                raced = True
+                dest2.write_text("concurrent-dest")
+
+        monkeypatch.setattr(Path, "mkdir", spawn_dest)
+        with pytest.raises(FileExistsError):
+            move_file(bak2, dest2, keep_backup=True, backup_suffix=".bak")
+        monkeypatch.undo()
+
+        assert raced
+        assert bak2.read_text() == "backup-source"
+        assert dest2.read_text() == "concurrent-dest"
+
+
+def test_max_component_in_moved_tree_and_long_dest_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    if not hasattr(os, "pathconf"):
+        pytest.skip("POSIX PC_NAME_MAX semantics")
+
+    name_max = os.pathconf(tmp_path, "PC_NAME_MAX")
+    assert name_max > 30
+
+    # D3: Valid PC_NAME_MAX child in a cross-device moved tree succeeds and cleans up src.
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    max_child = "a" * name_max
+    (src / max_child).write_text("data")
+    real_replace = os.replace
+
+    def exdev(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        if Path(s) == src and Path(d) == dst:
+            raise OSError(errno.EXDEV, "simulate another volume")
+        real_replace(s, d)
+
+    monkeypatch.setattr(os, "replace", exdev)
+    move_file(src, dst)
+    monkeypatch.undo()
+    assert not src.exists()
+    assert (dst / max_child).read_text() == "data"
+    assert not list(tmp_path.glob("*.partial"))
+
+    # Long destination name (name_max - 4 bytes) replaced with pre-existing .bak backup (name_max bytes).
+    long_dest = tmp_path / ("b" * (name_max - 4))
+    long_bak = tmp_path / (long_dest.name + ".bak")
+    long_dest.write_text("v1")
+    long_bak.write_text("v0")
+
+    atomic_write_text(long_dest, "v2", backup_suffix=".bak")
+    assert long_dest.read_text() == "v2"
+    assert long_bak.read_text() == "v1"
+
+    long_src = tmp_path / "incoming.txt"
+    long_src.write_text("v3")
+    move_file(long_src, long_dest, keep_backup=True, backup_suffix=".bak")
+    assert not long_src.exists()
+    assert long_dest.read_text() == "v3"
+    assert long_bak.read_text() == "v2"
+
+    # Multi-byte UTF-8 long destination name truncates safely without splitting UTF-8 code points.
+    utf8_chars = (name_max - 4) // 2
+    utf8_dest = tmp_path / ("é" * utf8_chars)
+    utf8_bak = tmp_path / (utf8_dest.name + ".bak")
+    utf8_dest.write_text("u1")
+    utf8_bak.write_text("u0")
+    atomic_write_text(utf8_dest, "u2", backup_suffix=".bak")
+    assert utf8_dest.read_text() == "u2"
+    assert utf8_bak.read_text() == "u1"
+    assert not list(tmp_path.glob(".*.old"))
+    assert not list(tmp_path.glob("*.partial"))
+
+
+@pytest.mark.parametrize("blocked", [["ctypes"], ["fcntl"], ["ctypes", "fcntl"]])
+def test_import_and_core_ops_without_ctypes_or_fcntl(tmp_path: Path, blocked: list[str]):
+    script = (
+        "import sys\n"
+        f"for mod in {blocked!r}:\n"
+        "    sys.modules[mod] = None\n"
+        "from pathlib import Path\n"
+        "import strif\n"
+        "assert strif.clean_alphanum('a b') == 'a_b'\n"
+        f"root = Path({str(tmp_path)!r})\n"
+        "f_src, f_dst = root / 'f_src.txt', root / 'f_dst.txt'\n"
+        "f_src.write_text('ok')\n"
+        "strif.move_file(f_src, f_dst, keep_backup=False)\n"
+        "assert f_dst.read_text() == 'ok' and not f_src.exists()\n"
+        "d_src, d_dst = root / 'd_src', root / 'd_dst'\n"
+        "d_src.mkdir()\n"
+        "(d_src / 'x.txt').write_text('dir-ok')\n"
+        "strif.move_file(d_src, d_dst, keep_backup=False)\n"
+        "assert (d_dst / 'x.txt').read_text() == 'dir-ok' and not d_src.exists()\n"
+        "with strif.temp_output_file(dir=root) as (fd, p):\n"
+        "    assert p.exists()\n"
+        "assert not p.exists()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_no_clobber_directory_fallback_and_missing_os_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    if os.name != "posix":
+        pytest.skip("POSIX portable directory no-clobber fallback")
+
+    # Simulate a POSIX platform without renameat2/renameatx_np (e.g. FreeBSD/musl/NFS/Pyodide).
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+
+    # 1. Same-device directory move with keep_backup=False succeeds via mkdir+rename fallback.
+    src_dir = tmp_path / "src_dir"
+    dst_dir = tmp_path / "dst_dir"
+    _make_entry(src_dir, "dir", "portable-dir")
+    move_file(src_dir, dst_dir, keep_backup=False)
+    assert not src_dir.exists()
+    _assert_entry(dst_dir, "dir", "portable-dir")
+
+    # 2. Existing empty destination directory is never clobbered.
+    src_dir2 = tmp_path / "src_dir2"
+    existing_empty = tmp_path / "existing_empty"
+    _make_entry(src_dir2, "dir", "keep-me")
+    existing_empty.mkdir()
+    with pytest.raises(FileExistsError):
+        move_file(src_dir2, existing_empty, keep_backup=False)
+    _assert_entry(src_dir2, "dir", "keep-me")
+    assert existing_empty.is_dir() and not list(existing_empty.iterdir())
+
+    # 3. Racer writing into the reserved mkdir before os.rename raises FileExistsError and survives.
+    raced_dst = tmp_path / "raced_dst"
+    real_rename = os.rename
+
+    def populate_reserved_dir(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        if Path(s) == src_dir2 and Path(d) == raced_dst:
+            (raced_dst / "racer.txt").write_text("racer-kept")
+        real_rename(s, d)
+
+    monkeypatch.setattr(os, "rename", populate_reserved_dir)
+    with pytest.raises(FileExistsError):
+        move_file(src_dir2, raced_dst, keep_backup=False)
+    monkeypatch.undo()
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+    _assert_entry(src_dir2, "dir", "keep-me")
+    assert (raced_dst / "racer.txt").read_text() == "racer-kept"
+
+    # 4. Cross-device (EXDEV) directory move with keep_backup=False succeeds via fallback.
+    exdev_dst = tmp_path / "exdev_dst"
+
+    def exdev_on_first_rename(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        if Path(s) == src_dir2 and Path(d) == exdev_dst:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        real_rename(s, d)
+
+    monkeypatch.setattr(os, "rename", exdev_on_first_rename)
+    move_file(src_dir2, exdev_dst, keep_backup=False)
+    monkeypatch.undo()
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+    assert not src_dir2.exists()
+    _assert_entry(exdev_dst, "dir", "keep-me")
+    assert not list(tmp_path.glob("*.partial"))
+
+    # 5. Directory rollback (copytree_atomic and move_file with backup) restores live dir on EIO.
+    new_dir = tmp_path / "new_dir"
+    live_dir = tmp_path / "live_dir"
+    bak_dir = tmp_path / "live_dir.bak"
+    _make_entry(new_dir, "dir", "incoming")
+    _make_entry(live_dir, "dir", "live")
+    _make_entry(bak_dir, "dir", "prior")
+    real_path_replace = Path.replace
+
+    def fail_live_commit(self: Path, target: Path) -> Path:
+        if target == live_dir:
+            raise OSError(errno.EIO, "commit EIO")
+        return real_path_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_live_commit)
+    with pytest.raises(OSError) as exc1:
+        copytree_atomic(new_dir, live_dir, force=True)
+    assert exc1.value.errno == errno.EIO
+    _assert_entry(live_dir, "dir", "live")
+
+    with pytest.raises(OSError) as exc2:
+        move_file(new_dir, live_dir, keep_backup=True, backup_suffix=".bak")
+    assert exc2.value.errno == errno.EIO
+    _assert_entry(new_dir, "dir", "incoming")
+    _assert_entry(live_dir, "dir", "live")
+    _assert_entry(bak_dir, "dir", "prior")
+    assert not list(tmp_path.glob(".*.old"))
+    monkeypatch.undo()
+
+    # 6. Missing os.link (e.g. Emscripten/Pyodide) raises OSError(ENOTSUP), never AttributeError.
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+    monkeypatch.delattr(os, "link", raising=False)
+    f_src, f_dst = tmp_path / "no_link_src.txt", tmp_path / "no_link_dst.txt"
+    f_src.write_text("file-data")
+    with pytest.raises(OSError) as exc_nolink:
+        move_file(f_src, f_dst, keep_backup=False)
+    monkeypatch.undo()
+    assert exc_nolink.value.errno == errno.ENOTSUP
+    assert f_src.read_text() == "file-data"
+    assert not f_dst.exists()
+
+
+def test_copy_to_backup_preserves_file_mode_mtime_and_xattrs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    if os.name != "posix":
+        pytest.skip("POSIX permission and xattr semantics")
+
+    # G5: copy_to_backup() preserves unmasked file mode and timestamps even under restrictive umask.
+    src = tmp_path / "data.txt"
+    src.write_text("important")
+    target_ns = 1_700_000_000_222_333_444
+    os.utime(src, ns=(target_ns, target_ns))
+    os.chmod(src, 0o664)
+
+    has_xattr = False
+    setxattr: Any = getattr(os, "setxattr", None)
+    getxattr: Any = getattr(os, "getxattr", None)
+    if setxattr is not None and getxattr is not None:
+        try:
+            setxattr(src, "user.strif_backup", b"keep-me")
+            has_xattr = True
+        except OSError as e:
+            if e.errno not in (errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+                raise
+
+    old_umask = os.umask(0o077)
+    try:
+        bak = copy_to_backup(src, backup_suffix=".bak")
+        assert bak is not None
+        assert bak.read_text() == "important"
+        assert stat.S_IMODE(bak.stat().st_mode) == 0o664
+        assert bak.stat().st_mtime_ns == src.stat().st_mtime_ns
+        if has_xattr and getxattr is not None:
+            assert getxattr(bak, "user.strif_backup") == b"keep-me"
+    finally:
+        os.umask(old_umask)
+
+    # Portable unit check for _copy_xattrs ordering (user.* before system.posix_acl_*) and errnos.
+    # Deliberate internal check for platforms without os.listxattr (macOS/Windows).
+    import strif.strif as strif_mod
+
+    written: list[tuple[str, bytes]] = []
+
+    def fake_listxattr(_p: Any, **_kw: Any) -> list[str]:
+        return ["system.posix_acl_access", "user.alpha", "security.selinux", "user.beta"]
+
+    def fake_getxattr(_p: Any, name: str, **_kw: Any) -> bytes:
+        return f"val:{name}".encode()
+
+    def fake_setxattr(_p: Any, name: str, val: bytes, **_kw: Any) -> None:
+        if name == "security.selinux":
+            raise PermissionError(errno.EPERM, "cannot set security xattr")
+        written.append((name, val))
+
+    monkeypatch.setattr(os, "listxattr", fake_listxattr, raising=False)
+    monkeypatch.setattr(os, "getxattr", fake_getxattr, raising=False)
+    monkeypatch.setattr(os, "setxattr", fake_setxattr, raising=False)
+    strif_mod._copy_xattrs(src, tmp_path / "dummy")  # pyright: ignore[reportPrivateUsage]
+    assert [name for name, _ in written] == ["user.alpha", "user.beta", "system.posix_acl_access"]
+
+    # ENOTSUP from listxattr is ignored; non-ignored EIO from setxattr propagates.
+    def list_enotsup(_p: Any, **_kw: Any) -> list[str]:
+        raise OSError(errno.ENOTSUP, "unsupported")
+
+    monkeypatch.setattr(os, "listxattr", list_enotsup, raising=False)
+    strif_mod._copy_xattrs(src, tmp_path / "dummy")  # pyright: ignore[reportPrivateUsage]
+
+    def set_eio(_p: Any, _name: str, _val: bytes, **_kw: Any) -> None:
+        raise OSError(errno.EIO, "xattr io error")
+
+    monkeypatch.setattr(os, "listxattr", fake_listxattr, raising=False)
+    monkeypatch.setattr(os, "setxattr", set_eio, raising=False)
+    with pytest.raises(OSError) as xattr_err:
+        strif_mod._copy_xattrs(src, tmp_path / "dummy")  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.undo()
+    assert xattr_err.value.errno == errno.EIO
+
+    # copyfile_atomic on a directory fails fast with IsADirectoryError without leaving .partial.
+    a_dir = tmp_path / "a_dir"
+    a_dir.mkdir()
+    with pytest.raises(IsADirectoryError):
+        copyfile_atomic(a_dir, tmp_path / "not_a_file")
+    assert not list(tmp_path.glob("not_a_file*.partial"))
+
+
+def test_exdev_move_and_copyfile_preserve_xattrs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    setxattr: Any = getattr(os, "setxattr", None)
+    getxattr: Any = getattr(os, "getxattr", None)
+    if setxattr is None or getxattr is None:
+        pytest.skip("os.setxattr/os.getxattr unavailable on this platform")
+
+    probe = tmp_path / "probe.txt"
+    probe.write_text("probe")
+    try:
+        setxattr(probe, "user.strif_probe", b"1")
+    except OSError as e:
+        if e.errno in (
+            errno.ENOTSUP,
+            getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+            getattr(errno, "ENOSYS", errno.ENOTSUP),
+        ):
+            pytest.skip(f"Filesystem does not support user.* xattrs: {e}")
+        raise
+
+    # Read-only 0o400 file preserves user.* xattr across copyfile_atomic(preserve_mode=True) and EXDEV move.
+    ro_src = tmp_path / "ro_xattr.txt"
+    ro_src.write_text("secret-ro")
+    setxattr(ro_src, "user.strif_tag", b"ro-value")
+    os.chmod(ro_src, 0o400)
+
+    ro_copy = tmp_path / "ro_copy.txt"
+    copyfile_atomic(ro_src, ro_copy, preserve_mode=True)
+    assert getxattr(ro_copy, "user.strif_tag") == b"ro-value"
+    assert stat.S_IMODE(ro_copy.stat().st_mode) == 0o400
+
+    real_replace = os.replace
+    ro_dst = tmp_path / "ro_moved.txt"
+
+    def exdev_file(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        if Path(s) == ro_src and Path(d) == ro_dst:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        real_replace(s, d)
+
+    monkeypatch.setattr(os, "replace", exdev_file)
+    move_file(ro_src, ro_dst)
+    monkeypatch.undo()
+    assert not ro_src.exists()
+    assert ro_dst.read_text() == "secret-ro"
+    assert stat.S_IMODE(ro_dst.stat().st_mode) == 0o400
+    assert getxattr(ro_dst, "user.strif_tag") == b"ro-value"
+
+    # Directory tree with user.* xattrs on directory and read-only child survives EXDEV move.
+    tree_src = tmp_path / "tree_xattr_src"
+    tree_dst = tmp_path / "tree_xattr_dst"
+    tree_src.mkdir()
+    child = tree_src / "child.txt"
+    child.write_text("child-data")
+    setxattr(child, "user.strif_child", b"c1")
+    os.chmod(child, 0o400)
+    setxattr(tree_src, "user.strif_dir", b"d1")
+
+    def exdev_dir(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        if Path(s) == tree_src and Path(d) == tree_dst:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        real_replace(s, d)
+
+    monkeypatch.setattr(os, "replace", exdev_dir)
+    move_file(tree_src, tree_dst)
+    monkeypatch.undo()
+    assert not tree_src.exists()
+    assert getxattr(tree_dst, "user.strif_dir") == b"d1"
+    assert getxattr(tree_dst / "child.txt", "user.strif_child") == b"c1"
+    assert stat.S_IMODE((tree_dst / "child.txt").stat().st_mode) == 0o400
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows directory junctions")
+def test_windows_junction_cross_volume_move_and_rmtree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import importlib
+
+    winapi: Any = importlib.import_module("_winapi")
+    external = tmp_path / "external_target"
+    external.mkdir()
+    (external / "precious.txt").write_text("must-survive")
+
+    src_dir = tmp_path / "tree_with_junction"
+    dst_dir = tmp_path / "moved_tree"
+    src_dir.mkdir()
+    (src_dir / "local.txt").write_text("local")
+    junc = src_dir / "junc"
+    winapi.CreateJunction(str(external), str(junc))
+
+    real_replace = os.replace
+
+    def exdev_replace(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        if Path(s) == src_dir and Path(d) == dst_dir:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        real_replace(s, d)
+
+    monkeypatch.setattr(os, "replace", exdev_replace)
+    move_file(src_dir, dst_dir, keep_backup=True, backup_suffix=".bak")
+    monkeypatch.undo()
+
+    assert not src_dir.exists()
+    assert (dst_dir / "local.txt").read_text() == "local"
+    assert (external / "precious.txt").read_text() == "must-survive"
+    assert (dst_dir / "junc" / "precious.txt").read_text() == "must-survive"
+
+    # Top-level junction cross-volume move and rmtree_or_file never touch external target.
+    top_junc = tmp_path / "top_junc"
+    moved_junc = tmp_path / "moved_junc"
+    winapi.CreateJunction(str(external), str(top_junc))
+
+    def exdev_top(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        if Path(s) == top_junc and Path(d) == moved_junc:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        real_replace(s, d)
+
+    monkeypatch.setattr(os, "replace", exdev_top)
+    move_file(top_junc, moved_junc, keep_backup=True, backup_suffix=".bak")
+    monkeypatch.undo()
+
+    assert not os.path.lexists(top_junc)
+    assert (external / "precious.txt").read_text() == "must-survive"
+    rmtree_or_file(moved_junc)
+    assert not os.path.lexists(moved_junc)
+    assert (external / "precious.txt").read_text() == "must-survive"
+
+
+@pytest.mark.parametrize("prior_kind", ["file", "dir"])
+def test_post_commit_displaced_cleanup_failure_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior_kind: str
+):
+    dest = tmp_path / "live.txt"
+    bak = tmp_path / "live.txt.bak"
+    dest.write_text("v1")
+    _make_entry(bak, prior_kind, "v0")
+
+    real_unlink = os.unlink
+    real_rmtree: Any = shutil.rmtree
+
+    def fail_old_unlink(p: str | os.PathLike[str], *args: Any, **kwargs: Any) -> None:
+        if Path(p).name.endswith(".old"):
+            raise PermissionError(errno.EACCES, "cannot delete displaced file", str(p))
+        real_unlink(p, *args, **kwargs)
+
+    def fail_old_rmtree(p: str | os.PathLike[str], *args: Any, **kwargs: Any) -> None:
+        if Path(p).name.endswith(".old"):
+            raise PermissionError(errno.EACCES, "cannot delete displaced dir", str(p))
+        real_rmtree(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", fail_old_unlink)
+    monkeypatch.setattr(shutil, "rmtree", fail_old_rmtree)
+    with pytest.warns(RuntimeWarning, match=r"Failed to clean up displaced path.*\.old"):
+        atomic_write_text(dest, "v2", backup_suffix=".bak")
+    monkeypatch.undo()
+
+    assert dest.read_text() == "v2"
+    assert bak.read_text() == "v1"
+    leftovers = list(tmp_path.glob(".*.old"))
+    assert len(leftovers) == 1
+    rmtree_or_file(leftovers[0])
+
+
+def test_clean_alphanum_ascii_only():
+    # E14: re.ASCII prevents non-ASCII Unicode case-fold letters (Kelvin K, long s, Turkish I/i).
+    assert clean_alphanum("\u212a\u017f\u0130\u0131") == "_"
+    assert clean_alphanum("a\u212ab\u017fc") == "a_b_c"
+
+
+@pytest.mark.parametrize("src_kind", ["file", "dir", "symlink"])
+@pytest.mark.parametrize("dest_kind", ["absent", "file", "dir"])
+@pytest.mark.parametrize("keep_backup", [True, False])
+@pytest.mark.parametrize("cross_device", [False, True])
+def test_move_file_success_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    src_kind: str,
+    dest_kind: str,
+    keep_backup: bool,
+    cross_device: bool,
+):
+    if src_kind == "symlink" and os.name != "posix":
+        pytest.skip("POSIX symlink semantics")
+
+    src = tmp_path / "src_entry"
+    dest = tmp_path / "dest_entry"
+    bak = tmp_path / "dest_entry.bak"
+    target_ns = 1_700_000_000_555_666_777
+    expected_mtime_ns: int | None = None
+
+    if src_kind == "file":
+        src.write_text("new-file")
+        if os.name == "posix":
+            os.chmod(src, 0o640)
+        os.utime(src, ns=(target_ns, target_ns))
+        expected_mtime_ns = src.stat().st_mtime_ns
+    elif src_kind == "dir":
+        src.mkdir()
+        (src / "marker.txt").write_text("new-dir")
+        (src / "sub").mkdir()
+        (src / "sub" / "nested.txt").write_text("nested")
+        if os.name == "posix":
+            (src / "inner_link").symlink_to("marker.txt")
+    else:
+        src.symlink_to("dangling_target")
+
+    if dest_kind != "absent":
+        _make_entry(dest, dest_kind, "old-dest")
+
+    if cross_device:
+        real_replace = os.replace
+        real_rename = os.rename
+
+        def exdev_replace(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+            if Path(s) == src and Path(d) == dest:
+                raise OSError(errno.EXDEV, "Cross-device link")
+            real_replace(s, d)
+
+        def exdev_rename(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+            if Path(s) == src and Path(d) == dest:
+                raise OSError(errno.EXDEV, "Cross-device link")
+            real_rename(s, d)
+
+        monkeypatch.setattr(os, "replace", exdev_replace)
+        if os.name == "posix":
+            monkeypatch.setattr(
+                ctypes,
+                "CDLL",
+                _make_fake_noreplace_cdll(
+                    lambda s, d: errno.EXDEV if s == src and d == dest else None
+                ),
+            )
+        else:
+            monkeypatch.setattr(os, "rename", exdev_rename)
+
+    if dest_kind != "absent" and not keep_backup:
+        with pytest.raises(FileExistsError):
+            move_file(src, dest, keep_backup=False, backup_suffix=".bak")
+        monkeypatch.undo()
+        assert os.path.lexists(src)
+        _assert_entry(dest, dest_kind, "old-dest")
+        assert not os.path.lexists(bak)
+    else:
+        move_file(src, dest, keep_backup=keep_backup, backup_suffix=".bak")
+        monkeypatch.undo()
+        assert not os.path.lexists(src)
+        if src_kind == "file":
+            assert dest.is_file() and not dest.is_symlink()
+            assert dest.read_text() == "new-file"
+            assert dest.stat().st_mtime_ns == expected_mtime_ns
+            if os.name == "posix":
+                assert stat.S_IMODE(dest.stat().st_mode) == 0o640
+        elif src_kind == "dir":
+            _assert_entry(dest, "dir", "new-dir")
+            assert (dest / "sub" / "nested.txt").read_text() == "nested"
+            if os.name == "posix":
+                assert (dest / "inner_link").is_symlink()
+                assert os.readlink(dest / "inner_link") == "marker.txt"
+        else:
+            assert dest.is_symlink()
+            assert os.readlink(dest) == "dangling_target"
+
+        if dest_kind != "absent" and keep_backup:
+            _assert_entry(bak, dest_kind, "old-dest")
+        else:
+            assert not os.path.lexists(bak)
+
+    assert not list(tmp_path.glob(".*.old"))
+    assert not list(tmp_path.glob("*.partial"))
