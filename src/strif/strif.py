@@ -600,8 +600,14 @@ def _make_sibling_temp_path(target: Path, suffix: str, *, hidden: bool = True) -
 
 
 def _displace_path(dest: Path) -> Path:
+    orig_stat = os.lstat(dest)
     displaced = _make_sibling_temp_path(dest, ".old", hidden=True)
-    os.replace(dest, displaced)
+    try:
+        os.replace(dest, displaced)
+    except BaseException as err:
+        if _rename_took_effect(dest, orig_stat, displaced):
+            _restore_displaced(displaced, dest, err)
+        raise
     return displaced
 
 
@@ -914,24 +920,67 @@ def _commit_with_backup(
     _cleanup_displaced(displaced_backup)
 
 
-def _is_path_under(child: Path, ancestor: Path, ancestor_lstat: os.stat_result | None) -> bool:
-    """
-    Return True if `child` traverses `ancestor` (including through symlinks leading out of
-    `ancestor`) or resolves underneath a real directory at `ancestor`.
-    """
-    ancestor_canonical = ancestor.parent.resolve(strict=False) / ancestor.name
-    abs_parent = Path(os.getcwd()) / child.parent if not child.is_absolute() else child.parent
+def _is_same_dir_entry(path_a: Path, path_b: Path, stat_a: os.stat_result) -> bool:
+    """Return True if two same-inode paths in the same directory name the same directory entry."""
+    if path_a.name == path_b.name:
+        return True
+    if stat_a.st_nlink <= 1:
+        return True
+    if path_a.name.casefold() != path_b.name.casefold():
+        return False
+    # On a case-sensitive FS, two hard links can differ only in case; check directory entries.
+    try:
+        entries = set(os.listdir(path_a.parent))
+    except OSError:
+        return False
+    return not (path_a.name in entries and path_b.name in entries)
+
+
+def _path_traverses_target(
+    parent: Path,
+    ancestor_canonical: Path,
+    ancestor_lstat: os.stat_result | None,
+) -> bool:
+    """Walk `parent` component-by-component, expanding intermediate symlinks one hop at a time."""
+    abs_parent = Path(os.getcwd()) / parent if not parent.is_absolute() else parent
     cur = Path(abs_parent.anchor)
-    for part in ("", *abs_parent.parts[1:]):
-        if part:
-            cur = cur / part
-        if ancestor_lstat is not None and _same_inode(ancestor_lstat, cur):
-            return True
-        if (
-            cur.name not in ("", ".", "..")
-            and cur.parent.resolve(strict=False) / cur.name == ancestor_canonical
+    pending = list(abs_parent.parts[1:])
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if (ancestor_lstat is not None and _same_inode(ancestor_lstat, cur)) or (
+            cur.parent.resolve(strict=False) / cur.name == ancestor_canonical
         ):
             return True
+        if cur.is_symlink() and hops < 40:
+            try:
+                raw_target = Path(os.readlink(cur))
+            except OSError:
+                continue
+            hops += 1
+            if raw_target.is_absolute():
+                cur = Path(raw_target.anchor)
+                pending = [*raw_target.parts[1:], *pending]
+            else:
+                cur = cur.parent
+                pending = [*raw_target.parts, *pending]
+    return False
+
+
+def _is_path_under(child: Path, ancestor: Path, ancestor_lstat: os.stat_result | None) -> bool:
+    """
+    Return True if `child` traverses `ancestor` (including through intermediate symlink aliases
+    or symlinks leading out of `ancestor`) or resolves underneath a real directory at `ancestor`.
+    """
+    ancestor_canonical = ancestor.parent.resolve(strict=False) / ancestor.name
+    if _path_traverses_target(child.parent, ancestor_canonical, ancestor_lstat):
+        return True
 
     child_parent_res = child.parent.resolve(strict=False)
     if child_parent_res == ancestor_canonical or child_parent_res.is_relative_to(
@@ -1109,6 +1158,8 @@ def _stage_copy(
     elif source_path.is_dir():
         if os.name == "posix":
             tmp_path.mkdir(mode=0o700)
+        tmp_stat = os.lstat(tmp_path) if os.path.lexists(tmp_path) else None
+        tmp_parent_res = tmp_path.parent.resolve(strict=False)
         junctions: list[tuple[Path, Path]] = []
 
         def _copy_entry(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> str:
@@ -1117,12 +1168,16 @@ def _stage_copy(
             )
             return os.fspath(dst)
 
-        def _ignore_junctions(directory: str, names: list[str]) -> set[str]:
+        def _ignore_entries(directory: str, names: list[str]) -> set[str]:
             dir_path = Path(directory)
             skipped: set[str] = set()
             for name in names:
                 entry = dir_path / name
-                if _is_junction(entry):
+                if (tmp_stat is not None and _same_inode(tmp_stat, entry)) or (
+                    name == tmp_path.name and dir_path.resolve(strict=False) == tmp_parent_res
+                ):
+                    skipped.add(name)
+                elif symlinks and os.name == "nt" and _is_junction(entry):
                     junctions.append((entry, tmp_path / entry.relative_to(source_path)))
                     skipped.add(name)
             return skipped
@@ -1132,7 +1187,7 @@ def _stage_copy(
             tmp_path,
             symlinks=symlinks,
             copy_function=_copy_entry,
-            ignore=_ignore_junctions if symlinks and os.name == "nt" else None,
+            ignore=_ignore_entries,
             dirs_exist_ok=os.name == "posix",
         )
         for src_junc, dst_junc in junctions:
@@ -1168,6 +1223,23 @@ def move_to_backup(
         return None
 
     backup_path = path.with_name(path.name + _expand_backup_suffix(backup_suffix))
+    try:
+        src_stat = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if os.path.lexists(backup_path):
+        try:
+            bak_stat = os.lstat(backup_path)
+        except FileNotFoundError:
+            bak_stat = None
+        if (
+            bak_stat is not None
+            and os.path.samestat(src_stat, bak_stat)
+            and not _is_same_dir_entry(path, backup_path, src_stat)
+        ):
+            # Distinct hard link to the same inode: unlink `path` since `backup_path` holds it.
+            os.unlink(path)
+            return backup_path
     try:
         _replace_with_recovery(path, backup_path, allow_dir_replace=True)
     except FileNotFoundError:
@@ -1250,8 +1322,9 @@ def move_file(
                 if src_path.name == dest_path.name:
                     return
                 # Case-only rename on case-insensitive FS (APFS/HFS+/NTFS): rename in place.
-                if os.path.samestat(src_stat, dest_stat) and (
-                    src_path.name.casefold() == dest_path.name.casefold() or src_stat.st_nlink == 1
+                # Distinguish two separate hard links differing only by case on case-sensitive FS.
+                if os.path.samestat(src_stat, dest_stat) and _is_same_dir_entry(
+                    src_path, dest_path, src_stat
                 ):
                     os.replace(src_path, dest_path)
                     return

@@ -443,10 +443,13 @@ traversal such as `{obj.__class__}`), with optional per-field runtime type check
   `"_"` separator so truncated outputs stay within `max_length` (shortening truncated
   prefixes by 1 character) and omit the leading `"_"` when the input is empty or
   `max_length` leaves no room for a prefix. Because `file_mtime_hash()` hashes
-  `"{name}-{size}-{mtime_ns}"`, its key changes whenever the filename and decimal byte size
-  together exceed 11 characters—meaning persisted caches keyed by `file_mtime_hash()`
-  (such as `kash` `DirStore`) will see a one-time cache miss for nearly every real file.
-  If you need to read pre-`3.2.0` keys during migration, use these helpers:
+  `"{name}-{size}-{mtime_ns}"` with `max_length=64` and a 30–31 character base36 SHA-1
+  digest, its key changes whenever the cleaned `clean_alphanum()` prefix exceeds the
+  remaining ~33 characters (most real files, though punctuation runs collapse under
+  `clean_alphanum()` and digest length varies). Persisted caches keyed by
+  `file_mtime_hash()` (such as `kash` `DirStore`) will see a one-time cache miss on
+  truncated keys; rather than branching on raw filename length, look up the new key first
+  and fall back to these pre-`3.2.0` helpers on a miss:
 
   ```python
   from pathlib import Path
@@ -507,8 +510,9 @@ traversal such as `{obj.__class__}`), with optional per-field runtime type check
 
 - **File-operation changes:**
   - **Copy modes, timestamps, and metadata:** `copyfile_atomic()` and single-file
-    `copytree_atomic()` now preserve the source modification time and apply the source
-    mode masked by the process umask (previously `0o666 & ~umask` with copy time); pass
+    `copytree_atomic()` now preserve separate nanosecond `atime` and `mtime` timestamps
+    (previously copying source `mtime` to both timestamps as floating-point seconds) and
+    apply the source mode masked by the process umask (previously `0o666 & ~umask`); pass
     `preserve_mode=True` to `copyfile_atomic()` for verbatim source mode.
     `copy_to_backup()` preserves mode, timestamps, and (on Linux) extended attributes and
     POSIX ACLs consistently for both files and directories.

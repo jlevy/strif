@@ -85,6 +85,16 @@ def test_string_template_core_typing_and_sample_types() -> None:
     StringTemplate("{x:{w}}", [("x", NeverConstruct), ("w", int)])
     StringTemplate("{x:{w}}", ["x", ("w", NeverConstruct)])
 
+    # H5: Unhashable field types (metaclass setting __hash__ = None) still work in format().
+    class UnhashableMeta(type):
+        __hash__: Any = None
+
+    class UnhashableStr(str, metaclass=UnhashableMeta):
+        pass
+
+    uh = StringTemplate("{x}", [("x", UnhashableStr)])
+    assert uh.format(x=UnhashableStr("value")) == "value"
+
     with pytest.raises(
         ValueError, match=r"Invalid type for 'count': expected int but got 'not an int' \(str\)"
     ):

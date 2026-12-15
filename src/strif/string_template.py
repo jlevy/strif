@@ -133,8 +133,7 @@ def _is_valid_field_type(expected_type: Any) -> bool:
     return True
 
 
-@functools.lru_cache(maxsize=256)
-def _build_field_types(
+def _build_field_types_uncached(
     allowed_fields: tuple[str | tuple[str, type | None], ...],
 ) -> dict[str, type | None]:
     return {
@@ -143,6 +142,9 @@ def _build_field_types(
         )
         for entry in allowed_fields
     }
+
+
+_build_field_types = functools.lru_cache(maxsize=256)(_build_field_types_uncached)
 
 
 @dataclass(frozen=True)
@@ -481,7 +483,10 @@ class StringTemplate:
             if isinstance(self.allowed_fields, tuple)
             else tuple(self.allowed_fields)
         )
-        field_types = _build_field_types(allowed)
+        try:
+            field_types = _build_field_types(allowed)
+        except TypeError:
+            field_types = _build_field_types_uncached(allowed)
         if self.strict:
             unexpected_keys = sorted(kwargs.keys() - field_types.keys())
             if unexpected_keys:

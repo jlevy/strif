@@ -426,6 +426,13 @@ def test_copyfile_and_copytree_atomic(tmp_path: Path):
     copytree_atomic(_make_entry(tmp_path / "tree_src", "dir", "v2"), dst_dir, force=True)
     _assert_entry(dst_dir, "dir", "v2")
     assert not (dst_dir / "old.txt").exists()
+    # H3: Snapshot destination inside source must not copy its own staging dir into the snapshot.
+    snap_src = _make_entry(tmp_path / "snap_src", "dir", "item")
+    copytree_atomic(snap_src, snap_src / "snapshot")
+    assert sorted(
+        p.relative_to(snap_src / "snapshot").as_posix() for p in (snap_src / "snapshot").rglob("*")
+    ) == ["marker.txt"]
+    assert (snap_src / "snapshot" / "marker.txt").read_text() == "item"
     if os.name == "posix":
         lsrc = _make_entry(tmp_path / "link_src", "symlink", "missing_target")
         copytree_atomic(lsrc, tmp_path / "link_dst", symlinks=True)
@@ -517,6 +524,14 @@ def test_backup_helpers_and_symlink_snapshots(tmp_path: Path, monkeypatch: pytes
     old_file_bak = _make_entry(tmp_path / "mydir.bak", "file", "stale file")
     assert move_to_backup(src_dir, ".bak") == old_file_bak
     _assert_entry(old_file_bak, "dir", "inside")
+    # H4: move_to_backup unlinks source when backup_path is already a hard link to the same inode.
+    hl_src = _make_entry(tmp_path / "hl.txt", "file", "original")
+    hl_bak = tmp_path / "hl.txt.bak"
+    os.link(hl_src, hl_bak)
+    assert move_to_backup(hl_src, ".bak") == hl_bak
+    assert not hl_src.exists() and hl_bak.read_text() == "original"
+    hl_src.write_text("rewritten")
+    assert hl_bak.read_text() == "original"
     if os.name != "posix":
         return
 
@@ -643,16 +658,31 @@ def test_move_file_edges_and_hardlink_aliases(tmp_path: Path, monkeypatch: pytes
     with pytest.raises(FileExistsError):
         move_file(a, b, keep_backup=False)
     move_file(a, b, keep_backup=True, backup_suffix=".bak")
+    b_bak = tmp_path / "b.bak"
+    assert not a.exists() and b.read_text() == "shared" and b_bak.read_text() == "shared"
     os.link(b, a2)
+    assert os.path.samefile(a2, b) and os.path.samefile(b, b_bak)
     move_file(a2, b, keep_backup=True, backup_suffix=".bak")
-    assert not a.exists() and not a2.exists() and (tmp_path / "b.bak").read_text() == "shared"
+    assert not a2.exists() and b.read_text() == "shared" and b_bak.read_text() == "shared"
+
+    # I1: Distinct hard links differing only by case on a case-sensitive FS must not no-op.
+    case_lo, case_hi = _make_entry(tmp_path / "report", "file", "v1"), tmp_path / "REPORT"
+    if not case_hi.exists():  # case-sensitive filesystem (e.g. Linux ext4/tmpfs)
+        os.link(case_lo, case_hi)
+        with pytest.raises(FileExistsError):
+            move_file(case_lo, case_hi, keep_backup=False)
+        assert case_lo.exists() and case_hi.exists()
+        move_file(case_lo, case_hi, keep_backup=True, backup_suffix=".bak")
+        assert not case_lo.exists() and case_hi.read_text() == "v1"
+        assert (tmp_path / "REPORT.bak").read_text() == "v1"
 
     c1, c2 = _make_entry(tmp_path / "c1", "file", "copied-bak"), tmp_path / "c2"
     os.link(c1, c2)
     with monkeypatch.context() as mp:
         mp.setattr(os, "link", _raiser(OSError(errno.ENOTSUP, "hardlinks unsupported")))
         move_file(c1, c2, keep_backup=True, backup_suffix=".bak")
-    assert not c1.exists() and (tmp_path / "c2.bak").read_text() == "copied-bak"
+    assert not c1.exists() and c2.read_text() == "copied-bak"
+    assert (tmp_path / "c2.bak").read_text() == "copied-bak"
     _assert_clean_dir(tmp_path)
 
 
@@ -888,11 +918,14 @@ def test_move_file_overlap_and_traversal_rejected(tmp_path: Path, monkeypatch: p
     _make_entry(data_bak / "nested", "dir", "deep-copy")
     for src in (data_bak / "marker.txt", data_bak / "nested" / "marker.txt"):
         assert_rejected(src, data)
-    _assert_entry(data, "dir", "live")
+        _assert_entry(data, "dir", "live")
+        _assert_entry(data_bak, "dir", "only-restore-copy")
+        _assert_entry(data_bak / "nested", "dir", "deep-copy")
+        _assert_clean_dir(tmp_path)
     if os.name != "posix":
         return
 
-    # Symlink aliases, backup symlink containing src, D1 link out of backup, and dest traversal.
+    # Symlink aliases, backup symlink containing src, D1/H1 link out of backup, and dest traversal.
     alias = _make_entry(tmp_path / "alias", "symlink", str(data_bak))
     other = _make_entry(tmp_path / "other", "file", "other-live")
     other_bak = _make_entry(tmp_path / "other.bak", "symlink", str(tmp_path / "real_store"))
@@ -901,6 +934,7 @@ def test_move_file_overlap_and_traversal_rejected(tmp_path: Path, monkeypatch: p
     ext_other = _make_entry(tmp_path / "other_dir", "dir", "unrelated")
     (data_bak / "link").symlink_to(ext_src, target_is_directory=True)
     (data / "link").symlink_to(ext_other, target_is_directory=True)
+    hop_alias = _make_entry(tmp_path / "hop_alias", "symlink", str(data_bak / "link"))
     real_dir = _make_entry(tmp_path / "rd", "dir", "inside")
     alias_real = _make_entry(tmp_path / "alias_real", "symlink", str(real_dir))
     lm = _make_entry(tmp_path / "lm", "symlink", str(ext_src))
@@ -908,6 +942,7 @@ def test_move_file_overlap_and_traversal_rejected(tmp_path: Path, monkeypatch: p
         (alias / "marker.txt", data),
         (other_bak / "marker.txt", other),
         (data_bak / "link" / "marker.txt", data),
+        (hop_alias / "marker.txt", data),
         (real_dir / "marker.txt", real_dir),
         (alias_real / "marker.txt", real_dir),
         (lm / "marker.txt", lm),
@@ -970,6 +1005,7 @@ def test_move_file_no_clobber_races_and_native_posix(
                 move_file(r_src, r_dst, keep_backup=False)
         assert raced and r_src.read_text() == "mover"
         _assert_entry(r_dst, racer_kind, "racer-data")
+        _assert_clean_dir(tmp_path)
     if os.name != "posix":
         return
 
@@ -1225,11 +1261,36 @@ def test_move_file_rollback_double_fault_and_concurrent_backup_replacement(
         "occupied_dest",
         "atomic_write_text_backup",
         "dir_replace_force",
+        "displace_dest_interrupt",
+        "displace_backup_interrupt",
         "same_inode_hardlink",
     ],
 )
 def test_commit_and_rollback_interrupts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str):
-    # Keep all 9 interrupt cases in one table-driven test for G1 coverage.
+    # Keep all 11 interrupt cases in one table-driven test for G1 & H2 coverage.
+    if case in ("displace_dest_interrupt", "displace_backup_interrupt"):
+        is_bak = case == "displace_backup_interrupt"
+        dest = _make_entry(tmp_path / "out", "file" if is_bak else "dir", "before")
+        bak = _make_entry(tmp_path / "out.bak", "file", "prior") if is_bak else None
+        displace_src = bak if is_bak else dest
+
+        def after_displace(s: Path, d: Path) -> None:
+            if s == displace_src and d.name.endswith(".old"):
+                raise KeyboardInterrupt(case)
+
+        with monkeypatch.context() as mp:
+            _hook_os_replace(mp, after=after_displace)
+            with pytest.raises(KeyboardInterrupt, match=case):
+                if is_bak:
+                    atomic_write_text(dest, "after", backup_suffix=".bak")
+                else:
+                    with atomic_output_file(dest, force=True) as tmp:
+                        tmp.write_text("after")
+        _assert_entry(dest, "file" if is_bak else "dir", "before")
+        if bak is not None:
+            assert bak.read_text() == "prior"
+        _assert_clean_dir(tmp_path)
+        return
     if case in ("atomic_write_text_backup", "dir_replace_force"):
         is_force = case == "dir_replace_force"
         dest = _make_entry(tmp_path / "out", "dir" if is_force else "file", "before")
