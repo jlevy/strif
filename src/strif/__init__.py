@@ -17,6 +17,8 @@ from strif.strif import (
     copy_to_backup,
     copyfile_atomic,
     copytree_atomic,
+    ensure_bytes,
+    ensure_str,
     file_mtime_hash,
     format_iso_timestamp,
     hash_file,
@@ -77,6 +79,8 @@ __all__ = (
     "rmtree_or_file",
     "chmod_native",
     "lenb",
+    "ensure_str",
+    "ensure_bytes",
     # string_replace.py
     "Insertion",
     "Replacement",

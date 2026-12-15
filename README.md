@@ -57,6 +57,10 @@ The whole library (all zero-dependency):
 - **Abbreviate and quote strings** for clean logging and display.
   See `abbrev_str()`, `single_line()`, `quote_if_needed()`.
 
+- **String/byte conversions and byte length**: safely normalize inputs that may be
+  `str`, `bytes`, `bytearray`, or `memoryview`.
+  See `ensure_str()`, `ensure_bytes()`, `lenb()`.
+
 That's all! They are all quite simple and small, so see the pydoc strings or code for
 full docs.
 
@@ -91,6 +95,22 @@ pip install strif
 
   Returns a string with quotes if needed for proper display (for example, for filenames
   with spaces).
+
+## String and Byte Conversions
+
+- **`ensure_str(s: str | bytes | bytearray | memoryview, encoding: str = 'utf-8', errors: str = 'strict') -> str`**
+
+  Idempotently converts `bytes`, `bytearray`, or `memoryview` to `str` using `encoding`
+  and `errors`, returning an existing `str` as-is.
+
+- **`ensure_bytes(s: str | bytes | bytearray | memoryview, encoding: str = 'utf-8', errors: str = 'strict') -> bytes`**
+
+  Idempotently converts `str` (encoding with `encoding` and `errors`), `bytearray`, or
+  `memoryview` to immutable `bytes`, returning an existing `bytes` object as-is.
+
+- **`lenb(s: str, encoding: str = 'utf-8') -> int`**
+
+  Returns the byte length of a string in the specified encoding.
 
 ## String Identifiers, Timestamps, and Hashing
 

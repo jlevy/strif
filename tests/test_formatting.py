@@ -1,14 +1,18 @@
 import shlex
 from decimal import Decimal
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
 from strif import (
     abbrev_list,
     abbrev_str,
+    ensure_bytes,
+    ensure_str,
     is_quotable,
     is_truthy,
+    lenb,
     quote_if_needed,
     single_line,
 )
@@ -71,3 +75,73 @@ def test_is_truthy_bytes_and_numbers():
         is_truthy(memoryview(b"false"))
     with pytest.raises(ValueError, match="'  NOPE  '"):
         is_truthy("  NOPE  ")
+
+
+def test_lenb():
+    assert lenb("hello") == 5
+    assert lenb("👋") == 4
+    assert lenb("café", encoding="utf-8") == 5
+    assert lenb("café", encoding="latin-1") == 4
+
+
+def test_ensure_str():
+    assert ensure_str("hello") == "hello"
+    assert ensure_str("") == ""
+    assert ensure_str(b"hello") == "hello"
+    assert ensure_str(b"") == ""
+    assert ensure_str("café".encode()) == "café"
+    assert ensure_str(bytearray(b"hello")) == "hello"
+    assert ensure_str(memoryview(b"hello")) == "hello"
+    # Non-contiguous strided memoryview must decode without BufferError.
+    assert ensure_str(memoryview(b"h_e_l_l_o")[::2]) == "hello"
+    assert ensure_str(ensure_str(b"hello")) == "hello"
+    assert ensure_str("café".encode("latin-1"), encoding="latin-1") == "café"
+
+    invalid_utf8 = b"\xff\xfe"
+    with pytest.raises(UnicodeDecodeError):
+        ensure_str(invalid_utf8)
+    assert ensure_str(invalid_utf8, errors="replace") == "\ufffd\ufffd"
+    assert ensure_str(invalid_utf8, errors="ignore") == ""
+
+    with pytest.raises(LookupError):
+        ensure_str(b"hello", encoding="")
+    with pytest.raises(LookupError):
+        ensure_str(invalid_utf8, errors="")
+
+    for bad in (123, None, Path("foo")):
+        with pytest.raises(TypeError, match="Expected str, bytes, bytearray, or memoryview"):
+            ensure_str(cast(Any, bad))
+
+
+def test_ensure_bytes():
+    assert ensure_bytes(b"hello") == b"hello"
+    assert ensure_bytes(b"") == b""
+    assert ensure_bytes("hello") == b"hello"
+    assert ensure_bytes("") == b""
+    assert ensure_bytes("café") == "café".encode()
+    assert ensure_bytes(ensure_bytes("hello")) == b"hello"
+    assert ensure_bytes("café", encoding="latin-1") == "café".encode("latin-1")
+
+    # Mutable buffers must be copied into immutable bytes.
+    ba = bytearray(b"hello")
+    from_ba = ensure_bytes(ba)
+    assert type(from_ba) is bytes and from_ba == b"hello"
+    ba[0] = ord("H")
+    assert from_ba == b"hello"
+
+    mv_res = ensure_bytes(memoryview(b"h_i")[::2])
+    assert type(mv_res) is bytes and mv_res == b"hi"
+
+    with pytest.raises(UnicodeEncodeError):
+        ensure_bytes("testé ☕", encoding="ascii")
+    assert ensure_bytes("testé ☕", encoding="ascii", errors="replace") == b"test? ?"
+    assert ensure_bytes("testé ☕", encoding="ascii", errors="ignore") == b"test "
+
+    with pytest.raises(LookupError):
+        ensure_bytes("hello", encoding="")
+    with pytest.raises(LookupError):
+        ensure_bytes("testé ☕", encoding="ascii", errors="")
+
+    for bad in (123, None, Path("foo")):
+        with pytest.raises(TypeError, match="Expected str, bytes, bytearray, or memoryview"):
+            ensure_bytes(cast(Any, bad))

@@ -58,6 +58,8 @@ __all__ = (
     "rmtree_or_file",
     "chmod_native",
     "lenb",
+    "ensure_str",
+    "ensure_bytes",
 )
 
 # A pre-opened handle to /dev/null (closed at interpreter exit to avoid ResourceWarning).
@@ -889,3 +891,45 @@ def lenb(s: str, encoding: str = "utf-8") -> int:
     Convenience for length of a string in bytes.
     """
     return len(s.encode(encoding))
+
+
+def ensure_str(
+    s: str | bytes | bytearray | memoryview,
+    encoding: str = "utf-8",
+    errors: str = "strict",
+) -> str:
+    """
+    Ensure the input is a `str`. Decodes `bytes`, `bytearray`, or `memoryview` using
+    `encoding` and `errors`; returns an existing `str` unchanged without re-encoding.
+    Raises `TypeError` for unsupported types.
+    """
+    if isinstance(s, str):
+        return s
+    if isinstance(s, (bytes, bytearray)):
+        return s.decode(encoding, errors)
+    if isinstance(s, memoryview):  # pyright: ignore[reportUnnecessaryIsInstance] # Runtime guard for untyped callers.
+        return s.tobytes().decode(encoding, errors)
+    raise TypeError(  # pyright: ignore[reportUnreachable] # Runtime guard for untyped callers.
+        f"Expected str, bytes, bytearray, or memoryview, got {type(s).__name__}"
+    )
+
+
+def ensure_bytes(
+    s: str | bytes | bytearray | memoryview,
+    encoding: str = "utf-8",
+    errors: str = "strict",
+) -> bytes:
+    """
+    Ensure the input is immutable `bytes`. Encodes `str` using `encoding` and `errors`,
+    copies `bytearray` or `memoryview` to `bytes`, and returns an existing `bytes` object
+    unchanged without re-encoding. Raises `TypeError` for unsupported types.
+    """
+    if isinstance(s, bytes):
+        return s
+    if isinstance(s, (bytearray, memoryview)):
+        return bytes(s)
+    if isinstance(s, str):  # pyright: ignore[reportUnnecessaryIsInstance] # Runtime guard for untyped callers.
+        return s.encode(encoding, errors)
+    raise TypeError(  # pyright: ignore[reportUnreachable] # Runtime guard for untyped callers.
+        f"Expected str, bytes, bytearray, or memoryview, got {type(s).__name__}"
+    )
