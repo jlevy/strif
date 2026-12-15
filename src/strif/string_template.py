@@ -1,4 +1,5 @@
 import re
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
@@ -18,6 +19,32 @@ _DIGIT_RUN_RE = re.compile(r"\d+")
 _NON_TRAILING_STR_CANDIDATES = ("", ">", "1")
 _TRAILING_STR_CANDIDATES = ("", "s", "f", "d", "x", ">", "1")
 _TRAILING_AFTER_DOT_STR_CANDIDATES = ("1", "1f")
+
+
+def _digit_run_exceeds_maxsize(digits: str) -> bool:
+    """Return True if a decimal digit run exceeds `sys.maxsize` (including Unicode digits)."""
+    value = 0
+    for ch in digits.lstrip("0"):
+        d = int(ch)
+        if value > (sys.maxsize - d) // 10:
+            return True
+        value = value * 10 + d
+    return False
+
+
+def _check_literal_digit_overflow(spec: str, sample: Any) -> None:
+    """
+    Reject literal widths or precisions exceeding `sys.maxsize` in standard format specs
+    before clamping bounds them for O(1) validation.
+    """
+    if not spec or not isinstance(sample, _STANDARD_FORMAT_TYPES):
+        return
+
+    prefix_match = _ALIGN_PREFIX_RE.match(spec)
+    rest = spec[len(prefix_match.group(1)) :] if prefix_match else spec
+    for match in _DIGIT_RUN_RE.finditer(rest):
+        if _digit_run_exceeds_maxsize(match.group(0)):
+            raise ValueError("Too many decimal digits in format string")
 
 
 def _bound_format_spec_for_validation(spec: str, sample: Any) -> str:
@@ -159,6 +186,7 @@ class StringTemplate:
     ) -> list[str] | None:
         parsed_spec = list(_FORMATTER.parse(format_spec))
         nested_fields: dict[str, tuple[type | None, bool]] = {}
+        occurrence_counts: dict[str, int] = {}
         trailing_str_field: str | None = None
         if parsed_spec:
             last_field = parsed_spec[-1][1]
@@ -176,15 +204,59 @@ class StringTemplate:
             after_dot = literal.endswith(".")
             prev = nested_fields.get(nested_field)
             nested_fields[nested_field] = (expected, after_dot or (prev[1] if prev else False))
+            occurrence_counts[nested_field] = occurrence_counts.get(nested_field, 0) + 1
 
-        has_other_str_field = any(
-            (expected is None or expected is str) and not after_dot and name != trailing_str_field
+        non_trailing_str_count = sum(
+            1
             for name, (expected, after_dot) in nested_fields.items()
+            if (expected is None or expected is str)
+            and not after_dot
+            and name != trailing_str_field
         )
+        # Identify non-trailing str/untyped fields that can land at index 0 or 1 of the
+        # rendered spec to supply an align token (e.g. `*{align}{sign}8{kind}`).
+        # Deduplicate plain single-occurrence fields per (min_prefix_len, after_dot) slot
+        # so candidate generation stays non-exponential even with many adjacent fields.
+        align_fields_at_1: list[str] = []
+        align_fields_at_0: list[str] = []
+        seen_align_slots: set[tuple[int, bool]] = set()
+        seen_align_names: set[str] = set()
+        min_prefix_len = 0
+        for literal, nested_field, nested_spec, nested_conv in parsed_spec:
+            min_prefix_len += len(literal)
+            if nested_field is None:
+                continue
+            expected = field_types[nested_field]
+            is_str_like = expected is None or expected is str
+            if (
+                min_prefix_len <= 1
+                and is_str_like
+                and nested_field != trailing_str_field
+                and nested_field not in seen_align_names
+                and occurrence_counts[nested_field] == 1
+            ):
+                after_dot = literal.endswith(".")
+                is_plain = not nested_spec and nested_conv is None
+                slot = (min_prefix_len, after_dot)
+                if not is_plain or slot not in seen_align_slots:
+                    if is_plain:
+                        seen_align_slots.add(slot)
+                    seen_align_names.add(nested_field)
+                    if min_prefix_len == 1:
+                        align_fields_at_1.append(nested_field)
+                    else:
+                        align_fields_at_0.append(nested_field)
+            if nested_conv in ("r", "a"):
+                min_prefix_len += 2
+            elif not is_str_like:
+                min_prefix_len += 1
+
+        align_fields = align_fields_at_1 + align_fields_at_0
+
         # String/untyped nested fields can supply align, sign, fill, width, or (at the
         # trailing position) presentation-type tokens, so try representative candidates
         # (keeping "1" directly after "." for precision).
-        str_defaults = _NON_TRAILING_STR_CANDIDATES if has_other_str_field else ("1",)
+        str_defaults = _NON_TRAILING_STR_CANDIDATES if non_trailing_str_count > 0 else ("1",)
         if trailing_str_field is not None:
             trailing_after_dot = nested_fields[trailing_str_field][1]
             trailing_defaults: tuple[str | None, ...] = (
@@ -195,33 +267,62 @@ class StringTemplate:
         else:
             trailing_defaults = (None,)
 
+        def build_candidate(
+            str_default: str,
+            trailing_default: str | None,
+            align_field: str | None = None,
+        ) -> str:
+            sample_values: dict[str, Any] = {}
+            for nested_field, (expected, after_dot) in nested_fields.items():
+                if nested_field == align_field:
+                    sample_values[nested_field] = ">"
+                elif nested_field == trailing_str_field and trailing_default is not None:
+                    sample_values[nested_field] = trailing_default
+                elif expected is None or expected is str:
+                    sample_values[nested_field] = "1" if after_dot else str_default
+                else:
+                    sample_values[nested_field] = _sample_value_for_type(
+                        expected, for_format_spec=True
+                    )
+            parts: list[str] = []
+            for literal, nested_field, nested_spec, nested_conv in parsed_spec:
+                parts.append(literal)
+                if nested_field is None:
+                    continue
+                val = sample_values[nested_field]
+                if nested_conv is not None:
+                    val = _FORMATTER.convert_field(val, nested_conv)
+                if nested_spec:
+                    _check_literal_digit_overflow(nested_spec, val)
+                    bounded_nested = _bound_format_spec_for_validation(nested_spec, val)
+                    parts.append(format(val, bounded_nested))
+                else:
+                    parts.append(format(val, ""))
+            return "".join(parts)
+
         candidates: list[str] = []
+        seen_candidates: set[str] = set()
+
+        def add_candidate(
+            str_default: str,
+            trailing_default: str | None,
+            align_field: str | None = None,
+        ) -> None:
+            candidate = build_candidate(str_default, trailing_default, align_field)
+            if candidate not in seen_candidates:
+                seen_candidates.add(candidate)
+                candidates.append(candidate)
+
         for str_default in str_defaults:
             for trailing_default in trailing_defaults:
-                sample_values: dict[str, Any] = {}
-                for nested_field, (expected, after_dot) in nested_fields.items():
-                    if nested_field == trailing_str_field and trailing_default is not None:
-                        sample_values[nested_field] = trailing_default
-                    elif expected is None or expected is str:
-                        sample_values[nested_field] = "1" if after_dot else str_default
-                    else:
-                        sample_values[nested_field] = _sample_value_for_type(
-                            expected, for_format_spec=True
-                        )
-                parts: list[str] = []
-                for literal, nested_field, nested_spec, nested_conv in parsed_spec:
-                    parts.append(literal)
-                    if nested_field is None:
-                        continue
-                    val = sample_values[nested_field]
-                    if nested_conv is not None:
-                        val = _FORMATTER.convert_field(val, nested_conv)
-                    if nested_spec:
-                        bounded_nested = _bound_format_spec_for_validation(nested_spec, val)
-                        parts.append(format(val, bounded_nested))
-                    else:
-                        parts.append(format(val, ""))
-                candidates.append("".join(parts))
+                add_candidate(str_default, trailing_default)
+
+        for align_field in align_fields:
+            if non_trailing_str_count >= 2 or nested_fields[align_field][1]:
+                for other_default in ("", "1"):
+                    for trailing_default in trailing_defaults:
+                        add_candidate(other_default, trailing_default, align_field)
+
         return candidates
 
     @classmethod
@@ -266,6 +367,11 @@ class StringTemplate:
                 )
                 if sample is not _UNSENT:
                     try:
+                        if has_nested:
+                            for literal, _nf, _ns, _nc in _FORMATTER.parse(format_spec):
+                                _check_literal_digit_overflow(literal, sample)
+                        else:
+                            _check_literal_digit_overflow(format_spec, sample)
                         candidates = (
                             cls._expand_sample_format_specs(format_spec, field_types)
                             if has_nested
