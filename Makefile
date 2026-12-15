@@ -9,26 +9,30 @@
 UV_CONFIG_FILE := $(CURDIR)/uv.toml
 export UV_CONFIG_FILE
 
-# Safe default for every dependency resolution invoked through this Makefile.
-UV_EXCLUDE_NEWER ?= 14 days
-export UV_EXCLUDE_NEWER
+# Keep uv.toml as the single source of truth for exclude-newer so an ambient
+# UV_EXCLUDE_NEWER never makes uv.lock appear stale under --locked targets.
+unexport UV_EXCLUDE_NEWER
 
-.PHONY: default install lint lint-check test check upgrade build verify-package clean
+.PHONY: default install install-locked lint lint-check test check upgrade build verify-package clean
 
 default: install lint test
 
 install:
 	uv sync --all-extras --all-groups
 
+# Locked sync for verification and build targets; fails instead of rewriting uv.lock.
+install-locked:
+	uv sync --locked --all-extras --all-groups
+
 lint:
 	uv run python devtools/lint.py
 
-# Check-only lint, matching CI (does not modify files).
+# Check-only lint, matching CI (does not modify files or uv.lock).
 lint-check:
-	uv run python devtools/lint.py --check
+	uv run --locked python devtools/lint.py --check
 
 test:
-	uv run pytest
+	uv run --locked pytest
 
 # Single verify-only handoff gate, matching CI.
 check: lint-check test
@@ -36,12 +40,14 @@ check: lint-check test
 upgrade:
 	uv sync --upgrade --all-extras --all-groups
 
-build: install
+# install-locked verifies uv.lock; --no-sync reuses that synced interpreter for the build.
+build: install-locked
 	rm -rf dist/
-	uv build --no-build-isolation
+	py="$$(uv run --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')" && \
+		uv build --no-build-isolation --python "$$py"
 
 verify-package: build
-	uv run python devtools/verify_package.py --dist-dir dist
+	uv run --locked python devtools/verify_package.py --dist-dir dist
 
 clean:
 	-rm -rf dist/

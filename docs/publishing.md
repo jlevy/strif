@@ -62,11 +62,17 @@ exact bytes to PyPI via OIDC trusted publishing, and creates the matching GitHub
    gh release list --limit 1
    ```
 
-   Use [semantic versioning](https://semver.org/):
+   Use [semantic versioning](https://semver.org/) by default:
 
    - **Patch** (e.g., `v3.1.0` → `v3.1.1`): Bug fixes, minor changes
    - **Minor** (e.g., `v3.1.0` → `v3.2.0`): New features, backward-compatible
    - **Major** (e.g., `v3.2.0` → `v4.0.0`): Breaking changes
+
+   Documented exception: `v3.2.0` remains a minor release despite dropping end-of-life
+   Python 3.10 and shipping stricter validation and cache-key bug fixes; see the
+   [v3.2.0 release notes](https://github.com/jlevy/strif/releases/tag/v3.2.0). Any release
+   with behavioral or breaking changes (including documented exceptions) requires curated
+   release notes with an upgrade and breaking-changes summary in step 8.
 
 ### Create the Release
 
@@ -80,9 +86,11 @@ exact bytes to PyPI via OIDC trusted publishing, and creates the matching GitHub
 
    This triggers `.github/workflows/publish.yml`, which runs three isolated jobs:
 
-   - **`build-and-verify`** (`contents: read`, no shared cache): locked sync, check-only
-     lint, `pytest`, `uv build --no-build-isolation`, and `devtools/verify_package.py`
-     (verifying tag-to-wheel version match, sdist hygiene, and clean-venv import).
+   - **`build-and-verify`** (`contents: read`, no shared cache): verifies on `v*` tag
+     pushes that the tagged commit is an ancestor of `master`, runs locked sync,
+     check-only lint, `pytest`, `uv build --no-build-isolation` against the synced venv
+     interpreter, and `devtools/verify_package.py` (verifying tag-to-wheel version match,
+     sdist hygiene, and clean-venv import).
    - **`publish-pypi`** (`id-token: write`): promotes those exact verified bytes to PyPI
      via OIDC trusted publishing.
    - **`github-release`** (`contents: write`): creates the GitHub Release attaching the
@@ -95,10 +103,13 @@ exact bytes to PyPI via OIDC trusted publishing, and creates the matching GitHub
    gh run watch
    ```
 
-8. **(Optional) Curate the release notes:**
+8. **Curate the release notes:**
 
-   Author the notes in a plain Markdown file (see
-   [Release Notes Format](#release-notes-format) below), then apply with `--notes-file`:
+   Required whenever a release includes behavioral changes, breaking changes, or upgrade
+   notes (including `v3.2.0`); optional only for pure patch releases with no user-facing
+   behavioral changes. Author the notes in a plain Markdown file with an upgrade and
+   breaking-changes summary (see [Release Notes Format](#release-notes-format) below),
+   then apply with `--notes-file`:
 
    ```shell
    gh release edit "${NEW_TAG}" --notes-file release-notes.md

@@ -1,10 +1,12 @@
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from types import TracebackType
+from typing import Any, cast
 
 import pytest
 
 from strif import AtomicVar
-from strif.atomic_var import value_is_immutable
 
 
 def test_atomic_var_set_swap_update_and_format():
@@ -38,12 +40,12 @@ def test_atomic_var_copy_independence():
 
 
 def test_atomic_var_updates_and_immutability():
-    assert value_is_immutable(0)
-    assert value_is_immutable("x")
-    assert value_is_immutable((1, (2, 3)))
-    assert not value_is_immutable(([1],))
-    assert not value_is_immutable([1, 2])
-    assert not value_is_immutable({})
+    assert AtomicVar(0).is_immutable
+    assert AtomicVar("x").is_immutable
+    assert AtomicVar((1, (2, 3))).is_immutable
+    assert not AtomicVar(([1],)).is_immutable
+    assert not AtomicVar([1, 2]).is_immutable
+    assert not AtomicVar({"a": 1}).is_immutable
 
     @dataclass(frozen=True)
     class Frozen:
@@ -53,14 +55,47 @@ def test_atomic_var_updates_and_immutability():
     class Mutable:
         x: int
 
-    assert value_is_immutable(Frozen(1))
-    assert not value_is_immutable(Mutable(1))
+    assert AtomicVar(Frozen(1)).is_immutable
+    assert not AtomicVar(Mutable(1)).is_immutable
 
     with pytest.raises(ValueError):
         with AtomicVar(0).updates():
             pass
 
-    # Dynamic immutability supports lazy None -> mutable initialization.
+    # Explicit assignment to is_immutable overrides dynamic inference across set() calls,
+    # and assigning None restores automatic inference from the current value.
+    override_var: AtomicVar[list[int]] = AtomicVar([])
+    override_var.is_immutable = True
+    assert override_var.is_immutable is True
+    override_var.set([1])
+    assert override_var.is_immutable is True
+    with pytest.raises(ValueError):
+        with override_var.updates():
+            pass
+    override_var.is_immutable = False
+    assert override_var.is_immutable is False
+    with override_var.updates() as nums:
+        nums.append(2)
+    assert override_var.value == [1, 2]
+    override_var.is_immutable = True
+    override_var.is_immutable = None
+    assert override_var.is_immutable is False
+
+    # Assigning None on an immutable value restores inference rather than pinning mutable.
+    int_var = AtomicVar(0)
+    int_var.is_immutable = False
+    assert int_var.is_immutable is False
+    int_var.is_immutable = None
+    assert int_var.is_immutable is True
+    with pytest.raises(ValueError):
+        with int_var.updates():
+            pass
+
+    # Constructor coerces non-None is_immutable identically to the setter.
+    coerced = AtomicVar(0, is_immutable=cast(Any, 0))
+    assert coerced.is_immutable is False
+
+    # Without an explicit override, immutability tracks dynamically across set() calls.
     lazy_var: AtomicVar[list[str] | None] = AtomicVar(None)
     assert lazy_var.is_immutable
     assert not lazy_var
@@ -71,6 +106,8 @@ def test_atomic_var_updates_and_immutability():
         assert items is not None
         items.append("b")
     assert lazy_var.value == ["a", "b"]
+    lazy_var.set(None)
+    assert lazy_var.is_immutable
 
 
 def test_atomic_var_concurrent_updates_and_locked_str():
@@ -90,37 +127,124 @@ def test_atomic_var_concurrent_updates_and_locked_str():
         assert not t.is_alive()
     assert var.value == threads_count * increments
 
-    # str() holds the lock so readers never see torn mutable state.
-    class Pair:
+    # str(), repr(), and bool() must hold var.lock for the duration of value inspection.
+    def assert_locked_read(op: Callable[[Any], Any]) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+
+        class Pair:
+            def _wait(self) -> None:
+                entered.set()
+                assert release.wait(timeout=5), f"{op.__name__} timed out waiting for release"
+
+            def __str__(self) -> str:
+                self._wait()
+                return "(0,0)"
+
+            def __repr__(self) -> str:
+                self._wait()
+                return "Pair()"
+
+            def __bool__(self) -> bool:
+                self._wait()
+                return True
+
+        pair_var = AtomicVar(Pair())
+
+        def reader() -> None:
+            try:
+                op(pair_var)
+            except BaseException as exc:
+                errors.append(exc)
+
+        rt = threading.Thread(target=reader)
+        rt.start()
+        try:
+            assert entered.wait(timeout=5), f"{op.__name__} never entered under lock"
+            acquired_during = pair_var.lock.acquire(blocking=False)
+            if acquired_during:
+                pair_var.lock.release()
+            assert not acquired_during
+        finally:
+            release.set()
+            rt.join(timeout=5)
+
+        assert not rt.is_alive()
+        if errors:
+            raise errors[0]
+
+        acquired_after = pair_var.lock.acquire(blocking=False)
+        try:
+            assert acquired_after
+        finally:
+            if acquired_after:
+                pair_var.lock.release()
+
+    for op in (str, repr, bool):
+        assert_locked_read(op)
+
+
+def test_atomic_var_update_and_mutators_acquire_lock():
+    # Deterministically verify update() holds var.lock while invoking its callback.
+    var = AtomicVar(0)
+    entered, release = threading.Event(), threading.Event()
+    errors: list[BaseException] = []
+
+    def slow_inc(x: int) -> int:
+        entered.set()
+        assert release.wait(timeout=5)
+        return x + 1
+
+    def runner() -> None:
+        try:
+            var.update(slow_inc)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=runner)
+    t.start()
+    try:
+        assert entered.wait(timeout=5)
+        acquired = var.lock.acquire(blocking=False)
+        if acquired:
+            var.lock.release()
+        assert not acquired
+    finally:
+        release.set()
+        t.join(timeout=5)
+    assert not t.is_alive()
+    if errors:
+        raise errors[0]
+    assert var.value == 1
+
+    # Verify set(), swap(), and is_immutable setter each acquire var.lock.
+    class SpyLock:
         def __init__(self) -> None:
-            self.a: int = 0
-            self.b: int = 0
+            self.inner: threading.RLock = threading.RLock()
+            self.entries: int = 0
 
-        def __str__(self) -> str:
-            return f"({self.a},{self.b})"
+        def __enter__(self) -> bool:
+            self.entries += 1
+            return self.inner.__enter__()
 
-    pair_var = AtomicVar(Pair())
-    stop = threading.Event()
-    torn: list[str] = []
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
+        ) -> None:
+            self.inner.__exit__(exc_type, exc_val, exc_tb)
 
-    def writer() -> None:
-        for i in range(500):
-            with pair_var.updates() as p:
-                p.a = i
-                p.b = -i
-        stop.set()
+    spied = AtomicVar([1])
+    spy = SpyLock()
+    spied.lock = cast(Any, spy)
 
-    def reader() -> None:
-        while not stop.is_set():
-            a_str, b_str = str(pair_var).strip("()").split(",")
-            if int(a_str) + int(b_str) != 0:
-                torn.append(f"({a_str},{b_str})")
-
-    wt = threading.Thread(target=writer)
-    rt = threading.Thread(target=reader)
-    wt.start()
-    rt.start()
-    wt.join(timeout=10)
-    rt.join(timeout=10)
-    assert not wt.is_alive() and not rt.is_alive()
-    assert torn == []
+    spied.set([2])
+    assert spy.entries == 1
+    assert spied.swap([3]) == [2]
+    assert spy.entries == 2
+    spied.is_immutable = True
+    assert spy.entries == 3
+    spied.is_immutable = None
+    assert spy.entries == 4

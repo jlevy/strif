@@ -27,22 +27,25 @@ export UV_CONFIG_FILE="$PWD/uv.toml"
 # optional, and locked build dependencies.
 make install
 
+# Locked install matching CI: fails if uv.lock is stale and never rewrites uv.lock.
+make install-locked
+
 # Run uv sync, lint, and test:
 make
 
-# Build the wheel and source distribution:
+# Build the wheel and source distribution against the locked uv.lock:
 make build
 
 # Linting (auto-fixes formatting and lint issues):
 make lint
 
-# Linting in check-only mode, matching CI (fails on issues, does not modify files):
+# Linting in check-only mode, matching CI (does not modify files or uv.lock):
 make lint-check
 
-# Run tests:
+# Run tests against the locked uv.lock:
 make test
 
-# Full verify-only handoff gate (lint-check + test, matching CI):
+# Full verify-only handoff gate (lint-check and test against the locked uv.lock, matching CI):
 make check
 
 # Delete all the build artifacts:
@@ -55,7 +58,7 @@ make upgrade
 uv run pytest   # all tests
 uv run pytest -s tests/test_files.py  # one test file, showing output
 
-# Verify packaged wheel and sdist in an isolated clean environment:
+# Build and verify packaged wheel and sdist against the locked uv.lock in an isolated clean environment:
 make verify-package
 
 # Dependency management directly with uv:
@@ -98,14 +101,19 @@ Its key defaults:
   (absent a documented exception); most malicious publishes are caught within days.
   uv supports a relative
   [dependency cooldown](https://docs.astral.sh/uv/concepts/resolution/#dependency-cooldowns)
-  such as `"14 days"`. This project records the policy in `uv.toml`; the Makefile, CI,
-  and examples select that file explicitly so user- or system-level
+  such as `"14 days"`. This project records `exclude-newer` in `uv.toml` as the single
+  source of truth; the Makefile, CI, and examples select `uv.toml` explicitly (and the
+  Makefile unexports any ambient `UV_EXCLUDE_NEWER`) so user- or system-level
   [uv configuration](https://docs.astral.sh/uv/configuration/files/) cannot leak into
-  the committed lockfile.
-  Override it explicitly for a stricter window, such as
-  `UV_EXCLUDE_NEWER="30 days" make upgrade`. A reviewed emergency exception must be
-  equally explicit, using `UV_EXCLUDE_NEWER="0 days"` only for that invocation and
-  recording why the normal gate was bypassed.
+  the committed lockfile or break `--locked` targets.
+  Because uv records the cooldown span in `uv.lock`, do not override `UV_EXCLUDE_NEWER`
+  in the shell for a one-off `make upgrade`—doing so produces a lockfile that `--locked`
+  checks and CI reject. To change the window (for example, to `"30 days"`), edit
+  `exclude-newer` in `uv.toml` in a reviewed commit and re-lock. For a reviewed emergency
+  exception on a single package (such as an urgent security fix), add a temporary
+  `[exclude-newer-package]` entry in `uv.toml` (for example, `package_name = false` or an
+  ISO 8601 timestamp), run `uv lock --upgrade-package package_name`, record why the gate
+  was bypassed, and remove the exception once the package ages past the window.
 
 - **Vet before adding:** Confirm the package is actually needed and its name is spelled
   correctly (typosquats are common), and prefer a little first-party code over a new

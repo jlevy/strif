@@ -19,15 +19,13 @@ concurrency:
   group: publish-yml-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  UV_EXCLUDE_NEWER: "14 days"
-
 jobs:
   build-and-verify:
     name: Build and verify release artifacts
     runs-on: ubuntu-latest
     env:
       # Scoped to build-and-verify because downstream publish jobs do not check out the repo.
+      # uv.toml is the single source of truth for resolution settings (including exclude-newer).
       UV_CONFIG_FILE: ${{ github.workspace }}/uv.toml
     permissions:
       contents: read
@@ -39,6 +37,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Verify release tag is on master
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          git fetch --no-tags origin master
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -62,7 +66,9 @@ jobs:
         run: uv run pytest
 
       - name: Build package
-        run: uv build --no-build-isolation
+        run: |
+          py="$(uv run --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')"
+          uv build --no-build-isolation --python "$py"
 
       - name: Verify built artifacts
         env:
@@ -85,7 +91,7 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     needs: build-and-verify
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       id-token: write # Mandatory for OIDC (PyPI trusted publishing).
@@ -111,7 +117,7 @@ jobs:
   github-release:
     name: Create GitHub Release
     needs: publish-pypi
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write

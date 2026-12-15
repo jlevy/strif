@@ -86,18 +86,31 @@ class AtomicVar(Generic[T]):
         self._value: T = initial_value
         # Use an RLock so callers can read from the var while inside an update() or lock block.
         self.lock: threading.RLock = threading.RLock()
-        self._explicit_is_immutable: bool | None = is_immutable
+        self._explicit_is_immutable: bool | None = (
+            None if is_immutable is None else bool(is_immutable)
+        )
+
+    def _infer_is_immutable(self) -> bool:
+        """Resolve immutability under `self.lock` (explicit override or dynamic inference)."""
+        if self._explicit_is_immutable is not None:
+            return self._explicit_is_immutable
+        return value_is_immutable(self._value)
 
     @property
     def is_immutable(self) -> bool:
         """
         Whether the current value is treated as immutable. Tracks the current value
-        dynamically unless `is_immutable` was explicitly specified at construction.
+        dynamically unless overridden at construction or by explicit assignment.
+        Assign `None` to clear an explicit override and restore automatic inference
+        from the current value.
         """
         with self.lock:
-            if self._explicit_is_immutable is not None:
-                return self._explicit_is_immutable
-            return value_is_immutable(self._value)
+            return self._infer_is_immutable()
+
+    @is_immutable.setter
+    def is_immutable(self, value: bool | None) -> None:  # pyright: ignore[reportPropertyTypeMismatch]
+        with self.lock:
+            self._explicit_is_immutable = None if value is None else bool(value)
 
     @property
     def value(self) -> T:
@@ -164,12 +177,7 @@ class AtomicVar(Generic[T]):
         ```
         """
         with self.lock:
-            is_imm = (
-                self._explicit_is_immutable
-                if self._explicit_is_immutable is not None
-                else value_is_immutable(self._value)
-            )
-            if is_imm:
+            if self._infer_is_immutable():
                 raise ValueError(
                     "Cannot use AtomicVar.updates() context manager on an immutable value"
                 )

@@ -112,7 +112,21 @@ def test_is_truthy():
     for val in falsy_values:
         assert is_truthy(val) is False
 
-    for bad in (object(), b"false", bytearray(b"0"), memoryview(b"false"), "  NOPE  "):
+    # Binary buffers are excluded from Sized under strict=True and fall back to bool() when non-strict.
+    binary_cases: tuple[tuple[Any, bool], ...] = (
+        (b"", False),
+        (b"false", True),
+        (bytearray(), False),
+        (bytearray(b"0"), True),
+        (memoryview(b""), False),
+        (memoryview(b"false"), True),
+    )
+    for buf, expected_non_strict in binary_cases:
+        with pytest.raises(ValueError):
+            is_truthy(buf, strict=True)
+        assert is_truthy(buf, strict=False) is expected_non_strict
+
+    for bad in (object(), "  NOPE  "):
         with pytest.raises(ValueError):
             is_truthy(bad, strict=True)
     with pytest.raises(ValueError, match="'  NOPE  '"):
@@ -121,6 +135,11 @@ def test_is_truthy():
 
 
 def test_ensure_str():
+    class MyStr(str):
+        pass
+
+    my_str = MyStr("café")
+    assert ensure_str(my_str, encoding="ascii") is my_str
     assert ensure_str("hello") == "hello"
     assert ensure_str("") == ""
     assert ensure_str(b"hello") == "hello"
@@ -150,6 +169,11 @@ def test_ensure_str():
 
 
 def test_ensure_bytes():
+    class MyBytes(bytes):
+        pass
+
+    my_bytes = MyBytes(b"hi")
+    assert ensure_bytes(my_bytes) is my_bytes
     assert ensure_bytes(b"hello") == b"hello"
     assert ensure_bytes(b"") == b""
     assert ensure_bytes("hello") == b"hello"

@@ -1,7 +1,7 @@
 # strif
 
-Strif is a tiny (\~1,200 loc) library of \~40 string, file, and concurrency utilities
-for modern Python (3.11+). It has **zero dependencies**.
+Strif is a compact (\~2,600 lines across 5 modules) library of \~40 string, file, and
+concurrency utilities for modern Python (3.11+). It has **zero dependencies**.
 
 It is simply a few functions and tricks that have repeatedly shown value in various
 projects. The goal is not to give a comprehensive suite of utilities but simply to
@@ -95,7 +95,9 @@ pip install strif
 
   Parses common truthy and falsy strings (`"true"`, `"yes"`, `"1"`, `"on"`, `"y"`,
   `"false"`, `"no"`, `"0"`, `"off"`, `"n"`, `""`), booleans, numbers, and non-byte sized
-  collections. Raises `ValueError` for unrecognized values when `strict=True`.
+  collections. Raises `ValueError` for unrecognized values (including `bytes`,
+  `bytearray`, and `memoryview`) when `strict=True`, or falls back to `bool()` when
+  `strict=False`.
 
 ## String and Byte Conversions
 
@@ -156,8 +158,11 @@ pip install strif
 
 - **`clean_alphanum_hash(string: str, max_length: int = 64, max_hash_len: int | None = None) -> str`**
 
-  Combines the cleaned prefix of a string with a base36 SHA1 hash within `max_length` to
-  avoid collisions.
+  Combines a cleaned alphanumeric prefix with a base36 SHA1 digest (up to 31 characters),
+  truncating the prefix to stay within `max_length`. If `max_length` is shorter than the
+  digest, the full digest is still returned so uniqueness is not silently discarded; pass
+  `max_hash_len` to cap the digest length explicitly (trading collision resistance for
+  shorter output).
 
 ## File Hashing
 
@@ -182,44 +187,100 @@ pip install strif
 
 - **`atomic_output_file(dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, tmp_suffix: str = '.partial', force: bool = False)`**
 
-  Context manager for writing files, symlinks, or directories atomically. Stages output in
-  the destination directory and renames it into place on clean exit.
+  Context manager for publishing files, symlinks, or directories atomically. Stages output
+  in the destination directory and renames the completed payload into place on clean exit.
 
 - **`atomic_write_text(dest_path: str | Path, text: str, make_parents: bool = False, backup_suffix: str | None = None, encoding: str = 'utf-8', mode: int | None = None) -> None`** and **`atomic_write_bytes(dest_path: str | Path, data: bytes, make_parents: bool = False, backup_suffix: str | None = None, mode: int | None = None) -> None`**
 
   Convenience wrappers around `atomic_output_file()` for whole strings or byte buffers,
   with optional permission enforcement (`mode=0o600`, etc.) applied before publication.
 
-- **`copyfile_atomic(source_path: str | Path, dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, force: bool = False) -> None`**
+- **`copyfile_atomic(source_path: str | Path, dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, force: bool = False, preserve_mode: bool = False) -> None`**
 
-  Atomically copies a file while preserving permissions and nanosecond timestamps.
+  Atomically copies a file while preserving nanosecond timestamps. Respects the process
+  umask by default (`preserve_mode=False`); pass `preserve_mode=True` to copy source
+  permission bits verbatim.
 
 - **`copytree_atomic(source_path: str | Path, dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, symlinks: bool = False, force: bool = False) -> None`**
 
-  Recursively copies a directory, symlink, or regular file atomically.
+  Recursively copies a directory, symlink, or regular file, staging the copy before
+  publishing it at `dest_path`.
 
-- **`move_to_backup(path: str | Path, backup_suffix: str | None = '{timestamp}.bak') -> Path | None`** and **`copy_to_backup(path: str | Path, backup_suffix: str | None = '{timestamp}.bak') -> Path | None`**
+- **`move_to_backup(path: str | Path, backup_suffix: str | None = '{timestamp}.bak') -> Path | None`** and **`copy_to_backup(path: str | Path, backup_suffix: str | None = '{timestamp}.bak', symlinks: bool = False) -> Path | None`**
 
   Moves or atomically copies an existing file, symlink, or directory to a backup path and
   returns the backup `Path` (or `None` if nothing existed or `backup_suffix` is `None`).
+  `copy_to_backup()` preserves mode, timestamps, and (on Linux) extended attributes and
+  POSIX ACLs consistently for both files and directories. It follows symlinks by default
+  (`symlinks=False`) to capture a standalone snapshot; pass `symlinks=True` to preserve
+  symlinks as links.
 
 - **`move_file(src_path: str | Path, dest_path: str | Path, keep_backup: bool = True, backup_suffix: str = '{timestamp}.bak') -> None`**
 
-  Moves a file, symlink, or directory to `dest_path`, creating parent directories,
-  validating `src_path` before displacing `dest_path`, and staging cross-device (`EXDEV`)
-  moves atomically.
+  Moves a file, symlink, or directory to `dest_path`, creating parent directories and
+  validating `src_path` before displacing `dest_path`. Same-device moves rename directly;
+  cross-device (`EXDEV`) moves stage a complete copy beside `dest_path` (preserving mode,
+  timestamps, and Linux extended attributes and POSIX ACLs, and handling Windows junctions
+  safely via standard library copy helpers) before committing and removing `src_path`.
+  Honors no-clobber semantics when `keep_backup=False`.
 
 - **`make_parent_dirs(path: str | Path, mode: int = 0o777) -> Path`**,
   **`rmtree_or_file(path: str | Path, ignore_errors: bool = False) -> None`**, and
   **`chmod_native(path: str | Path, mode_expression: str, recursive: bool = False) -> None`**
 
-  Helpers for creating parent directories, removing files/symlinks/directory trees
+  Helpers for creating parent directories, removing files, symlinks, and directory trees
   uniformly, and invoking POSIX `chmod` safely (with `--` option termination).
+
+### Concurrency, Atomicity, and Metadata Contract
+
+**Guaranteed:**
+
+- **Atomic publication (no partial files):** All atomic write, copy, and move helpers
+  stage output beside `dest_path` before publishing, so a partial or half-written payload
+  never appears at `dest_path`.
+- **Single-writer and concurrent-reader replacement:** Same-device regular-file
+  replacement with `backup_suffix=None` (and `force=False` on `atomic_output_file()` and
+  `copyfile_atomic()`) replaces `dest_path` with a single `os.replace()`, keeping
+  `dest_path` continuously visible to concurrent readers.
+- **Safe no-clobber (`keep_backup=False`):** `move_file(..., keep_backup=False)` tries
+  native platform no-replace rename first (`renameat2` on Linux, `renameatx_np` on macOS,
+  `os.rename` on Windows), then falls back on POSIX to `os.link` (for regular files, when
+  available), `os.symlink` (for symlinks), and `os.mkdir` followed by `os.rename` (for
+  directories, which introduces a brief empty-directory reservation window). If a target
+  already exists, it fails safely rather than overwriting it.
+- **Rollback on failed replacement:** Backup preparation completes before `src_path` is
+  consumed, and failed publication rolls back displaced targets automatically. If a double
+  fault prevents rollback, the raised error identifies the surviving recovery paths.
+
+**Limitations and non-goals:**
+
+- **Swap window for backups and directory replacement:** Rotating an existing target to
+  `backup_path` (when `backup_suffix` is set) or replacing an existing directory
+  (`force=True`) uses a unified rename-first rotation: `dest_path` is briefly absent while
+  the prior target is moved aside before the new payload is renamed into place.
+- **Cross-device `move_file()` assumes no concurrent writer on `src_path`:** Like `mv(1)`
+  and `shutil.move()`, a cross-device move stages a copy beside `dest_path`, publishes it,
+  and removes `src_path`; it does not defend against an uncoordinated concurrent writer
+  mutating `src_path` during the move.
+- **Metadata policy:** `copy_to_backup()` and cross-device `move_file()` preserve mode,
+  timestamps, and (on Linux) extended attributes and POSIX ACLs consistently for both
+  files and directories. `copyfile_atomic()` preserves nanosecond timestamps and defaults
+  to the umask-masked source mode (`preserve_mode=False`), or verbatim source mode when
+  `preserve_mode=True`.
+- **Hidden recovery names and cleanup warnings:** Failed or hard-killed operations may
+  leave sibling recovery entries named `.<name>.<uid>.old` (a displaced target or backup)
+  or `<name><uid>.partial` (an incomplete staged payload). If post-commit cleanup of a
+  displaced entry fails, the operation stays committed and emits a `RuntimeWarning` naming
+  the leftover path.
+- **Crash durability:** Atomic rename provides atomic visibility to other processes, not
+  `fsync` durability across power loss.
 
 Example usage:
 
 ```python
-with atomic_output_file("some-dir/my-final-output.txt") as temp_target:
+from strif import atomic_output_file
+
+with atomic_output_file("some-dir/my-final-output.txt", make_parents=True) as temp_target:
     with open(temp_target, "w") as f:
         f.write("some contents")
 ```
@@ -227,12 +288,21 @@ with atomic_output_file("some-dir/my-final-output.txt") as temp_target:
 Or, for the common whole-value case:
 
 ```python
-atomic_write_text("some-dir/my-final-output.txt", "some contents")
+from strif import atomic_write_text
+
+atomic_write_text("some-dir/my-final-output.txt", "some contents", make_parents=True)
 ```
 
 And in place of `shutil.copyfile`:
 
 ```python
+from pathlib import Path
+
+from strif import copyfile_atomic
+
+source_path = Path("source.txt")
+source_path.write_text("some contents")
+dest_path = Path("some-dir/copied-output.txt")
 copyfile_atomic(source_path, dest_path, make_parents=True)
 ```
 
@@ -243,6 +313,8 @@ while the final destination remains intact.
 With parent creation and timestamped backups:
 
 ```python
+from strif import atomic_output_file
+
 with atomic_output_file(
     "some-dir/my-final-output.txt",
     make_parents=True,
@@ -257,17 +329,29 @@ with atomic_output_file(
 Context managers for auto-deleting temporary files or directories on normal exit:
 
 ```python
-with temp_output_file("my-scratch.") as (fd, path):
-    # Work with the opened file descriptor or path; fd is always closed on exit,
-    # and the file is removed on normal termination.
+import os
+import tempfile
 
-with temp_output_dir("work-dir.", dir="/var/tmp") as work_dir:
+from strif import temp_output_dir, temp_output_file
+
+with temp_output_file("my-scratch.") as (fd, path):
+    # fd is always closed on exit; the file is removed on normal termination.
+    os.write(fd, b"data")
+
+with temp_output_dir("work-dir.", dir=tempfile.gettempdir()) as work_dir:
     # Create files inside work_dir; the directory is removed on normal termination.
+    (work_dir / "item").write_text("data")
 ```
 
 By default (`always_clean=False`), temporary files and directories are retained on error
-for debugging (while `temp_output_file` still closes `fd`). Pass `always_clean=True` to
-remove them unconditionally.
+for debugging (while `temp_output_file()` still closes `fd`). Pass `always_clean=True` to
+remove them unconditionally. `temp_output_file()` owns `fd` and closes it on exit. On
+POSIX, it holds an internal duplicate file descriptor until context exit to verify
+open-file-description identity (so closing `fd` early and reopening even the same path
+will not close the new handle); because that duplicate stays open until exit, each context
+uses two descriptors and closing `fd` inside the block does not release `flock` locks or
+unlinked disk space until exit. On Windows, it guards against different-file FD reuse via
+`samestat`. Use `path` or `os.dup(fd)` if you need an independently owned descriptor.
 
 ## Atomic Vars
 
@@ -279,6 +363,8 @@ Other stdlib options include `threading.Event` (for shared booleans), `queue.Que
 producer-consumer queues), and `multiprocessing.Value` (for process-safe primitives).
 
 ```python
+from strif import AtomicVar
+
 # Immutable types are always safe:
 count = AtomicVar(0)
 count.update(lambda x: x + 5)  # In any thread.
@@ -303,11 +389,16 @@ with my_list.updates() as value:
 # Or via a function:
 my_list.update(lambda x: x.append(4))  # In any thread.
 
+
+def load_items() -> list[str]:
+    return ["a", "b"]
+
+
 # Encapsulate locked one-time initialization:
 lazy_var: AtomicVar[list[str] | None] = AtomicVar(None)
 with lazy_var.lock:
     if not lazy_var:
-        lazy_var.set(expensive_calculation())
+        lazy_var.set(load_items())
 ```
 
 ## Validated String Templates
@@ -318,6 +409,7 @@ traversal such as `{obj.__class__}`), with optional per-field runtime type check
 `strict=True` rejection of unexpected keyword arguments in `format()`.
 
 ```python
+>>> from strif import StringTemplate
 >>> t = StringTemplate("{name} is {age} years old", ["name", "age"])
 >>> t.format(name="Alice", age=30)
 'Alice is 30 years old'
@@ -342,6 +434,17 @@ traversal such as `{obj.__class__}`), with optional per-field runtime type check
   Simultaneously replaces multiple non-overlapping substrings `(start, end, new_text)` in
   `text`. Raises `ValueError` on negative, reversed, or overlapping ranges.
 
+## Upgrading from v3.1.0
+
+`v3.2.0` drops end-of-life Python 3.10 (`strif==3.1.0` is the final release supporting
+3.10), fixes `clean_alphanum_hash()` / `file_mtime_hash()` length truncation (which changes
+truncated cache keys), rejects binary inputs in `is_truthy(..., strict=True)`, and tightens
+`StringTemplate`, `AtomicVar`, and file-operation validation.
+
+See the full migration details and pre-`3.2.0` cache-key compatibility helper in the
+[v3.2.0 release notes](https://github.com/jlevy/strif/releases/tag/v3.2.0) (and
+[GitHub Releases](https://github.com/jlevy/strif/releases)).
+
 ## FAQ
 
 ### Why bother, if it’s so short?
@@ -360,9 +463,12 @@ dependency, the functions are small enough to copy directly.
 
 ### Is it tested and mature?
 
-These utilities have been used in production for years and are covered by a focused,
-cross-platform test suite (`make check` and `make verify-package`) running in CI across
-Linux, macOS, and Windows on Python 3.11–3.15.
+Yes, with a distinction between core and newer paths. The long-standing string, hashing,
+ID, and atomic-write utilities have been used in production for years; the hardened
+`move_file()` and backup-rotation paths were updated in `v3.2.0`. All 42 public exports
+are covered by a cross-platform test suite that includes failure-injection and concurrency
+tests. CI runs linting, type checking, and packaged-artifact verification on Linux, and
+runs the test suite across Linux (Python 3.11–3.15), macOS, and Windows.
 
 * * *
 
