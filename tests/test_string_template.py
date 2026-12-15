@@ -1,6 +1,7 @@
 import dataclasses
 import pickle
 import re
+import sys
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -180,6 +181,21 @@ def test_string_template_bounded_validation(monkeypatch: pytest.MonkeyPatch) -> 
         with pytest.raises(ValueError, match="Invalid template"):
             StringTemplate(bad_template, bad_fields)
 
+    # Literal widths/precisions exceeding sys.maxsize fail before clamping, while
+    # leading zeros and exact sys.maxsize values stay valid and bounded.
+    assert StringTemplate("{x:" + "0" * 30 + "}", ["x"]).format(x="a") == "a"
+    assert StringTemplate("{x:." + str(sys.maxsize) + "s}", ["x"]).format(x="a") == "a"
+    for overflow_template, overflow_fields in (
+        ("{x:" + "9" * 26 + "}", ["x"]),
+        ("{x:." + "9" * 26 + "f}", [("x", float)]),
+        ("{x:" + str(sys.maxsize + 1) + "}", ["x"]),
+        ("{x:9>" + "9" * 26 + "}", ["x"]),
+        ("{x:{w}" + "9" * 26 + "}", ["x", ("w", int)]),
+        ("{x:{w:" + "9" * 26 + "}}", ["x", ("w", int)]),
+    ):
+        with pytest.raises(ValueError, match="Too many decimal digits in format string"):
+            StringTemplate(overflow_template, overflow_fields)
+
     assert seen_specs
     for _value, spec in seen_specs:
         for digits in re.findall(r"\d+", spec):
@@ -193,11 +209,13 @@ def test_string_template_bounded_validation(monkeypatch: pytest.MonkeyPatch) -> 
     assert "0=1" in specs_only
     assert "1.1f" in specs_only
 
-    # Datetime strftime specs with literal digits are left untouched.
+    # Datetime strftime specs with literal digits (including long runs) are left untouched.
     seen_specs.clear()
     dt_tpl = StringTemplate("{dt:%Y-%m-%d 2026}", [("dt", datetime)])
     assert any(spec == "%Y-%m-%d 2026" for _value, spec in seen_specs)
     assert dt_tpl.format(dt=datetime(2026, 5, 1)) == "2026-05-01 2026"
+    dt_long = StringTemplate("{dt:%Y" + "9" * 30 + "}", [("dt", datetime)])
+    assert dt_long.format(dt=datetime(2026, 5, 1)) == "2026" + "9" * 30
 
 
 def test_string_template_dynamic_presentation_types() -> None:
@@ -232,13 +250,47 @@ def test_string_template_dynamic_presentation_types() -> None:
     dyn_dt = StringTemplate("{dt:{fmt}}", [("dt", datetime), ("fmt", str)])
     assert dyn_dt.format(dt=datetime(2026, 5, 1), fmt="%Y-%m-%d") == "2026-05-01"
 
+    # Independent dynamic format tokens (fill, align, sign, group, kind) validate cleanly.
+    dyn_align_sign = StringTemplate(
+        "{x:*{align}{sign}8{kind}}",
+        [("x", int), ("align", str), ("sign", str), ("kind", str)],
+    )
+    assert dyn_align_sign.format(x=42, align=">", sign="+", kind="d") == "*****+42"
+
+    dyn_fill_align_sign = StringTemplate(
+        "{x:{fill}{align}{sign}#8{kind}}",
+        [("x", int), ("fill", str), ("align", str), ("sign", str), ("kind", str)],
+    )
+    assert dyn_fill_align_sign.format(x=42, fill="*", align=">", sign="+", kind="x") == "***+0x2a"
+
+    dyn_grouped = StringTemplate(
+        "{x:*{align}{width}{group}.{prec}{kind}}",
+        [
+            ("x", float),
+            ("align", str),
+            ("width", int),
+            ("group", str),
+            ("prec", int),
+            ("kind", str),
+        ],
+    )
+    assert (
+        dyn_grouped.format(x=1234.5, align=">", width=12, group=",", prec=2, kind="f")
+        == "****1,234.50"
+    )
+
     # Provably invalid specs still fail at construction.
     for bad_template, bad_fields in (
         ("{x:{width}d}", [("x", str), ("width", int)]),
+        ("{x:{a}{b}d}", [("x", str), ("a", str), ("b", str)]),
+        ("{x:*{align}{sign}8d}", [("x", str), ("align", str), ("sign", str)]),
         ("{x:???{kind}}", [("x", int), ("kind", str)]),
+        ("{x:???{a}{b}}", [("x", int), ("a", str), ("b", str)]),
         ("{x:{width:{precision}}}", ["x", "width", "precision"]),
         ("{x:{w!r}}", [("x", int), ("w", str)]),
+        ("{x:{a!r}{b}}", [("x", int), ("a", str), ("b", str)]),
         ("{x:{d}}", [("x", int), ("d", date)]),
+        ("{x:{a}{b}{d}}", [("x", int), ("a", str), ("b", str), ("d", date)]),
         ("{x:.{prec}}", [("x", int), ("prec", int)]),
     ):
         with pytest.raises(ValueError, match="Invalid template"):
