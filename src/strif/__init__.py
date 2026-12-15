@@ -1,6 +1,45 @@
 from importlib.metadata import PackageNotFoundError, version
 
-__all__ = (  # noqa: F405
+from strif.atomic_var import AtomicVar
+from strif.strif import (
+    DEV_NULL,
+    Hash,
+    HashAlgorithm,
+    abbrev_list,
+    abbrev_str,
+    atomic_output_file,
+    atomic_write_bytes,
+    atomic_write_text,
+    base36_encode,
+    chmod_native,
+    clean_alphanum,
+    clean_alphanum_hash,
+    copy_to_backup,
+    copyfile_atomic,
+    copytree_atomic,
+    file_mtime_hash,
+    format_iso_timestamp,
+    hash_file,
+    hash_string,
+    is_quotable,
+    is_truthy,
+    iso_timestamp,
+    lenb,
+    make_parent_dirs,
+    move_file,
+    move_to_backup,
+    new_timestamped_uid,
+    new_uid,
+    quote_if_needed,
+    rmtree_or_file,
+    single_line,
+    temp_output_dir,
+    temp_output_file,
+)
+from strif.string_replace import Insertion, Replacement, insert_multiple, replace_multiple
+from strif.string_template import StringTemplate
+
+__all__ = (
     "__version__",
     # atomic_var.py
     "AtomicVar",
@@ -52,8 +91,3 @@ try:
 except PackageNotFoundError:
     # Running from a source tree that isn't installed.
     __version__ = "0.0.0.dev0"
-
-from .atomic_var import *  # noqa: F403, E402
-from .strif import *  # noqa: F403, E402
-from .string_replace import *  # noqa: F403, E402
-from .string_template import *  # noqa: F403, E402

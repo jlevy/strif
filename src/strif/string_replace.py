@@ -1,5 +1,4 @@
-from __future__ import annotations
-
+from collections.abc import Iterable
 from typing import NamedTuple
 
 __all__ = ["Insertion", "insert_multiple", "Replacement", "replace_multiple"]
@@ -10,13 +9,25 @@ class Insertion(NamedTuple):
     text: str
 
 
-def insert_multiple(text: str, insertions: list[Insertion]) -> str:
+def insert_multiple(text: str, insertions: Iterable[Insertion | tuple[int, str]]) -> str:
     """
-    Insert multiple strings into `text` at the given offsets, at once.
+    Insert multiple strings into `text` at the given offsets simultaneously.
+
+    Negative offsets index from the end of `text`; out-of-bounds offsets clamp to `[0, len(text)]`.
+    Multiple insertions at the same normalized offset preserve their input order.
     """
+    text_len = len(text)
+    normalized: list[tuple[int, str]] = []
+    for offset, insertion in insertions:
+        norm_offset = offset + text_len if offset < 0 else offset
+        norm_offset = max(0, min(text_len, norm_offset))
+        normalized.append((norm_offset, insertion))
+
+    normalized.sort(key=lambda item: item[0])
+
     chunks: list[str] = []
     last_end = 0
-    for offset, insertion in sorted(insertions, key=lambda x: x[0]):
+    for offset, insertion in normalized:
         chunks.append(text[last_end:offset])
         chunks.append(insertion)
         last_end = offset
@@ -30,15 +41,27 @@ class Replacement(NamedTuple):
     text: str
 
 
-def replace_multiple(text: str, replacements: list[Replacement]) -> str:
+def replace_multiple(text: str, replacements: Iterable[Replacement | tuple[int, int, str]]) -> str:
     """
-    Replace multiple substrings in `text` with new strings, simultaneously.
-    The replacements are a list of tuples (start_offset, end_offset, new_string).
+    Replace multiple non-overlapping substrings in `text` simultaneously.
+
+    Each replacement is `(start, end, new_text)` with `0 <= start <= end`.
+    Raises `ValueError` on negative offsets, reversed ranges (`start > end`),
+    or overlapping replacements.
     """
-    replacements = sorted(replacements, key=lambda x: x[0])
+    validated: list[tuple[int, int, str]] = []
+    for start, end, new_text in replacements:
+        if start < 0 or end < 0:
+            raise ValueError(f"Replacement offsets must be non-negative: ({start}, {end})")
+        if start > end:
+            raise ValueError(f"Replacement start ({start}) must not exceed end ({end})")
+        validated.append((start, end, new_text))
+
+    validated.sort(key=lambda item: (item[0], item[1]))
+
     chunks: list[str] = []
     last_end = 0
-    for start, end, new_text in replacements:
+    for start, end, new_text in validated:
         if start < last_end:
             raise ValueError("Overlapping replacements are not allowed.")
         chunks.append(text[last_end:start])
