@@ -95,7 +95,9 @@ pip install strif
 
   Parses common truthy and falsy strings (`"true"`, `"yes"`, `"1"`, `"on"`, `"y"`,
   `"false"`, `"no"`, `"0"`, `"off"`, `"n"`, `""`), booleans, numbers, and non-byte sized
-  collections. Raises `ValueError` for unrecognized values when `strict=True`.
+  collections. Raises `ValueError` for unrecognized values (including `bytes`,
+  `bytearray`, and `memoryview`) when `strict=True`, or falls back to `bool()` when
+  `strict=False`.
 
 ## String and Byte Conversions
 
@@ -156,8 +158,11 @@ pip install strif
 
 - **`clean_alphanum_hash(string: str, max_length: int = 64, max_hash_len: int | None = None) -> str`**
 
-  Combines the cleaned prefix of a string with a base36 SHA1 hash within `max_length` to
-  avoid collisions.
+  Combines a cleaned alphanumeric prefix with a base36 SHA1 digest (up to 31 characters),
+  truncating the prefix to stay within `max_length`. If `max_length` is shorter than the
+  digest, the full digest is still returned so uniqueness is not silently discarded; pass
+  `max_hash_len` to cap the digest length explicitly (trading collision resistance for
+  shorter output).
 
 ## File Hashing
 
@@ -182,32 +187,39 @@ pip install strif
 
 - **`atomic_output_file(dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, tmp_suffix: str = '.partial', force: bool = False)`**
 
-  Context manager for writing files, symlinks, or directories atomically. Stages output in
-  the destination directory and renames it into place on clean exit.
+  Context manager for publishing files, symlinks, or directories atomically. Stages output
+  in the destination directory and renames the completed payload into place on clean exit.
 
 - **`atomic_write_text(dest_path: str | Path, text: str, make_parents: bool = False, backup_suffix: str | None = None, encoding: str = 'utf-8', mode: int | None = None) -> None`** and **`atomic_write_bytes(dest_path: str | Path, data: bytes, make_parents: bool = False, backup_suffix: str | None = None, mode: int | None = None) -> None`**
 
   Convenience wrappers around `atomic_output_file()` for whole strings or byte buffers,
   with optional permission enforcement (`mode=0o600`, etc.) applied before publication.
 
-- **`copyfile_atomic(source_path: str | Path, dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, force: bool = False) -> None`**
+- **`copyfile_atomic(source_path: str | Path, dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, force: bool = False, preserve_mode: bool = False) -> None`**
 
-  Atomically copies a file while preserving permissions and nanosecond timestamps.
+  Atomically copies a file while preserving nanosecond timestamps. Respects the process
+  umask by default (`preserve_mode=False`); pass `preserve_mode=True` to copy source
+  permission bits verbatim.
 
 - **`copytree_atomic(source_path: str | Path, dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, symlinks: bool = False, force: bool = False) -> None`**
 
-  Recursively copies a directory, symlink, or regular file atomically.
+  Recursively copies a directory, symlink, or regular file, staging the copy before
+  publishing it at `dest_path`.
 
-- **`move_to_backup(path: str | Path, backup_suffix: str | None = '{timestamp}.bak') -> Path | None`** and **`copy_to_backup(path: str | Path, backup_suffix: str | None = '{timestamp}.bak') -> Path | None`**
+- **`move_to_backup(path: str | Path, backup_suffix: str | None = '{timestamp}.bak') -> Path | None`** and **`copy_to_backup(path: str | Path, backup_suffix: str | None = '{timestamp}.bak', symlinks: bool = False) -> Path | None`**
 
   Moves or atomically copies an existing file, symlink, or directory to a backup path and
   returns the backup `Path` (or `None` if nothing existed or `backup_suffix` is `None`).
+  `copy_to_backup()` follows symlinks by default (`symlinks=False`) to capture a
+  standalone snapshot; pass `symlinks=True` to preserve symlinks as links.
 
 - **`move_file(src_path: str | Path, dest_path: str | Path, keep_backup: bool = True, backup_suffix: str = '{timestamp}.bak') -> None`**
 
-  Moves a file, symlink, or directory to `dest_path`, creating parent directories,
-  validating `src_path` before displacing `dest_path`, and staging cross-device (`EXDEV`)
-  moves atomically.
+  Moves a file, symlink, or directory to `dest_path`, creating parent directories and
+  validating `src_path` before displacing `dest_path`. Same-device regular-file
+  replacement publishes atomically (preserving continuous availability when hardlinked
+  backups are supported); cross-device (`EXDEV`) moves stage the complete payload beside
+  `dest_path` before committing and honor no-clobber semantics when `keep_backup=False`.
 
 - **`make_parent_dirs(path: str | Path, mode: int = 0o777) -> Path`**,
   **`rmtree_or_file(path: str | Path, ignore_errors: bool = False) -> None`**, and
@@ -215,6 +227,13 @@ pip install strif
 
   Helpers for creating parent directories, removing files/symlinks/directory trees
   uniformly, and invoking POSIX `chmod` safely (with `--` option termination).
+
+**Atomic publication vs. continuous availability:** All atomic file helpers ensure a
+partial or half-written payload never appears at `dest_path`. Same-device regular-file
+replacement without a non-hardlinked backup swap also keeps `dest_path` continuously
+present to concurrent readers. Replacing an existing directory (`force=True`) or rotating
+non-hardlinked backups has a brief swap window while the prior target is displaced to a
+sibling path, with automatic rollback if final publication fails.
 
 Example usage:
 
@@ -257,12 +276,15 @@ with atomic_output_file(
 Context managers for auto-deleting temporary files or directories on normal exit:
 
 ```python
+import os
+
 with temp_output_file("my-scratch.") as (fd, path):
-    # Work with the opened file descriptor or path; fd is always closed on exit,
-    # and the file is removed on normal termination.
+    # fd is always closed on exit; the file is removed on normal termination.
+    os.write(fd, b"data")
 
 with temp_output_dir("work-dir.", dir="/var/tmp") as work_dir:
     # Create files inside work_dir; the directory is removed on normal termination.
+    (work_dir / "item").write_text("data")
 ```
 
 By default (`always_clean=False`), temporary files and directories are retained on error
@@ -342,6 +364,30 @@ traversal such as `{obj.__class__}`), with optional per-field runtime type check
   Simultaneously replaces multiple non-overlapping substrings `(start, end, new_text)` in
   `text`. Raises `ValueError` on negative, reversed, or overlapping ranges.
 
+## Upgrading from v3.1.0
+
+- **Python 3.11+ required:** Python 3.10 reached end of life; `strif==3.1.0` is the last
+  release supporting Python 3.10.
+
+- **`clean_alphanum_hash()` and `file_mtime_hash()`:** Now reserve 1 character for the
+  `"_"` separator so truncated outputs stay within `max_length` (shortening truncated
+  prefixes by 1 character) and omit the leading `"_"` when the input is empty or
+  `max_length` leaves no room for a prefix. Persisted caches keyed by these functions
+  (such as `kash` `DirStore`) will see a one-time cache miss on long keys.
+
+- **`is_truthy()` on binary inputs:** Under `strict=True` (the default), `bytes`,
+  `bytearray`, and `memoryview` raise `ValueError` instead of falling through to `Sized`
+  length truthiness (so `is_truthy(b"false")` no longer silently returns `True`). Decode
+  binary text explicitly with `ensure_str()` first, or pass `strict=False` for `bool()`
+  fallback.
+
+- **Stricter validation and normalized return values:** `Hash.with_prefix` normalizes
+  algorithm names to lowercase (`sha256:...`), `move_to_backup()` and `copy_to_backup()`
+  return `Path | None`, `StringTemplate` rejects `bool` for `int` fields and blocks
+  attribute or item traversal, `new_timestamped_uid()` emits 6-digit UTC microseconds
+  without offset digits, and negative `replace_multiple()` offsets or an empty
+  `backup_suffix` raise `ValueError`.
+
 ## FAQ
 
 ### Why bother, if it’s so short?
@@ -360,9 +406,10 @@ dependency, the functions are small enough to copy directly.
 
 ### Is it tested and mature?
 
-These utilities have been used in production for years and are covered by a focused,
-cross-platform test suite (`make check` and `make verify-package`) running in CI across
-Linux, macOS, and Windows on Python 3.11–3.15.
+Yes. These utilities have been used in production for years and are backed by a focused
+cross-platform test suite covering all 42 public exports, along with failure-injection and
+concurrency paths. CI runs linting, type-checking, and packaged-artifact verification on
+Linux, and runs the test suite across Linux (Python 3.11–3.15), macOS, and Windows.
 
 * * *
 

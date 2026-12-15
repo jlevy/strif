@@ -22,14 +22,67 @@ from strif import (
     new_timestamped_uid,
     new_uid,
 )
+
+# Internal module imported solely as an explicit test fixture for deterministic clock injection
+# (datetime.now is a C builtin and cannot be monkeypatched directly on datetime.datetime).
 from strif import strif as strif_mod
 
 _BASE36 = re.compile(r"^[0-9a-z]+$")
 
+# Independent baseline: the 40 v3.1.0 public exports plus ensure_str and ensure_bytes.
+EXPECTED_PUBLIC_EXPORTS = frozenset(
+    {
+        "__version__",
+        "AtomicVar",
+        "DEV_NULL",
+        "iso_timestamp",
+        "format_iso_timestamp",
+        "new_uid",
+        "new_timestamped_uid",
+        "clean_alphanum",
+        "clean_alphanum_hash",
+        "file_mtime_hash",
+        "base36_encode",
+        "HashAlgorithm",
+        "Hash",
+        "hash_string",
+        "hash_file",
+        "abbrev_str",
+        "abbrev_list",
+        "single_line",
+        "is_quotable",
+        "quote_if_needed",
+        "is_truthy",
+        "move_to_backup",
+        "copy_to_backup",
+        "move_file",
+        "make_parent_dirs",
+        "atomic_output_file",
+        "atomic_write_text",
+        "atomic_write_bytes",
+        "temp_output_file",
+        "temp_output_dir",
+        "copyfile_atomic",
+        "copytree_atomic",
+        "rmtree_or_file",
+        "chmod_native",
+        "lenb",
+        "ensure_str",
+        "ensure_bytes",
+        "Insertion",
+        "Replacement",
+        "insert_multiple",
+        "replace_multiple",
+        "StringTemplate",
+    }
+)
+
 
 def test_public_exports_and_version():
     assert isinstance(__version__, str) and len(__version__) > 0
-    for name in strif.__all__:
+    assert set(strif.__all__) == EXPECTED_PUBLIC_EXPORTS
+    assert len(strif.__all__) == len(EXPECTED_PUBLIC_EXPORTS)
+    for name in EXPECTED_PUBLIC_EXPORTS:
         assert hasattr(strif, name)
     assert DEV_NULL.writable()
 
@@ -59,7 +112,8 @@ def test_new_uid_and_timestamped_uid(monkeypatch: pytest.MonkeyPatch):
     assert re.fullmatch(r"\d{8}T\d{6}Z-\d{6}-[0-9a-z]+", t_uid)
     assert new_timestamped_uid() != new_timestamped_uid()
 
-    # Zero-microsecond boundary must still include Z- and 6-digit microseconds.
+    # Deliberate internal test fixture: monkeypatch strif.strif.datetime to pin the
+    # zero-microsecond boundary (datetime.now is a C builtin and cannot be patched directly).
     class ZeroMicrosecondDatetime(datetime):
         @classmethod
         def now(cls, tz=None):  # pyright: ignore[reportMissingParameterType, reportUnknownParameterType]
@@ -122,10 +176,17 @@ def test_file_mtime_hash(tmp_path: Path):
     assert len(h1) <= 64
     assert file_mtime_hash(f) == h1
 
-    # Changing mtime or size changes the hash.
-    st = f.stat()
-    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    # Changing mtime by whole seconds (safe on 1s-resolution filesystems such as HFS+)
+    # changes the hash.
+    st1 = f.stat()
+    os.utime(f, ns=(st1.st_atime_ns, st1.st_mtime_ns + 4_000_000_000))
+    st2 = f.stat()
+    assert st2.st_mtime_ns != st1.st_mtime_ns
     h2 = file_mtime_hash(f)
     assert h2 != h1
+
+    # Changing size while restoring the exact previous mtime still changes the hash.
     f.write_text("abcdef")
+    os.utime(f, ns=(st2.st_atime_ns, st2.st_mtime_ns))
+    assert f.stat().st_mtime_ns == st2.st_mtime_ns
     assert file_mtime_hash(f) != h2

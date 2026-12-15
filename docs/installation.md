@@ -25,6 +25,9 @@ Install a supported Python version (3.11+):
 uv python install 3.14  # Or another supported 3.11+ version.
 ```
 
+Python 3.10 reached end of life; `strif==3.1.0` is the last release supporting Python
+3.10.
+
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.
 -->

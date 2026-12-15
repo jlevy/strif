@@ -1,8 +1,10 @@
 import errno
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -81,6 +83,40 @@ def test_atomic_output_file_failure_injection_and_edges(
     monkeypatch.undo()
     assert existing.read_text() == "original"
     assert failed_tmp is not None and not failed_tmp.exists()
+
+    # Commit failure with backup_suffix restores both destination and any prior backup.
+    prior_bak = tmp_path / "existing.txt.bak"
+    prior_bak.write_text("older")
+    real_path_replace = Path.replace
+
+    def fail_final_dest(self: Path, target: Path) -> Path:
+        if target == existing:
+            raise OSError(errno.EIO, "simulated commit failure")
+        return real_path_replace(self, target)
+
+    bak_failed_tmp: Path | None = None
+    monkeypatch.setattr(Path, "replace", fail_final_dest)
+    with pytest.raises(OSError, match="simulated commit failure"):
+        with atomic_output_file(existing, backup_suffix=".bak") as tmp:
+            bak_failed_tmp = tmp
+            tmp.write_text("uncommitted")
+    monkeypatch.undo()
+    assert existing.read_text() == "original"
+    assert prior_bak.read_text() == "older"
+    assert bak_failed_tmp is not None and not bak_failed_tmp.exists()
+    assert not list(tmp_path.glob(".*.old"))
+
+    # Commit failure with force=True over a directory restores the displaced directory.
+    dir_dest = tmp_path / "keep_dir"
+    dir_dest.mkdir()
+    (dir_dest / "child.txt").write_text("intact")
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated commit failure"):
+        with atomic_output_file(dir_dest, force=True) as tmp:
+            tmp.write_text("replacement")
+    monkeypatch.undo()
+    assert (dir_dest / "child.txt").read_text() == "intact"
+    assert not list(tmp_path.glob(".*.old"))
 
     # Invalid destination names and invalid backup_suffix are rejected before yielding.
     with pytest.raises(ValueError):
@@ -167,6 +203,15 @@ def test_atomic_write_text_bytes_mode_and_devnull(tmp_path: Path):
         assert stat.S_IMODE(secret_txt.stat().st_mode) == 0o600
         assert stat.S_IMODE(secret_bin.stat().st_mode) == 0o600
 
+    # Invalid encoding raises LookupError (not masked by EBADF) and leaves destination unchanged.
+    keep = tmp_path / "keep.txt"
+    keep.write_text("unchanged")
+    with pytest.raises(LookupError):
+        atomic_write_text(keep, "t", encoding="bogus-encoding")
+    with pytest.raises(LookupError):
+        atomic_write_text(keep, "t", encoding="bogus-encoding", mode=0o600)
+    assert keep.read_text() == "unchanged"
+
 
 def test_make_parent_dirs(tmp_path: Path):
     target = tmp_path / "a" / "b" / "file.txt"
@@ -196,7 +241,8 @@ def test_backup_helpers_and_failure_preservation(tmp_path: Path, monkeypatch: py
     def fail_copy(*_args: object, **_kwargs: object) -> None:
         raise PermissionError("simulated copy failure")
 
-    monkeypatch.setattr("strif.strif.shutil.copyfile", fail_copy)
+    monkeypatch.setattr(shutil, "copyfile", fail_copy)
+    monkeypatch.setattr(shutil, "copyfileobj", fail_copy)
     with pytest.raises(PermissionError):
         copy_to_backup(src, backup_suffix=".bak")
     monkeypatch.undo()
@@ -223,6 +269,105 @@ def test_backup_helpers_and_failure_preservation(tmp_path: Path, monkeypatch: py
     moved = move_to_backup(src_dir, backup_suffix=".bak")
     assert moved == old_file_bak
     assert (old_file_bak / "a.txt").read_text() == "inside"
+
+
+def _make_entry(path: Path, kind: str, content: str) -> None:
+    if kind == "file":
+        path.write_text(content)
+    else:
+        path.mkdir()
+        (path / "marker.txt").write_text(content)
+
+
+def _assert_entry(path: Path, kind: str, content: str) -> None:
+    if kind == "file":
+        assert path.is_file() and not path.is_symlink()
+        assert path.read_text() == content
+    else:
+        assert path.is_dir() and not path.is_symlink()
+        assert (path / "marker.txt").read_text() == content
+
+
+@pytest.mark.parametrize("prev_kind", ["file", "dir"])
+@pytest.mark.parametrize("incoming_kind", ["file", "dir"])
+@pytest.mark.parametrize("op", ["copy", "move"])
+def test_backup_commit_eio_preserves_all_combinations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prev_kind: str,
+    incoming_kind: str,
+    op: str,
+):
+    src = tmp_path / "item"
+    bak = tmp_path / "item.bak"
+    _make_entry(src, incoming_kind, "incoming")
+    _make_entry(bak, prev_kind, "previous")
+
+    real_replace = Path.replace
+    commit_attempted = False
+
+    def fail_final_replace(self: Path, target: Path) -> Path:
+        nonlocal commit_attempted
+        if target == bak:
+            commit_attempted = True
+            raise OSError(errno.EIO, "simulated commit EIO")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_final_replace)
+    with pytest.raises(OSError) as exc_info:
+        if op == "copy":
+            copy_to_backup(src, backup_suffix=".bak")
+        else:
+            move_to_backup(src, backup_suffix=".bak")
+    monkeypatch.undo()
+
+    assert exc_info.value.errno == errno.EIO
+    assert commit_attempted
+    _assert_entry(src, incoming_kind, "incoming")
+    _assert_entry(bak, prev_kind, "previous")
+    assert not list(tmp_path.glob("*.partial"))
+    assert not list(tmp_path.glob(".*.old"))
+
+
+def test_copy_to_backup_symlink_snapshot_semantics(tmp_path: Path):
+    if os.name != "posix":
+        pytest.skip("POSIX symlink semantics")
+
+    # Default symlinks=False snapshots a symlinked file so target edits/deletion leave backup intact.
+    target = tmp_path / "target.txt"
+    target.write_text("v1")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+
+    bak = copy_to_backup(link, backup_suffix=".bak")
+    assert bak is not None and bak.is_file() and not bak.is_symlink()
+    target.write_text("v2")
+    target.unlink()
+    assert bak.read_text() == "v1"
+
+    # Symlinks inside a copied directory tree are also snapshotted by default.
+    ext_target = tmp_path / "ext.txt"
+    ext_target.write_text("ext-v1")
+    src_dir = tmp_path / "dir_with_link"
+    src_dir.mkdir()
+    (src_dir / "ref.txt").symlink_to(ext_target)
+
+    dir_bak = copy_to_backup(src_dir, backup_suffix=".bak")
+    assert dir_bak is not None
+    assert not (dir_bak / "ref.txt").is_symlink()
+    ext_target.unlink()
+    assert (dir_bak / "ref.txt").read_text() == "ext-v1"
+
+    # symlinks=True preserves symlinks (including dangling links); symlinks=False rejects dangling.
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to("nonexistent_target")
+    with pytest.raises(FileNotFoundError):
+        copy_to_backup(dangling, backup_suffix=".bak")
+    assert not os.path.lexists(tmp_path / "dangling.bak")
+
+    preserved = copy_to_backup(dangling, backup_suffix=".sym", symlinks=True)
+    assert preserved is not None and preserved.is_symlink()
+    assert os.readlink(preserved) == "nonexistent_target"
 
 
 def test_move_file_safety_parents_and_exdev(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -260,7 +405,7 @@ def test_move_file_safety_parents_and_exdev(tmp_path: Path, monkeypatch: pytest.
             raise OSError(errno.EXDEV, "Cross-device link")
         real_replace(s, d)
 
-    monkeypatch.setattr("strif.strif.os.replace", raise_exdev_for_src)
+    monkeypatch.setattr(os, "replace", raise_exdev_for_src)
     move_file(src, dest, keep_backup=True, backup_suffix=".bak")
     monkeypatch.undo()
     assert dest.read_text() == "new"
@@ -271,6 +416,144 @@ def test_move_file_safety_parents_and_exdev(tmp_path: Path, monkeypatch: pytest.
     nested_dest = tmp_path / "sub" / "moved.txt"
     move_file(dest, nested_dest, keep_backup=False)
     assert nested_dest.read_text() == "new"
+
+
+def test_move_file_backup_overlap_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    file_path = tmp_path / "file"
+    bak_path = tmp_path / "file.bak"
+    file_path.write_text("live")
+    bak_path.write_text("backup-src")
+
+    monkeypatch.chdir(tmp_path)
+    for src, dst in (
+        (Path("file.bak"), Path("file")),
+        (bak_path, file_path),
+        (Path("file.bak"), file_path),
+    ):
+        with pytest.raises(ValueError, match="overlaps source"):
+            move_file(src, dst, keep_backup=True, backup_suffix=".bak")
+        assert file_path.read_text() == "live"
+        assert bak_path.read_text() == "backup-src"
+
+
+@pytest.mark.parametrize("racer_kind", ["file", "dir"])
+def test_move_file_exdev_no_clobber_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, racer_kind: str
+):
+    src = tmp_path / "src.txt"
+    dst = tmp_path / "dst.txt"
+    src.write_text("mover")
+
+    real_link = os.link
+    real_replace = os.replace
+    real_copyfile = shutil.copyfile
+    real_copyfileobj = shutil.copyfileobj
+    raced = False
+
+    def exdev_link(s: str | os.PathLike[str], d: str | os.PathLike[str], **kw: Any) -> None:
+        if Path(s) == src and Path(d) == dst:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        real_link(s, d, **kw)
+
+    def exdev_replace(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        if Path(s) == src and Path(d) == dst:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        real_replace(s, d)
+
+    def spawn_racer() -> None:
+        nonlocal raced
+        if not raced:
+            raced = True
+            _make_entry(dst, racer_kind, "racer-data")
+
+    def racing_copyfileobj(fsrc: Any, fdst: Any, *args: Any, **kwargs: Any) -> None:
+        spawn_racer()
+        real_copyfileobj(fsrc, fdst, *args, **kwargs)
+
+    def racing_copyfile(s: Any, d: Any, *args: Any, **kwargs: Any) -> Any:
+        spawn_racer()
+        return real_copyfile(s, d, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", exdev_link)
+    monkeypatch.setattr(os, "replace", exdev_replace)
+    monkeypatch.setattr(shutil, "copyfileobj", racing_copyfileobj)
+    monkeypatch.setattr(shutil, "copyfile", racing_copyfile)
+
+    with pytest.raises(FileExistsError):
+        move_file(src, dst, keep_backup=False)
+    monkeypatch.undo()
+
+    assert raced
+    assert src.read_text() == "mover"
+    _assert_entry(dst, racer_kind, "racer-data")
+    assert not list(tmp_path.glob("*.partial"))
+
+
+@pytest.mark.parametrize("failure_stage", ["enospc_copy", "eio_commit"])
+@pytest.mark.parametrize("dest_kind", ["file", "dir"])
+def test_move_file_exdev_keeps_dest_live_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_stage: str,
+    dest_kind: str,
+):
+    src = tmp_path / "src.txt"
+    dest = tmp_path / "dest"
+    prior_bak = tmp_path / "dest.bak"
+    src.write_text("incoming")
+    _make_entry(dest, dest_kind, "live-dest")
+    prior_bak.write_text("prior-bak")
+
+    real_replace = os.replace
+    real_path_replace = Path.replace
+    real_copyfile = shutil.copyfile
+    real_copyfileobj = shutil.copyfileobj
+    dest_seen_live_during_copy = False
+
+    def exdev_replace(s: str | os.PathLike[str], d: str | os.PathLike[str]) -> None:
+        if Path(s) == src and Path(d) == dest:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        real_replace(s, d)
+
+    def check_live_and_maybe_fail() -> None:
+        nonlocal dest_seen_live_during_copy
+        _assert_entry(dest, dest_kind, "live-dest")
+        dest_seen_live_during_copy = True
+        if failure_stage == "enospc_copy":
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    def hook_copyfileobj(fsrc: Any, fdst: Any, *args: Any, **kwargs: Any) -> None:
+        check_live_and_maybe_fail()
+        real_copyfileobj(fsrc, fdst, *args, **kwargs)
+
+    def hook_copyfile(s: Any, d: Any, *args: Any, **kwargs: Any) -> Any:
+        check_live_and_maybe_fail()
+        return real_copyfile(s, d, *args, **kwargs)
+
+    def fail_commit(self: Path, target: Path) -> Path:
+        if target == dest:
+            raise OSError(errno.EIO, "simulated commit EIO")
+        return real_path_replace(self, target)
+
+    monkeypatch.setattr(os, "replace", exdev_replace)
+    monkeypatch.setattr(shutil, "copyfileobj", hook_copyfileobj)
+    monkeypatch.setattr(shutil, "copyfile", hook_copyfile)
+    if failure_stage == "eio_commit":
+        monkeypatch.setattr(Path, "replace", fail_commit)
+
+    expected_errno = errno.ENOSPC if failure_stage == "enospc_copy" else errno.EIO
+    with pytest.raises(OSError) as exc_info:
+        move_file(src, dest, keep_backup=True, backup_suffix=".bak")
+    monkeypatch.undo()
+
+    assert exc_info.value.errno == expected_errno
+    assert dest_seen_live_during_copy
+    assert src.read_text() == "incoming"
+    _assert_entry(dest, dest_kind, "live-dest")
+    assert prior_bak.read_text() == "prior-bak"
+    assert not list(tmp_path.glob("*.partial"))
+    assert not list(tmp_path.glob(".*.old"))
+    assert not list(tmp_path.glob(".*.bak_tmp"))
 
 
 def test_temp_output_file_and_dir_lifecycles(tmp_path: Path):
@@ -288,6 +571,31 @@ def test_temp_output_file_and_dir_lifecycles(tmp_path: Path):
     with temp_output_file() as (fd_manual, path_manual):
         os.close(fd_manual)
     assert not path_manual.exists()
+
+    # Closing fd and reusing the same fd integer for another file must not close the unrelated fd.
+    unrelated = tmp_path / "unrelated.txt"
+    unrelated.write_bytes(b"unrelated")
+    for raise_exc in (False, True):
+        other_fd: int | None = None
+        try:
+            if raise_exc:
+                with pytest.raises(RuntimeError):
+                    with temp_output_file(dir=tmp_path, always_clean=True) as (fd_reused, _p):
+                        os.close(fd_reused)
+                        other_fd = os.open(unrelated, os.O_RDONLY)
+                        assert other_fd == fd_reused
+                        raise RuntimeError("boom")
+            else:
+                with temp_output_file(dir=tmp_path) as (fd_reused, _p):
+                    os.close(fd_reused)
+                    other_fd = os.open(unrelated, os.O_RDONLY)
+                    assert other_fd == fd_reused
+            assert other_fd is not None
+            assert os.fstat(other_fd).st_size == len(b"unrelated")
+            assert os.read(other_fd, 16) == b"unrelated"
+        finally:
+            if other_fd is not None:
+                os.close(other_fd)
 
     # Exception with always_clean=False closes fd but keeps file for debugging.
     fd_err: int | None = None
@@ -348,7 +656,9 @@ def test_copyfile_and_copytree_atomic(tmp_path: Path):
     copyfile_atomic(src, same_name_dst, make_parents=True)
     assert file_mtime_hash(same_name_dst) == file_mtime_hash(src)
     if os.name == "posix":
-        assert stat.S_IMODE(dst.stat().st_mode) == 0o755
+        cur_umask = os.umask(0o022)
+        os.umask(cur_umask)
+        assert stat.S_IMODE(dst.stat().st_mode) == (0o755 & ~cur_umask)
 
     # copytree_atomic works on a single file as well as directories.
     file_via_tree = tmp_path / "file_via_tree.sh"
@@ -372,6 +682,62 @@ def test_copyfile_and_copytree_atomic(tmp_path: Path):
         copytree_atomic(link_src, link_dst, symlinks=True)
         assert link_dst.is_symlink()
         assert os.readlink(link_dst) == "missing_target"
+
+
+def test_copyfile_atomic_permissions_and_umask(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    if os.name != "posix":
+        pytest.skip("POSIX permission and umask semantics")
+
+    pub_src = tmp_path / "pub.txt"
+    pub_src.write_text("hello")
+    os.chmod(pub_src, 0o644)
+
+    priv_src = tmp_path / "priv.txt"
+    priv_src.write_text("secret")
+    os.chmod(priv_src, 0o600)
+
+    ro_src = tmp_path / "ro.txt"
+    ro_src.write_text("readonly")
+    target_ns = 1_700_000_000_987_654_321
+    os.utime(ro_src, ns=(target_ns, target_ns))
+    os.chmod(ro_src, 0o400)
+
+    old_umask = os.umask(0o077)
+    try:
+        # Default preserve_mode=False masks source bits by process umask (0o644 & ~0o077 -> 0o600).
+        masked_dst = tmp_path / "masked.txt"
+        copyfile_atomic(pub_src, masked_dst)
+        assert stat.S_IMODE(masked_dst.stat().st_mode) == 0o600
+
+        # preserve_mode=True replicates 0o644 even under umask 0o077.
+        exact_dst = tmp_path / "exact.txt"
+        copyfile_atomic(pub_src, exact_dst, preserve_mode=True)
+        assert stat.S_IMODE(exact_dst.stat().st_mode) == 0o644
+
+        # Read-only 0o400 source copies cleanly and preserves nanosecond timestamps.
+        ro_dst = tmp_path / "ro_copy.txt"
+        copyfile_atomic(ro_src, ro_dst)
+        assert ro_dst.read_text() == "readonly"
+        assert stat.S_IMODE(ro_dst.stat().st_mode) == 0o400
+        assert ro_dst.stat().st_mtime_ns == ro_src.stat().st_mtime_ns
+
+        # Under permissive umask 0o022, a 0o600 source stages privately even when copy fails.
+        os.umask(0o022)
+
+        def fail_mid_copy(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("mid-copy failure")
+
+        monkeypatch.setattr(shutil, "copyfileobj", fail_mid_copy)
+        priv_dst = tmp_path / "priv_dst.txt"
+        with pytest.raises(RuntimeError, match="mid-copy failure"):
+            copyfile_atomic(priv_src, priv_dst)
+        monkeypatch.undo()
+
+        partials = list(tmp_path.glob("priv_dst.txt*.partial"))
+        assert len(partials) == 1
+        assert stat.S_IMODE(partials[0].stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
 
 
 def test_rmtree_or_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -413,7 +779,7 @@ def test_rmtree_or_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def fail_unlink(_p: object) -> None:
         raise PermissionError("cannot unlink")
 
-    monkeypatch.setattr("strif.strif.os.unlink", fail_unlink)
+    monkeypatch.setattr(os, "unlink", fail_unlink)
     rmtree_or_file(locked, ignore_errors=True)
     with pytest.raises(PermissionError):
         rmtree_or_file(locked, ignore_errors=False)
@@ -424,21 +790,24 @@ def test_chmod_native(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         dash_file = tmp_path / "-leading-dash.txt"
         dash_file.write_text("hi")
         os.chmod(dash_file, 0o755)
-        chmod_native(dash_file, "-x")
+        monkeypatch.chdir(tmp_path)
+        rel_dash = Path("-leading-dash.txt")
+        chmod_native(rel_dash, "-x")
         assert stat.S_IMODE(dash_file.stat().st_mode) & 0o100 == 0
-        chmod_native(dash_file, "a-x")
+        chmod_native(rel_dash, "a-x")
         assert stat.S_IMODE(dash_file.stat().st_mode) == 0o644
         with pytest.raises(subprocess.CalledProcessError):
-            chmod_native(dash_file, "-N")
+            chmod_native(rel_dash, "-N")
 
         sub = tmp_path / "rec"
         sub.mkdir()
         inner = sub / "item.txt"
         inner.write_text("data")
-        os.chmod(inner, 0o600)
+        os.chmod(inner, 0o200)
+        assert not (stat.S_IMODE(inner.stat().st_mode) & 0o400)
         chmod_native(sub, "u+r", recursive=True)
         assert stat.S_IMODE(inner.stat().st_mode) & 0o400 == 0o400
 
-    monkeypatch.setattr("strif.strif.os.name", "nt")
+    monkeypatch.setattr(os, "name", "nt")
     with pytest.raises(NotImplementedError):
         chmod_native(tmp_path / "any.txt", "+x")
