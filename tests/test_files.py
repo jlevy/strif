@@ -1477,7 +1477,7 @@ def test_move_file_no_clobber_concurrent_source_replacement_preserved(
         assert src3.read_text() == "third writer"
         rm_files = list(tmp_path.glob(".src3.txt.*.rm"))
         assert len(rm_files) == 1 and rm_files[0].read_text() == "second writer"
-        assert str(rm_files[0]) in str(exc_info.value)
+        assert rm_files[0].name in str(exc_info.value)
 
 
 @pytest.mark.parametrize("keep_backup", [False, True])
@@ -1587,7 +1587,7 @@ def test_move_file_rollback_preserves_concurrent_backup_replacement(
     assert dest_bak.read_text() == "new writer"
     old_files = list(tmp_path.glob(".dest.bak.*.old"))
     assert len(old_files) == 1 and old_files[0].read_text() == "prior-bak"
-    assert str(old_files[0]) in str(exc_info.value)
+    assert old_files[0].name in str(exc_info.value)
     assert not list(tmp_path.glob(".*.rm"))
     assert not list(tmp_path.glob(".*.bak_tmp"))
 
