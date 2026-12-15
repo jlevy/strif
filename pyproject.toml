@@ -83,7 +83,17 @@ packages = ["src/strif"]
 
 [tool.hatch.build.targets.sdist]
 # Keep agent/tooling state out of the published source distribution.
-exclude = [".claude", ".tbd", ".github", ".copier-answers.yml", "attic"]
+exclude = [
+    ".agents",
+    ".claude",
+    ".codex",
+    ".tbd",
+    ".github",
+    ".copier-answers.yml",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "attic",
+]
 
 
 # ---- Settings ----
