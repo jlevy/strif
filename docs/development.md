@@ -30,19 +30,19 @@ make install
 # Run uv sync, lint, and test:
 make
 
-# Build the wheel and source distribution:
+# Build the wheel and source distribution against the locked uv.lock:
 make build
 
 # Linting (auto-fixes formatting and lint issues):
 make lint
 
-# Linting in check-only mode, matching CI (fails on issues, does not modify files):
+# Linting in check-only mode, matching CI (does not modify files or uv.lock):
 make lint-check
 
-# Run tests:
+# Run tests against the locked uv.lock:
 make test
 
-# Full verify-only handoff gate (lint-check + test, matching CI):
+# Full verify-only handoff gate (lint-check and test against the locked uv.lock, matching CI):
 make check
 
 # Delete all the build artifacts:
@@ -55,7 +55,7 @@ make upgrade
 uv run pytest   # all tests
 uv run pytest -s tests/test_files.py  # one test file, showing output
 
-# Verify packaged wheel and sdist in an isolated clean environment:
+# Build and verify packaged wheel and sdist against the locked uv.lock in an isolated clean environment:
 make verify-package
 
 # Dependency management directly with uv:
