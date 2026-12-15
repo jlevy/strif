@@ -1,6 +1,10 @@
 # Project Instructions for AI Agents
 
-This file provides instructions and context for AI coding agents working on this project.
+Instructions for AI coding agents working on `strif`.
+
+This file follows the [AGENTS.md](https://agents.md) convention.
+Claude Code reads `CLAUDE.md`, which imports this file through its `@AGENTS.md` line, so
+both instruction paths stay aligned.
 
 <!-- BEGIN TBD INTEGRATION format=f102 surface=agents-md -->
 ## tbd
@@ -59,17 +63,24 @@ Recorded 2026-12-14.
 <!-- END TBD POLICY GRANTS -->
 <!-- END TBD INTEGRATION -->
 
-## Build & Test
+## Build and Test
 
-This project uses **uv** for package management and **ruff**, **codespell**,
-**basedpyright**, and **pytest** via `Makefile`.
+This project uses [uv](https://docs.astral.sh/uv/) for Python and dependency management.
+The `Makefile` wraps the common commands:
 
 ```bash
-make install   # Sync dependencies (uv sync --all-extras)
-make lint      # Run codespell, ruff, and basedpyright
-make test      # Run pytest
-make build     # Build wheel and sdist (uv build)
+make install         # uv sync --all-extras --all-groups (install all deps into .venv)
+make lint            # auto-format and lint: codespell, ruff check --fix, ruff format, basedpyright
+make lint-check      # check-only variant, matching CI (fails instead of fixing)
+make test            # uv run pytest
+make check           # verify-only handoff gate: lint-check + test
+make build           # locked, non-isolated uv build (wheel and sdist)
+make verify-package  # build + verify sdist hygiene, wheel contents, and clean-venv smoke test
 ```
+
+Or call uv directly with the checked-in configuration:
+`UV_CONFIG_FILE=uv.toml uv run pytest tests/test_files.py` or
+`UV_CONFIG_FILE=uv.toml uv add --dev --exclude-newer "14 days" some-package`.
 
 ## Architecture Overview
 
@@ -84,9 +95,42 @@ make build     # Build wheel and sdist (uv build)
   `replace_multiple`.
 - `src/strif/string_template.py`: Validated `StringTemplate`.
 
-## Conventions & Patterns
+## Conventions
 
-- Zero runtime dependencies (`[project].dependencies = []`).
-- Public API must be exported in both submodule `__all__` and `src/strif/__init__.py`.
-- Follow `tbd guidelines python-rules`, `python-modern-guidelines`, `filesystem-rules`,
-  and `general-testing-rules`.
+- **Zero runtime dependencies**: `[project].dependencies` stays empty.
+- **Layout**: `src/` layout; code in `src/strif/`, tests in `tests/`.
+- **Python**: 3.11+ only; use modern typing (`X | None`, built-in generics, full return
+  annotations).
+- **Exports**: Every public symbol must be listed in both its submodule’s `__all__` and
+  `src/strif/__init__.py`.
+- **Lint/format**: ruff (line length 100) plus codespell; type checking is
+  [basedpyright](https://docs.basedpyright.com/). Tool settings live in
+  `pyproject.toml`; project-owned uv settings live in `uv.toml`. Run `make check` before
+  pushing.
+- **Dependencies**: add dev dependencies with
+  `UV_CONFIG_FILE=uv.toml uv add --dev --exclude-newer "14 days"`. Commit `uv.lock`.
+  Don’t use pip, poetry, or requirements.txt.
+- **Versioning**: the version comes from git tags via dynamic versioning; never edit a
+  version number in `pyproject.toml`.
+- **Publishing**: releases are published to PyPI by tagging `vX.Y.Z` (see
+  `docs/publishing.md`).
+
+See [docs/development.md](docs/development.md) for full developer workflows.
+
+## Template Maintenance
+
+This project was built from
+[simple-modern-uv](https://github.com/jlevy/simple-modern-uv).
+Routine project work uses the instructions above; do not fetch the upstream template for
+every task.
+
+For toolchain changes, selective adoption of another template feature, or a Copier
+update, use the portable
+[simple-modern-uv skill](https://github.com/jlevy/simple-modern-uv/tree/main/skills/simple-modern-uv).
+It preserves project-specific choices and distinguishes selective changes from full
+template management.
+`.copier-answers.yml` records this project’s update lineage.
+
+<!-- This document follows common-doc-guidelines.md.
+See github.com/jlevy/practical-prose and review guidelines before editing.
+-->

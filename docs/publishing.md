@@ -1,122 +1,76 @@
-## Publishing Releases
+# Publishing Releases
 
-This is how to publish a Python package to [**PyPI**](https://pypi.org/) from GitHub
-Actions, when using the
-[**simple-modern-uv**](https://github.com/jlevy/simple-modern-uv) template.
+This is how to publish `strif` to [**PyPI**](https://pypi.org/) from GitHub Actions,
+built on the [**simple-modern-uv**](https://github.com/jlevy/simple-modern-uv) template.
 
 Thanks to
 [the dynamic versioning plugin](https://github.com/ninoseki/uv-dynamic-versioning/) and
-the [`publish.yml`
-workflow](https://github.com/jlevy/simple-modern-uv/blob/main/template/.github/workflows/publish.yml),
-you can simply create tagged releases (using standard format for the tag name, e.g.
-`v0.1.0`) on GitHub and the tag will trigger a release build, which then uploads it to
-PyPI.
+[`.github/workflows/publish.yml`](../.github/workflows/publish.yml), pushing a `vX.Y.Z`
+tag triggers an isolated release build, validates the wheel and sdist, publishes those
+exact bytes to PyPI via OIDC trusted publishing, and creates the matching GitHub Release.
 
-### First-Time Setup
-
-This part is a little confusing the first time.
-Here is the simplest way to do it.
-For the purposes of this example replace OWNER and PROJECT with the right values.
-
-**Note:** These steps assume you already have a GitHub repo with your code pushed. If
-you used [`uvx uvtemplate`](https://github.com/jlevy/uvtemplate), it handles repo
-creation for you. If you're setting up manually, create an **empty** GitHub repo (no
-README, no .gitignore, no license — the template already provides these) and push your
-code to it. See the
-[README](https://github.com/jlevy/simple-modern-uv#option-2-use-copier-and-git-yourself)
-for details.
+## First-Time Setup
 
 1. **Get a PyPI account** at [pypi.org](https://pypi.org/) and sign in.
 
-2. **Pick a name for the project** that isn’t already taken.
+2. **Authorize** the repository to publish to PyPI:
 
-   - Go to `https://pypi.org/project/PROJECT` to see if another project with that name
-     already exits.
+   - Go to [PyPI publishing settings](https://pypi.org/manage/account/publishing/).
+   - Register `jlevy/strif` under “Trusted Publisher Management” with workflow name
+     `publish.yml` (leave the environment name blank unless a matching GitHub Actions
+     environment is also configured in `publish.yml`).
 
-   - If needed, update your `pyproject.toml` with the correct name.
+3. **Create a release** by pushing a `vX.Y.Z` tag (see below).
 
-3. **Authorize** your repository to publish to PyPI:
+## Publishing Subsequent Releases
 
-   - Go to [the publishing settings page](https://pypi.org/manage/account/publishing/).
+### Pre-Release Checklist
 
-   - Find “Trusted Publisher Management” and register your GitHub repo as a new
-     “pending” trusted publisher.
-
-   - Enter the project name, repo owner, repo name, and `publish.yml` as the workflow
-     name. (You can leave the “environment name” field blank.)
-
-4. **Create the first release** by pushing a tag:
-
-   - Commit code and make sure CI is green in the Actions tab.
-
-   - Tag and push:
-
-     ```shell
-     git tag v0.1.0
-     git push origin v0.1.0
-     ```
-
-     (Tag names should start with `v`.)
-
-   - The `publish.yml` workflow will run automatically, upload to PyPI, and
-     create the matching GitHub Release.
-
-5. **Confirm it publishes to PyPI**
-
-   - Watch for the release workflow in the GitHub Actions tab.
-
-   - If it succeeds, you should see it appear at `https://pypi.org/project/PROJECT`.
-
-### Publishing Subsequent Releases
-
-This project uses a **tag-triggered** workflow: pushing a `v*` tag to GitHub builds,
-uploads to PyPI via trusted publishing, and creates the GitHub Release automatically.
-An agent (or human) only needs to push a tag.
-
-Follow this checklist for each new release.
-
-#### Pre-Release Checklist
-
-1. **Verify all changes are committed and pushed:**
+1. **Cut the release from an up-to-date `master`:**
 
    ```shell
-   git status
-   git log origin/main..HEAD  # should be empty if pushed
+   git checkout master
+   git pull origin master
+   git status  # confirm a clean working tree
    ```
 
-2. **Run linting and tests locally:**
+2. **Verify all changes are committed and pushed:**
 
    ```shell
-   make lint
-   make test
+   git log origin/master..HEAD  # should be empty if pushed
    ```
 
-3. **Confirm CI is passing:**
+3. **Run check-only verification and package rehearsal locally:**
 
    ```shell
-   gh run list --limit 3
+   make check
+   make verify-package
    ```
 
-   Or check the Actions tab on GitHub.
+   You can also rehearse the exact remote build-and-verify job without publishing by
+   running `publish.yml` via `workflow_dispatch` on `master`.
 
-4. **Determine the new version number:**
+4. **Confirm CI is passing on `master`:**
 
    ```shell
-   # Check current/latest version:
+   gh run list --branch master --limit 3
+   ```
+
+5. **Determine the new version number:**
+
+   ```shell
    gh release list --limit 1
    ```
 
    Use [semantic versioning](https://semver.org/):
 
-   - **Patch** (e.g., `v0.5.8` → `v0.5.9`): Bug fixes, minor changes
+   - **Patch** (e.g., `v3.1.0` → `v3.1.1`): Bug fixes, minor changes
+   - **Minor** (e.g., `v3.1.0` → `v3.2.0`): New features, backward-compatible
+   - **Major** (e.g., `v3.2.0` → `v4.0.0`): Breaking changes
 
-   - **Minor** (e.g., `v0.5.9` → `v0.6.0`): New features, backward-compatible
+### Create the Release
 
-   - **Major** (e.g., `v0.6.0` → `v1.0.0`): Breaking changes
-
-#### Create the Release
-
-5. **Tag and push:**
+6. **Tag and push:**
 
    ```shell
    NEW_TAG="vX.Y.Z"  # Replace with actual version
@@ -124,63 +78,55 @@ Follow this checklist for each new release.
    git push origin "${NEW_TAG}"
    ```
 
-   This triggers the `publish.yml` workflow, which:
+   This triggers `.github/workflows/publish.yml`, which runs three isolated jobs:
 
-   - Runs the test suite
+   - **`build-and-verify`** (`contents: read`, no shared cache): locked sync, check-only
+     lint, `pytest`, `uv build --no-build-isolation`, and `devtools/verify_package.py`
+     (verifying tag-to-wheel version match, sdist hygiene, and clean-venv import).
+   - **`publish-pypi`** (`id-token: write`): promotes those exact verified bytes to PyPI
+     via OIDC trusted publishing.
+   - **`github-release`** (`contents: write`): creates the GitHub Release attaching the
+     verified wheel and sdist with auto-generated release notes.
 
-   - Builds the wheel and sdist
-
-   - Uploads to PyPI via trusted publishing
-
-   - Creates a GitHub Release with auto-generated notes (release notes are
-     generated by GitHub from PR titles / commit messages since the last release)
-
-6. **Watch the workflow:**
+7. **Watch the workflow:**
 
    ```shell
    gh run list --workflow=publish.yml --limit 1
-   gh run watch  # interactive, follow the latest run
+   gh run watch
    ```
 
-7. **(Optional) Curate the release notes:**
+8. **(Optional) Curate the release notes:**
 
-   The workflow uses GitHub's auto-generated notes by default. To replace them with
-   curated notes (recommended for non-trivial releases), see the
-   [Release Notes Format](#release-notes-format) section below and run:
+   Author the notes in a plain Markdown file (see
+   [Release Notes Format](#release-notes-format) below), then apply with `--notes-file`:
 
    ```shell
    gh release edit "${NEW_TAG}" --notes-file release-notes.md
    ```
 
-   Or write notes inline:
+9. **Verify the release published successfully:**
 
    ```shell
-   LAST_TAG=$(gh release list --limit 2 --json tagName -q '.[1].tagName')
-   gh release edit "${NEW_TAG}" --notes "$(cat <<EOF
-   ## What's Changed
-
-   [Summarize changes here -- see format guide below]
-
-   ### Full Changelog
-
-   https://github.com/OWNER/PROJECT/compare/${LAST_TAG}...${NEW_TAG}
-   EOF
-   )"
-   ```
-
-8. **Verify the release published successfully:**
-
-   ```shell
-   # Verify on PyPI (may take a minute):
-   # https://pypi.org/project/PROJECT
-
-   # Verify the GitHub Release exists:
    gh release view "${NEW_TAG}"
    ```
 
-### Release Notes Format
+   Confirm `https://pypi.org/project/strif` shows the new version and smoke-test clean
+   installation from PyPI:
 
-Use this structure for release notes:
+   ```shell
+   uv run --isolated --no-project --with "strif==X.Y.Z" python -c "import strif; print(strif.__version__)"
+   ```
+
+## Recovery
+
+- **Build or verification failed (nothing published):** Fix the issue on `master` and cut
+  a new commit. Only delete and recreate a tag if it never published to PyPI.
+- **PyPI succeeded but GitHub Release failed:** Re-run only the failed `github-release`
+  job in GitHub Actions (it reuses the exact uploaded `dist` artifact).
+- **Defective artifact already published to PyPI:** Never reuse a version number; yank the
+  defective release on PyPI and cut a corrected patch tag (`vX.Y.(Z+1)`).
+
+## Release Notes Format
 
 ```markdown
 ## What's Changed
@@ -205,25 +151,14 @@ Description of what changed and how to migrate.
 
 ### Full Changelog
 
-https://github.com/OWNER/PROJECT/compare/vPREVIOUS...vNEW
+https://github.com/jlevy/strif/compare/vPREVIOUS...vNEW
 ```
-
-Guidelines:
-
-- Use `## What's Changed` as the top-level heading.
-
-- Group changes under `### Bug Fixes`, `### New Features`, `### Breaking Changes`, etc.
-  as appropriate.
-
-- Use `**bold**` for short titles of individual changes.
-
-- Include technical details only when helpful for users.
-
-- Always include the Full Changelog compare link at the end.
-
-- For small releases, a simple bullet list is acceptable instead of full sections.
 
 * * *
 
 *This file was built with
 [simple-modern-uv](https://github.com/jlevy/simple-modern-uv).*
+
+<!-- This document follows common-doc-guidelines.md.
+See github.com/jlevy/practical-prose and review guidelines before editing.
+-->
