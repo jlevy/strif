@@ -87,8 +87,8 @@ bump = true
 packages = ["src/strif"]
 
 [tool.hatch.build.targets.sdist]
-# Publish source, tests, and user-facing documentation without repository-management
-# files such as workflows, agent integrations, or local tooling state.
+# Publish source, library tests, and user-facing documentation without repository-management
+# files (workflows, agent integrations, Makefile, devtools) or repo-only verifier tests.
 include = [
     "/src",
     "/tests",
@@ -96,6 +96,10 @@ include = [
     "/README.md",
     "/LICENSE",
     "/pyproject.toml",
+]
+exclude = [
+    "/tests/test_verify_package.py",
+    "/tests/test_docs_and_workflows.py",
 ]
 
 

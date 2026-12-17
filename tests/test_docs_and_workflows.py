@@ -89,6 +89,16 @@ def _extract_job_if_condition(job_block: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
+def _extract_job_needs(job_block: str) -> set[str]:
+    match = re.search(r"^    needs:\s*(.+?)(?:\s+#.*)?$", job_block, re.MULTILINE)
+    if not match:
+        return set()
+    raw = match.group(1).strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        return {item.strip() for item in raw[1:-1].split(",") if item.strip()}
+    return {raw}
+
+
 def test_publish_workflow_guards_every_privileged_job_and_checks_master_ancestry():
     text = PUBLISH_WORKFLOW_PATH.read_text(encoding="utf-8")
     sections = _split_workflow_top_level_sections(text)
@@ -124,6 +134,21 @@ def test_publish_workflow_guards_every_privileged_job_and_checks_master_ancestry
     assert 'UV_NO_CONFIG: "1"' in publish_job
     assert "require-checksums: true" in publish_job
     assert "cache-mode: none" in text
+
+    # Every job referencing needs.<dep>.outputs.* must declare <dep> as a direct dependency.
+    for job_id, block in jobs.items():
+        direct_needs = _extract_job_needs(block)
+        for dep in re.findall(r"needs\.([A-Za-z0-9_-]+)\.outputs\.", block):
+            assert dep in direct_needs, (
+                f"Job {job_id!r} reads outputs from {dep!r}, which is not in its direct needs "
+                f"{sorted(direct_needs)}"
+            )
+
+    release_job = jobs["github-release"]
+    assert {"build-and-verify", "publish-pypi"} <= _extract_job_needs(release_job)
+    for consumer in (publish_job, release_job):
+        assert 'test -n "$ARTIFACT_ID"' in consumer
+        assert "-name '*.whl'" in consumer and "-name '*.tar.gz'" in consumer
 
 
 def test_workflows_and_makefile_keep_uv_toml_single_source_of_truth_and_aligned_build():
