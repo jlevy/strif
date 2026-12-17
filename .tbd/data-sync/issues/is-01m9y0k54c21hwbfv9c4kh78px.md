@@ -3,17 +3,24 @@ type: is
 id: is-01m9y0k54c21hwbfv9c4kh78px
 title: Upgrade simple-modern-uv template from v0.5.0 to v0.6.0
 kind: chore
-status: in_progress
+status: closed
 priority: 2
-version: 3
+version: 5
 delegate: antigravity-5d0be9d8@spud10.local
 labels: []
 dependencies: []
+child_order_hints:
+  - is-01ma283wpwyj9pa55v5n3zbswc
 hold: null
 hold_until: null
+review: null
 created_at: 2026-12-15T23:28:52.362Z
-updated_at: 2026-12-15T23:39:27.073Z
+updated_at: 2026-12-17T15:00:28.272Z
 started_at: 2026-12-15T23:28:52.871Z
+closed_at: 2026-12-17T15:00:28.272Z
+close_reason: "Fixed PR #19 Review A (A1, A2 at 77e33c5, CI 11/11 run 50082291409, publish rehearsal 50082275027) and merged PR #19 into master."
+resolution: null
+duplicate_of: null
 ---
 
 ## Notes
