@@ -29,6 +29,24 @@ def test_verify_sdist_accepts_clean_and_rejects_leaked_tooling(tmp_path: Path):
     with pytest.raises(ValueError, match=r"\.tbd"):
         _VERIFY_PKG.verify_sdist(leaked_tar)
 
+    leaked_test_tar = tmp_path / "strif-3.2.0-repo-test.tar.gz"
+    with tarfile.open(leaked_test_tar, "w:gz") as tf:
+        tf.add(src_file, arcname="strif-3.2.0/src/strif/__init__.py")
+        tf.add(src_file, arcname="strif-3.2.0/tests/test_verify_package.py")
+    with pytest.raises(ValueError, match=r"test_verify_package\.py"):
+        _VERIFY_PKG.verify_sdist(leaked_test_tar)
+
+    # verify_sdist_pytest unpacks the tarball cleanly and runs pytest with no checkout access.
+    runnable_tar = tmp_path / "strif-3.2.0-runnable.tar.gz"
+    ok_test = tmp_path / "test_smoke.py"
+    ok_test.write_text("import sample_pkg\ndef test_ok(): assert sample_pkg.VAL == 1\n")
+    pkg_init = tmp_path / "sample_init.py"
+    pkg_init.write_text("VAL = 1\n")
+    with tarfile.open(runnable_tar, "w:gz") as tf:
+        tf.add(pkg_init, arcname="strif-3.2.0/src/sample_pkg/__init__.py")
+        tf.add(ok_test, arcname="strif-3.2.0/tests/test_smoke.py")
+    _VERIFY_PKG.verify_sdist_pytest(runnable_tar)
+
 
 def test_verify_wheel_checks_contents_and_pep440_tag_match(tmp_path: Path):
     whl = tmp_path / "strif-3.2.0rc1-py3-none-any.whl"

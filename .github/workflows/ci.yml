@@ -4,20 +4,24 @@ name: CI
 
 on:
   push:
+    # Restrict push validation to the default branch so PR branches do not run
+    # duplicate push + pull_request workflows.
     branches: ["main", "master"]
+  # Run on all pull requests (including stacked PRs targeting feature bases).
   pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  # Cancel superseded PR runs; never cancel default-branch pushes.
+  # Cancel superseded PR validation runs; never cancel or replace default-branch runs.
   group: ci-yml-validation-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Use only the checked-in resolution policy in uv.toml (including exclude-newer) so
-  # ambient runner configuration cannot make uv.lock appear stale or alter dependency selection.
+  # Use only the checked-in uv.toml so ambient runner configuration cannot alter
+  # dependency selection or override the project's exclude-newer cool-off. See the
+  # Supply Chain Hardening section in docs/development.md.
   UV_CONFIG_FILE: ${{ github.workspace }}/uv.toml
 
 jobs:
@@ -33,13 +37,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install uv
+      - name: Install uv (official Astral action)
+        # Pinned to a full commit SHA. Bump the action, uv version, and platform
+        # checksums together when updating.
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.9"
+          version: "0.13.10"
+          # uv-x86_64-unknown-linux-gnu.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           require-checksums: true
           enable-cache: true
-          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          # Save cache entries only from default-branch pushes so PR runs restore
+          # without evicting default-branch cache quota.
+          save-cache: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          # Retain downloaded wheels in the shared cache to reduce PyPI load.
           prune-cache: false
           python-version: "3.14"
 
@@ -47,10 +58,12 @@ jobs:
         run: uv python install
 
       - name: Install dependencies
+        # --locked: install from uv.lock and fail if pyproject.toml made it stale.
         run: uv sync --locked --all-extras --all-groups
 
       - name: Run check-only lint
-        run: uv run python devtools/lint.py --check
+        # Check-only mode so CI fails on unformatted code instead of fixing it.
+        run: uv run --locked python devtools/lint.py --check
 
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -63,22 +76,35 @@ jobs:
         include:
           - os: ubuntu-latest
             python-version: "3.11"
+            uv-checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           - os: ubuntu-latest
             python-version: "3.12"
+            uv-checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           - os: ubuntu-latest
             python-version: "3.13"
+            uv-checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           - os: ubuntu-latest
             python-version: "3.14"
+            uv-checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           - os: ubuntu-latest
             python-version: "3.15"
+            uv-checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           - os: macos-latest
             python-version: "3.11"
+            # uv-aarch64-apple-darwin.
+            uv-checksum: "e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d"
           - os: macos-latest
             python-version: "3.14"
+            # uv-aarch64-apple-darwin.
+            uv-checksum: "e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d"
           - os: windows-latest
             python-version: "3.11"
+            # uv-x86_64-pc-windows-msvc.
+            uv-checksum: "297b3881fe1adfb922becc2c1613202abb41dc83ea5ff43d472aa087ca1f8683"
           - os: windows-latest
             python-version: "3.14"
+            # uv-x86_64-pc-windows-msvc.
+            uv-checksum: "297b3881fe1adfb922becc2c1613202abb41dc83ea5ff43d472aa087ca1f8683"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,13 +112,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install uv
+      - name: Install uv (official Astral action)
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.9"
+          version: "0.13.10"
+          checksum: ${{ matrix.uv-checksum }}
           require-checksums: true
           enable-cache: true
-          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          save-cache: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           prune-cache: false
           python-version: ${{ matrix.python-version }}
 
@@ -103,7 +130,7 @@ jobs:
         run: uv sync --locked --all-extras --all-groups
 
       - name: Run tests
-        run: uv run pytest
+        run: uv run --locked pytest
 
   package:
     name: Build and smoke-test package
@@ -117,10 +144,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install uv
+      - name: Install uv (official Astral action)
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.9"
+          version: "0.13.10"
+          # uv-x86_64-unknown-linux-gnu.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           require-checksums: true
           enable-cache: false
           python-version: "3.14"
@@ -128,13 +157,16 @@ jobs:
       - name: Set up Python
         run: uv python install
 
-      - name: Install dependencies
-        run: uv sync --locked --all-extras --all-groups
+      - name: Install locked build backend
+        # Install only the locked `build` group so `--no-build-isolation` cannot
+        # silently drift from `[build-system].requires`.
+        run: uv sync --locked --only-group build
 
       - name: Build wheel and sdist
         run: |
           py="$(uv run --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')"
-          uv build --no-build-isolation --python "$py"
+          uv build --clear --no-build-isolation --offline --python "$py"
+          rm -f dist/.gitignore
 
       - name: Verify built artifacts
-        run: uv run python devtools/verify_package.py --dist-dir dist
+        run: uv run --locked python devtools/verify_package.py --dist-dir dist

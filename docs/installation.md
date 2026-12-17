@@ -22,7 +22,7 @@ installation methods and platforms.
 Install a supported Python version (3.11+):
 
 ```shell
-uv python install 3.14  # Or another supported 3.11+ version.
+uv python install 3.15  # Or pick another version (3.11–3.15).
 ```
 
 Python 3.10 reached end of life; `strif==3.1.0` is the last release supporting Python

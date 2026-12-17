@@ -28,7 +28,14 @@ FORBIDDEN_SDIST_ENTRIES = (
     ".copier-answers.yml",
     "AGENTS.md",
     "CLAUDE.md",
+    "Makefile",
+    "devtools",
     "attic",
+)
+
+FORBIDDEN_SDIST_RELPATHS = (
+    "tests/test_verify_package.py",
+    "tests/test_docs_and_workflows.py",
 )
 
 
@@ -53,10 +60,33 @@ def verify_sdist(sdist_path: Path) -> None:
         # Tar entries are rooted under `<name>-<version>/...`.
         parts = Path(member).parts
         rel_parts = parts[1:] if len(parts) > 1 else parts
-        if rel_parts and rel_parts[0] in FORBIDDEN_SDIST_ENTRIES:
+        rel_posix = "/".join(rel_parts)
+        if rel_parts and (
+            rel_parts[0] in FORBIDDEN_SDIST_ENTRIES or rel_posix in FORBIDDEN_SDIST_RELPATHS
+        ):
             leaked.append(member)
     if leaked:
         raise ValueError(f"Forbidden tooling files found in {sdist_path.name}: {leaked[:10]}")
+
+
+def verify_sdist_pytest(sdist_path: Path) -> None:
+    """Unpack the sdist in an isolated directory and run pytest against its shipped tests."""
+    with tempfile.TemporaryDirectory(prefix="strif-sdist-pytest-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        with tarfile.open(sdist_path, "r:gz") as tf:
+            tf.extractall(tmp_dir, filter="data")
+        roots = [p for p in tmp_dir.iterdir() if p.is_dir()]
+        if len(roots) != 1:
+            raise ValueError(f"Expected 1 root directory in {sdist_path.name}, found {roots}")
+        sdist_root = roots[0]
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        env["PYTHONPATH"] = str(sdist_root / "src")
+        subprocess.run(
+            [sys.executable, "-m", "pytest", "-q"],
+            cwd=sdist_root,
+            env=env,
+            check=True,
+        )
 
 
 def verify_wheel(wheel_path: Path, expect_tag: str | None = None) -> str:
@@ -153,6 +183,7 @@ def main() -> int:
     wheel = _find_single_artifact(args.dist_dir, ".whl")
 
     verify_sdist(sdist)
+    verify_sdist_pytest(sdist)
     wheel_version = verify_wheel(wheel, expect_tag=args.expect_tag)
     smoke_test_wheel(wheel, wheel_version)
 

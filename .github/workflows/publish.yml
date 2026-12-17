@@ -2,8 +2,8 @@ name: Publish to PyPI
 
 # Triggered by pushing a `v*` tag. Builds and verifies the wheel/sdist in an isolated
 # read-only job (no shared cache), then promotes those exact bytes to PyPI via OIDC
-# trusted publishing and creates the GitHub Release. Manual `workflow_dispatch` runs
-# the build-and-verify rehearsal only without publishing.
+# trusted publishing in a checkout-free job and creates the GitHub Release. Manual
+# `workflow_dispatch` runs the build-and-verify rehearsal only without publishing.
 
 on:
   push:
@@ -11,26 +11,33 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: read
+# Deny all default permissions; grant each job only what it needs.
+permissions: {}
 
+# Serialize publication attempts for the same ref without cancelling or displacing
+# queued attempts.
 concurrency:
-  # Serialize publication per ref without cancelling an in-flight publish.
   group: publish-yml-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
+
+# Release workflows never restore or save GitHub Actions caches.
+cache-mode: none
 
 jobs:
   build-and-verify:
     name: Build and verify release artifacts
     runs-on: ubuntu-latest
+    # Provisional bound for uncached release build, lint, tests, and clean-venv smoke test.
+    timeout-minutes: 15
+    permissions:
+      contents: read
     env:
       # Scoped to build-and-verify because downstream publish jobs do not check out the repo.
       # uv.toml is the single source of truth for resolution settings (including exclude-newer).
       UV_CONFIG_FILE: ${{ github.workspace }}/uv.toml
-    permissions:
-      contents: read
-    # Provisional bound for uncached release build, lint, tests, and clean-venv smoke test.
-    timeout-minutes: 15
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,31 +51,42 @@ jobs:
           git fetch --no-tags origin master
           git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
 
-      - name: Install uv
+      - name: Install uv (official Astral action)
+        # Pinned to a full commit SHA (see note in ci.yml).
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.9"
+          version: "0.13.10"
+          # uv-x86_64-unknown-linux-gnu.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           require-checksums: true
-          # Release builds never restore or save shared caches.
           enable-cache: false
           python-version: "3.14"
 
       - name: Set up Python
         run: uv python install
 
-      - name: Install locked dependencies
+      - name: Install all dependencies
+        # --locked: install from uv.lock and fail if pyproject.toml made it stale.
         run: uv sync --locked --all-extras --all-groups
 
       - name: Run check-only lint
-        run: uv run python devtools/lint.py --check
+        run: uv run --locked python devtools/lint.py --check
 
       - name: Run tests
-        run: uv run pytest
+        run: uv run --locked pytest
+
+      - name: Install locked build backend
+        # Install only the locked `build` group so `--no-build-isolation` cannot
+        # silently drift from `[build-system].requires`.
+        run: uv sync --locked --only-group build
 
       - name: Build package
         run: |
           py="$(uv run --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')"
-          uv build --no-build-isolation --python "$py"
+          uv build --clear --no-build-isolation --offline --python "$py"
+          # uv creates dist/.gitignore; remove it so dist/ holds only distributions.
+          rm -f dist/.gitignore
+          sha256sum dist/*
 
       - name: Verify built artifacts
         env:
@@ -76,58 +94,102 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            uv run python devtools/verify_package.py --dist-dir dist --expect-tag "$GITHUB_REF_NAME"
+            uv run --locked python devtools/verify_package.py --dist-dir dist --expect-tag "$GITHUB_REF_NAME"
           else
-            uv run python devtools/verify_package.py --dist-dir dist
+            uv run --locked python devtools/verify_package.py --dist-dir dist
           fi
 
       - name: Upload verified artifacts
+        id: upload
+        # Pinned to a full commit SHA. Keep 7 days so a transient publish failure
+        # can be retried via "Re-run failed jobs" without rebuilding.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
-          path: dist/
+          path: dist/*
           if-no-files-found: error
+          retention-days: 7
 
   publish-pypi:
     name: Publish to PyPI
+    # Isolate the PyPI OIDC credential in a job with no repository checkout and
+    # no ordinary GitHub token scopes.
     needs: build-and-verify
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Deferred (tracked in strif-9ldk): uncomment `environment: pypi` once the
+    # `pypi` GitHub Environment is configured and bound on pypi.org Trusted
+    # Publisher settings for jlevy/strif so OIDC publishing does not fail with 403.
+    # environment: pypi
     permissions:
       id-token: write # Mandatory for OIDC (PyPI trusted publishing).
-      contents: read
-    timeout-minutes: 10
+    env:
+      # No checkout exists in this job, so ignore any ambient runner uv config.
+      UV_NO_CONFIG: "1"
     steps:
-      - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.13.9"
-          require-checksums: true
-          enable-cache: false
+      - name: Verify artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.build-and-verify.outputs.artifact-id }}
+        run: |
+          test -n "$ARTIFACT_ID" || { echo "Missing verified artifact-id"; exit 1; }
 
       - name: Download verified artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
-          path: dist/
+          artifact-ids: ${{ needs.build-and-verify.outputs.artifact-id }}
+          path: dist
+
+      - name: Verify downloaded distributions and record checksums
+        run: |
+          test "$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq 1
+          sha256sum dist/*
+
+      - name: Install uv (official Astral action)
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          # uv-x86_64-unknown-linux-gnu.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          require-checksums: true
+          enable-cache: false
 
       - name: Publish exact validated artifacts to PyPI
         run: uv publish --trusted-publishing always dist/*
+        # To publish with PEP 740 attestations today (until native `uv publish`
+        # attestation generation stabilizes), replace `uv publish` with this
+        # reviewed PyPA action pin:
+        # uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   github-release:
     name: Create GitHub Release
-    needs: publish-pypi
+    # Direct dependency on build-and-verify exposes its artifact-id output; publish-pypi
+    # ensures the release is created only after PyPI upload succeeds.
+    needs: [build-and-verify, publish-pypi]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     timeout-minutes: 10
     steps:
+      - name: Verify artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.build-and-verify.outputs.artifact-id }}
+        run: |
+          test -n "$ARTIFACT_ID" || { echo "Missing verified artifact-id"; exit 1; }
+
       - name: Download verified artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
-          path: dist/
+          artifact-ids: ${{ needs.build-and-verify.outputs.artifact-id }}
+          path: dist
+
+      - name: Verify downloaded distributions
+        run: |
+          test "$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq 1
+          sha256sum dist/*
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4

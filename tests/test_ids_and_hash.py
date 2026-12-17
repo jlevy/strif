@@ -1,8 +1,9 @@
 import hashlib
 import os
 import re
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+from typing import Self
 
 import pytest
 
@@ -116,8 +117,8 @@ def test_new_uid_and_timestamped_uid(monkeypatch: pytest.MonkeyPatch):
     # zero-microsecond boundary (datetime.now is a C builtin and cannot be patched directly).
     class ZeroMicrosecondDatetime(datetime):
         @classmethod
-        def now(cls, tz=None):  # pyright: ignore[reportMissingParameterType, reportUnknownParameterType]
-            return datetime(2026, 12, 14, 8, 5, 9, 0, tzinfo=tz or UTC)
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls(2026, 12, 14, 8, 5, 9, 0, tzinfo=tz or UTC)
 
     monkeypatch.setattr(strif_mod, "datetime", ZeroMicrosecondDatetime)
     assert re.fullmatch(r"20261214T080509Z-000000-[0-9a-z]+", new_timestamped_uid(bits=32))

@@ -390,14 +390,14 @@ build = [
     { name = "uv-dynamic-versioning", specifier = "==0.14.1" },
 ]
 dev = [
-    { name = "basedpyright", specifier = ">=1.39.9" },
+    { name = "basedpyright", specifier = ">=1.40.2" },
     { name = "codespell", specifier = ">=2.4.3" },
     { name = "funlog", specifier = ">=0.2.1" },
     { name = "packaging", specifier = ">=26.4" },
-    { name = "pytest", specifier = ">=9.1.1" },
+    { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-sugar", specifier = ">=1.1.1" },
     { name = "rich", specifier = ">=15.0.0" },
-    { name = "ruff", specifier = ">=0.16.1" },
+    { name = "ruff", specifier = ">=0.17.6" },
 ]
 
 [[package]]
