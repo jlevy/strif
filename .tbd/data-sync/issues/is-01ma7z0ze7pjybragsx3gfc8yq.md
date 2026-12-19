@@ -3,9 +3,9 @@ type: is
 id: is-01ma7z0ze7pjybragsx3gfc8yq
 title: "tbd#387: address review B (B1-B12) and apply strif v4.0.0 alignment edits"
 kind: task
-status: in_progress
+status: closed
 priority: 1
-version: 15
+version: 16
 delegate: claude-code@vm
 labels: []
 dependencies: []
@@ -27,6 +27,10 @@ child_order_hints:
 hold: null
 hold_until: null
 created_at: 2026-12-19T20:13:52.455Z
-updated_at: 2026-12-19T20:18:43.103Z
+updated_at: 2026-12-19T20:58:13.960Z
 started_at: 2026-12-19T20:18:43.103Z
+closed_at: 2026-12-19T20:58:13.960Z
+close_reason: "Review B (B1-B12) all fixed on tbd PR #387 at 0f30ad44 (commits b6457c2c, 0f30ad44); disposition reply https://github.com/jlevy/tbd/pull/387#issuecomment-7874581079; PR body updated; CI 11/11 green (run 50537338099). Open follow-up: strif-qpfi (copy lockfile.ts gap into tbd tracker, extend tbd-7253)."
+resolution: null
+duplicate_of: null
 ---

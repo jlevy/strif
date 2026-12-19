@@ -3,9 +3,9 @@ type: is
 id: is-01ma7n4qtz42xjrabrbn8rsga1
 title: "tbd#387: add strif.mkdir_lock to the Python guidelines and fix stale lock cross-references in four other files"
 kind: task
-status: in_progress
+status: closed
 priority: 2
-version: 2
+version: 3
 delegate: claude-code@vm
 labels: []
 dependencies: []
@@ -13,8 +13,12 @@ parent_id: is-01ma7khq0tdbjxzvc5r39pn4vm
 hold: null
 hold_until: null
 created_at: 2026-12-19T17:21:09.982Z
-updated_at: 2026-12-19T20:18:45.839Z
+updated_at: 2026-12-19T20:58:12.223Z
 started_at: 2026-12-19T20:18:45.838Z
+closed_at: 2026-12-19T20:58:12.223Z
+close_reason: "Applied on jlevy/tbd PR #387 in b6457c2c (guideline, Python guidelines, cross-references) and 0f30ad44 (research brief): cites strif 4.0.0 or later and the mkdir_lock/v1.0 spec; CI 11/11 green at 0f30ad44 (Actions run 50537338099)."
+resolution: null
+duplicate_of: null
 ---
 Target: jlevy/tbd PR #387, secondary files. Apply with the guideline update, after strif v4.0.0 ships.
 
