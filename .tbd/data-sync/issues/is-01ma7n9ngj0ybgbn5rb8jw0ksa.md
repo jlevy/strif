@@ -5,12 +5,12 @@ title: "metaproc: follow-up PR adopting strif>=4.0.0, replacing io/mkdir_lock.py
 kind: task
 status: open
 priority: 1
-version: 2
+version: 3
 labels: []
 dependencies: []
 parent_id: is-01ma7khpac69b9eewd6he1rek7
 created_at: 2026-12-19T17:23:51.442Z
-updated_at: 2026-12-19T17:26:23.640Z
+updated_at: 2026-12-19T19:27:40.230Z
 ---
 Follow-up PR on jlevy/metaproc (its bead: mp-mkdt), opened after Stack #139 merges and strif v4.0.0 is on PyPI. Do not fold it into the stack.
 
@@ -29,3 +29,7 @@ Change list:
 Net effect: about 4,800 lines leave metaproc.
 
 Cost per uncontended `with mkdir_lock` cycle, measured on local ext4 (median): main 0.09 ms, #138 0.60 ms, strif 1.03 ms in an empty parent directory. With 10,000 sibling entries in the parent: main 0.08 ms, #138 9.6 ms, strif 0.93 ms. So in metaproc's small lock directories strif is somewhat slower than #138's copy, and it does not grow with directory size. Syscalls per cycle (strace): about 120 for strif, 123 for #138, 4 on main; on NFS or Filestore each metadata call is a round trip.
+
+## Notes
+
+User decision 2026-12-19 (verbatim): 'yes all jlevy packages are exempt as they are first party'. Depend on strif==4.0.0rc1 end to end first (prerelease allowed for strif), via a package-scoped uv.toml [exclude-newer-package] strif entry plus an 'Audited First-Party Exceptions' entry in SUPPLY-CHAIN-SECURITY.md, following the existing softschema/frontmatter-format pattern; then move to strif>=4.0.0 after the final tag.

@@ -5,15 +5,43 @@ title: "PR #17 (fix): final senior/correctness/security review round 7 (reviews 
 kind: task
 status: in_progress
 priority: 1
-version: 3
+version: 29
 delegate: claude-code@vm
 labels: []
 dependencies:
   - type: blocks
     target: is-01ma7khqqsgy2w49bz88jq44zn
+  - type: blocks
+    target: is-01ma7wa3z8c3m30asnz7kmsgpd
+child_order_hints:
+  - is-01ma7wajmn57cfdt1xx69ywv1a
+  - is-01ma7wakbr1yh8jvmatqdz3mgp
+  - is-01ma7wam4sjavswpnn5p6jc3p8
+  - is-01ma7wamw3qre213txmc4yahj8
+  - is-01ma7wanm1w63qwj66kv3st7y0
+  - is-01ma7wapcz071fyf28mjwb84gz
+  - is-01ma7waq4y0yj6rzm6bwk2t6wz
+  - is-01ma7waqweyhn60620b5qcy285
+  - is-01ma7warmh85jgzr5ds9049vqm
+  - is-01ma7wasd4kab5vw9vbnv05dy2
+  - is-01ma7watdgcd3bccp56t9dayd3
+  - is-01ma7wav4kgvr383976yv53eg4
+  - is-01ma7wavvt7krb66vs6erg5tfr
+  - is-01ma7wawm66zes4r9m1v4prrj8
+  - is-01ma7waxbnba52rykx9bc2qkd7
+  - is-01ma7way48c56kh7mea9av7w9m
+  - is-01ma7wayw4dzkng59sradmtn26
+  - is-01ma7wazkxj8qgmxe7wqmz2pk3
+  - is-01ma7wb0ahsrff9wft2r8bnyqp
+  - is-01ma7wb11q23pcjh6b4919m6yw
+  - is-01ma7wb1smghf25c7j1z6hk61r
+  - is-01ma7wb2grcg9f694ttyd29twj
+  - is-01ma7wb37x54x16shn1rsf7ztb
+  - is-01ma7wb3zcnnpd11jrw7a2d5g8
+  - is-01ma7wb4q9q4v09m76ctq61x64
 hold: null
 hold_until: null
 created_at: 2026-12-19T16:51:02.464Z
-updated_at: 2026-12-19T16:53:18.713Z
+updated_at: 2026-12-19T19:26:59.817Z
 started_at: 2026-12-19T16:51:05.332Z
 ---
