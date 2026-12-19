@@ -570,7 +570,7 @@ With `strif`, humans and coding agents get vetted, zero-dependency implementatio
 can adopt in one import instead of re-implementing and debugging those edge cases in every
 project. Because the whole library is \~5,000 lines of pure standard-library Python across
 6 modules with zero runtime dependencies, a developer or agent can audit the relevant
-module in minutes—or copy a standalone file like `mkdir_lock.py` directly if they prefer
+module in minutes—or copy a standalone file like `dir_lock.py` directly if they prefer
 not to add a dependency.
 
 ### Are there other libraries that offer these utilities?

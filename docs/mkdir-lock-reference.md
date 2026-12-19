@@ -1,7 +1,7 @@
 # Cross-Platform File Locking and Filesystem Concurrency
 
 This document is the design rationale and wire-format specification backing
-[`strif.mkdir_lock`](../src/strif/mkdir_lock.py). It is organized into two parts:
+[`strif.dir_lock`](../src/strif/dir_lock.py). It is organized into two parts:
 
 - **Part 1: Rationale**—primary-source evidence on why `flock`-free filesystem locks
   are often preferable, how `strif.mkdir_lock` compares with Git’s lockfiles, how to
@@ -321,7 +321,7 @@ Claims in this document fall into two explicit evidence categories:
 - **Live-executed in CI and local test runs:** Linux (ext4, Python 3.11–3.15), macOS
   (APFS, Python 3.11 and 3.14, including `clang` ABI verification of
   `struct proc_bsdinfo` size and field offsets), and Windows (NTFS, Python 3.11 and
-  3.14). The [`tests/test_mkdir_lock.py`](../tests/test_mkdir_lock.py) suite exercises
+  3.14). The [`tests/test_dir_lock.py`](../tests/test_dir_lock.py) suite exercises
   single-file AST stdlib-only enforcement, lazy-`ctypes` import isolation, multi-thread
   and multi-process non-atomic counter oracles, live host liveness, ephemeral
   `.<name>.locktmp/` cleanup and symlink refusal, `mkdir_lock/v1.1` minor compatibility
@@ -649,7 +649,7 @@ whose `MkdirLock` handle stays bound to `(token, dev, ino)`.
 
 ### 6. Pure-Stdlib 3-OS Scoped Process Liveness
 
-Internal liveness helpers in `strif.mkdir_lock` return `True` (alive), `False` (strictly
+Internal liveness helpers in `strif.dir_lock` return `True` (alive), `False` (strictly
 proven dead/recycled), or `None` (unknown — fail closed) using only the Python standard
 library with **lazy `ctypes` loading** (so `import strif` and core acquire/release work
 even on minimal Python builds without `_ctypes`):

@@ -26,20 +26,20 @@ import strif
 from strif import (
     DEFAULT_LOCK_POLL_INTERVAL_S,
     DEFAULT_LOCK_TIMEOUT_S,
+    LOCK_FORMAT_VERSION,
     LOCK_INFO_FILE_NAME,
+    LOCK_QUARANTINE_RETENTION_S,
     LockTimeoutError,
     MkdirLock,
     acquire_mkdir_lock,
     mkdir_lock,
     release_mkdir_lock,
 )
-from strif.mkdir_lock import (
-    LOCK_FORMAT_VERSION,
-    LOCK_QUARANTINE_RETENTION_S,
+from strif.dir_lock import (
     _LockInspection,  # pyright: ignore[reportPrivateUsage]
 )
 
-ml: Any = importlib.import_module("strif.mkdir_lock")
+ml: Any = importlib.import_module("strif.dir_lock")
 
 
 def _locktmp(lock_path: Path) -> Path:
@@ -105,8 +105,8 @@ def _subproc_env() -> dict[str, str]:
     return env
 
 
-def test_mkdir_lock_is_zero_dependency_stdlib_only() -> None:
-    """mkdir_lock.py is self-contained, imports only Python stdlib, and has no _liveness.py."""
+def test_dir_lock_is_zero_dependency_stdlib_only() -> None:
+    """dir_lock.py is self-contained, imports only Python stdlib, and has no _liveness.py."""
     assert strif.__file__ is not None
     assert not (Path(strif.__file__).parent / "_liveness.py").exists()
     assert ml.__file__ is not None
@@ -136,27 +136,29 @@ def test_mkdir_lock_is_zero_dependency_stdlib_only() -> None:
     top_level_exports = (
         "DEFAULT_LOCK_TIMEOUT_S",
         "DEFAULT_LOCK_POLL_INTERVAL_S",
+        "LOCK_QUARANTINE_RETENTION_S",
         "LOCK_INFO_FILE_NAME",
+        "LOCK_FORMAT_VERSION",
         "LockTimeoutError",
         "MkdirLock",
         "acquire_mkdir_lock",
         "release_mkdir_lock",
         "mkdir_lock",
     )
+    assert set(ml.__all__) == set(top_level_exports)
     for name in top_level_exports:
-        assert name in ml.__all__
         assert name in strif.__all__
         assert hasattr(strif, name)
         assert getattr(strif, name) is getattr(ml, name)
 
-    # LOCK_QUARANTINE_RETENTION_S and LOCK_FORMAT_VERSION live on strif.mkdir_lock,
-    # keeping top-level strif.__all__ focused on the 8 public symbols.
-    assert "LOCK_QUARANTINE_RETENTION_S" in ml.__all__
-    assert "LOCK_QUARANTINE_RETENTION_S" not in strif.__all__
-    assert "LOCK_FORMAT_VERSION" in ml.__all__
-    assert "LOCK_FORMAT_VERSION" not in strif.__all__
+    # The submodule name differs from every export, so `import strif.dir_lock` binds the
+    # module and `strif.mkdir_lock` is unambiguously the context manager function.
+    import strif.dir_lock as dir_lock_module
+
+    assert dir_lock_module is ml
+    assert callable(strif.mkdir_lock)
+    assert strif.mkdir_lock is ml.mkdir_lock
     assert LOCK_FORMAT_VERSION == "mkdir_lock/v1.0"
-    assert not hasattr(strif, "local_file_lock")
 
     assert DEFAULT_LOCK_TIMEOUT_S > 0
     assert DEFAULT_LOCK_POLL_INTERVAL_S > 0
@@ -4187,7 +4189,7 @@ def test_g2_mkdir_lock_context_propagates_release_oserror_and_preserves_body_exc
     enospc_once[0] = False
     monkeypatch.setattr("os.open", fail_guard_enospc)
     with (
-        caplog.at_level(logging.WARNING, logger="strif.mkdir_lock"),
+        caplog.at_level(logging.WARNING, logger="strif.dir_lock"),
         pytest.raises(RuntimeError, match="boom"),
         mkdir_lock(lock_path, timeout=0.5),
     ):
