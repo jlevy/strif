@@ -3,15 +3,19 @@ type: is
 id: is-01ma82pjm0201sermffvx0cphp
 title: "PR #17 I7: Windows boot id is the difference of two clocks; a clock correction splits one boot"
 kind: bug
-status: open
+status: closed
 priority: 3
-version: 2
+version: 3
 labels:
   - mkdir-lock-followup
 dependencies: []
 parent_id: is-01ma7kdjp1623e7sb7chjvgc7e
 created_at: 2026-12-19T21:18:05.951Z
-updated_at: 2026-12-19T21:18:33.451Z
+updated_at: 2026-12-19T22:47:26.760Z
+closed_at: 2026-12-19T22:47:26.760Z
+close_reason: "Settled by the required owner.machine_id (keyed HMAC-SHA256 of Windows MachineGuid / machine-id / macOS hardware UUID) from PR #17 L1 (9714026, 8bf7fea, 9d196a0). Windows no longer compares the inexact boot:<seconds> estimate: a non-null, equal machine_id scopes the (pid, create_time) probe, so clock steps no longer split a boot and same-named machines with different machine ids no longer match. Dispositions: https://github.com/jlevy/strif/pull/17#issuecomment-7876100837"
+resolution: null
+duplicate_of: null
 ---
 Review I (correctness, round 7) finding I7: https://github.com/jlevy/strif/pull/17#pullrequestreview-6426241186
 
