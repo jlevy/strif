@@ -108,11 +108,13 @@ Follow this checklist for each new release.
      `sha256sum dist/*`, validates the built artifacts with
      `devtools/verify_package.py`, and uploads `dist/` for 7 days.
    - **`publish-pypi`** (`id-token: write`, checkout-free with `UV_NO_CONFIG=1`):
-     downloads the exact artifact by `artifact-id`, logs `sha256sum dist/*`, and
-     promotes those verified bytes to PyPI via OIDC Trusted Publishing.
-   - **`github-release`** (`contents: write`): downloads the same `artifact-id` and
-     creates the GitHub Release attaching the verified wheel and sdist with
-     auto-generated release notes.
+     downloads the exact artifact by `artifact-id`, verifies the wheel and sdist counts,
+     logs `sha256sum dist/*`, and promotes those verified bytes to PyPI via OIDC
+     Trusted Publishing.
+   - **`github-release`** (`contents: write`, `needs: [build-and-verify, publish-pypi]`):
+     downloads the same `artifact-id`, verifies the wheel and sdist counts, and creates
+     the GitHub Release attaching the verified wheel and sdist with auto-generated
+     release notes.
 
 7. **Watch the workflow:**
 

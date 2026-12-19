@@ -1,7 +1,7 @@
 # strif
 
-Strif is a compact (\~5,000 lines across 6 modules) library of \~50 string, file, and
-concurrency utilities for modern Python (3.11+). It has **zero dependencies**.
+Strif is a small (\~5,000 loc) library of \~50 string, file, and concurrency utilities
+for modern Python (3.11+). It has **zero dependencies**.
 
 It is simply a few functions and tricks that have repeatedly shown value in various
 projects. The goal is not to give a comprehensive suite of utilities but simply to
@@ -9,21 +9,23 @@ complement the standard libraries and fill in a few gaps.
 
 > [!TIP]
 >
-> If you are using `strif`, you might also want to check out
-> [prettyfmt](https://github.com/jlevy/prettyfmt), another small library built on `strif`
-> for human-readable formatting of objects, sizes, durations, and dates.
+> If you’re using strif, you might also want to check out
+> [prettyfmt](https://github.com/jlevy/prettyfmt), another small library built on strif
+> that has some extra functions for pretty, human-readable outputs for objects, sizes,
+> times and dates, etc.
 
 > [!TIP]
 >
-> Given the rise of supply-chain attacks on Python packages, `strif` has **ZERO runtime
-> dependencies**. You can read or have an agent audit the entire codebase in minutes.
+> Given the rapid rise of supply-chain attacks on Python packages, it’s worth noting this
+> repository has **ZERO dependencies**. You can even have your agent review its security
+> before you use it.
 
 ## Why Use strif (Especially with Coding Agents)
 
-Strif is a simple way to get better Python out of coding agents. It is small enough that
-once you tell an agent to use it, it adopts it consistently—enforcing good habits like
-atomic file writes, sortable timestamped IDs, and stable hashing instead of reinventing
-them incorrectly each time:
+Strif is a simple way to get better Python out of coding agents. It’s small enough that
+once you tell an agent to use it, it adopts it consistently—so you can enforce good habits
+like atomic file writes, sortable timestamped IDs, and stable hashing instead of hoping
+the agent reinvents them correctly each time. A prompt as simple as this is usually enough:
 
 > Run `uv add strif` and review its docs, then always use it for atomic file writes,
 > timestamps and IDs, and similar best practices from now on.
@@ -65,14 +67,16 @@ The whole library (all zero-dependency):
   See `abbrev_str()`, `abbrev_list()`, `single_line()`, `is_quotable()`,
   `quote_if_needed()`, `is_truthy()`.
 
-All functions are small and self-contained, so see the docstrings or source for full
-details.
+That’s all! They are all quite simple and small, so see the pydoc strings or code for
+full docs.
 
 ## Installation
 
 ```sh
-# Use uv (recommended)
+# Use uv
 uv add strif
+# Or poetry
+poetry add strif
 # Or pip
 pip install strif
 ```
@@ -125,12 +129,14 @@ pip install strif
 > [!TIP]
 >
 > These functions use [base 36](https://en.wikipedia.org/wiki/Base36). If you need a
-> readable, concise identifier, API key format, or hash format, consider base 36:
+> readable, concise identifier, API key format, or hash format, consider base 36. In my
+> humble opinion, base 36 IDs are underrated and should be used more often:
 >
-> - Base 36 is briefer than hex and avoids non-alphanumeric characters.
-> - Base 36 is case insensitive, making it safe for filenames on case-insensitive
->   filesystems (such as macOS and Windows).
-> - Base 36 is easier to read aloud or type manually than base 64.
+> - Base 36 is briefer than hex and yet avoids ugly non-alphanumeric characters.
+> - Base 36 is case insensitive. If you use identifiers for filenames, you definitely
+>   should prefer case-insensitive identifiers because of case-insensitive filesystems
+>   (like macOS and Windows).
+> - Base 36 is easier to read aloud over the phone for an auth code or to type manually.
 > - Base 36 is only `log(64)/log(36) - 1 ≈ 16%` longer than base 64.
 
 - **`new_uid(bits: int = 64) -> str`**
@@ -186,9 +192,11 @@ pip install strif
 
 > [!TIP]
 >
-> When creating or replacing a file in one operation, write to a temporary file in the
-> destination directory and atomically rename it into place once complete. That way,
-> interruptions or failures never leave partial or corrupt output at the final path.
+> It’s generally good practice when creating files to write to a file with a temporary
+> name in the same directory (so it’s on the same filesystem), and atomically rename it to
+> its final location once the file is complete. This way, you never leave partial,
+> incorrect versions of files at the final path due to interruptions or failures (at
+> worst, a leftover temporary file).
 
 - **`atomic_output_file(dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, tmp_suffix: str = '.partial', force: bool = False)`**
 
@@ -280,7 +288,8 @@ pip install strif
 - **Crash durability:** Atomic rename provides atomic visibility to other processes, not
   `fsync` durability across power loss.
 
-Example usage:
+For example, it is generally a good idea to wrap an `open()` call with
+`atomic_output_file()`:
 
 ```python
 from strif import atomic_output_file
@@ -290,7 +299,7 @@ with atomic_output_file("some-dir/my-final-output.txt", make_parents=True) as te
         f.write("some contents")
 ```
 
-Or, for the common whole-value case:
+Or, for the common whole-value case, just:
 
 ```python
 from strif import atomic_write_text
@@ -298,7 +307,8 @@ from strif import atomic_write_text
 atomic_write_text("some-dir/my-final-output.txt", "some contents", make_parents=True)
 ```
 
-And in place of `shutil.copyfile`:
+And this can (and in most cases should) be used in place of `shutil.copyfile` when you
+want to replace the destination atomically:
 
 ```python
 from pathlib import Path
@@ -311,11 +321,18 @@ dest_path = Path("some-dir/copied-output.txt")
 copyfile_atomic(source_path, dest_path, make_parents=True)
 ```
 
-If an exception occurs during writing, the partial output remains at a sibling temporary
-path in the same directory (with a name like `some-dir/my-final-output.txtXXXXX.partial`),
-while the final destination remains intact.
+Note that unlike `shutil.copyfile`, which writes into an existing destination file,
+`copyfile_atomic()` replaces it with a new file. So the copy takes the source’s mode
+(masked by the umask), a symlink at the destination is replaced rather than followed, and
+other hard links to the old file keep the old contents. If you rely on the destination’s
+existing mode, inode, or link target, account for that difference.
 
-With parent creation and timestamped backups:
+Now if there is some issue during write, the output will instead be at a temporary
+location in the same directory (with a name like
+`some-dir/my-final-output.txtXXXXX.partial`). This ensures integrity of the file
+appearing in the final location.
+
+There are also some handy additional options:
 
 ```python
 from strif import atomic_output_file
@@ -329,9 +346,16 @@ with atomic_output_file(
         f.write("some contents")
 ```
 
-## Temporary Files and Directories
+This creates parent folders as needed (a major convenience). And if you would have
+clobbered a previous output, it keeps a backup with a (fixed or uniquely timestamped)
+suffix.
 
-Context managers for auto-deleting temporary files or directories on normal exit:
+Used judiciously, these options can save boilerplate coding and avoid debugging ugly
+corner-case failures with zero-length or truncated files.
+
+## Syntax Sugar for Temporary Files
+
+Syntax sugar for auto-deleting temporary files or directories using `with`:
 
 ```python
 import os
@@ -340,23 +364,27 @@ import tempfile
 from strif import temp_output_dir, temp_output_file
 
 with temp_output_file("my-scratch.") as (fd, path):
-    # fd is always closed on exit; the file is removed on normal termination.
+    # Do a bunch of stuff with the opened file descriptor or path, knowing
+    # fd is always closed and the file is removed assuming successful termination.
     os.write(fd, b"data")
 
 with temp_output_dir("work-dir.", dir=tempfile.gettempdir()) as work_dir:
-    # Create files inside work_dir; the directory is removed on normal termination.
+    # Create some files in the now-existing path work_dir, and it will be
+    # deleted afterwards.
     (work_dir / "item").write_text("data")
 ```
 
-By default (`always_clean=False`), temporary files and directories are retained on error
-for debugging (while `temp_output_file()` still closes `fd`). Pass `always_clean=True` to
-remove them unconditionally. `temp_output_file()` owns `fd` and closes it on exit. On
-POSIX, it holds an internal duplicate file descriptor until context exit to verify
-open-file-description identity (so closing `fd` early and reopening even the same path
-will not close the new handle); because that duplicate stays open until exit, each context
-uses two descriptors and closing `fd` inside the block does not release `flock` locks or
-unlinked disk space until exit. On Windows, it guards against different-file FD reuse via
-`samestat`. Use `path` or `os.dup(fd)` if you need an independently owned descriptor.
+Note these don’t delete files in case of error, which is usually what you want. Add
+`always_clean=True` if you want the temporary file or directory to be removed no matter
+what.
+
+`temp_output_file()` owns `fd` and closes it on exit (even on error). On POSIX, it holds
+an internal duplicate file descriptor until context exit to verify open-file-description
+identity (so closing `fd` early and reopening even the same path will not close the new
+handle); because that duplicate stays open until exit, each context uses two descriptors
+and closing `fd` inside the block does not release `flock` locks or unlinked disk space
+until exit. On Windows, it guards against different-file FD reuse via `samestat`. Use
+`path` or `os.dup(fd)` if you need an independently owned descriptor.
 
 ## File Locking (`mkdir_lock`)
 
@@ -466,11 +494,17 @@ finally:
 ## Atomic Vars
 
 `AtomicVar` is a simple zero-dependency thread-safe variable that works for any type. It
-pairs a value with a reentrant lock (`threading.RLock`) to make thread-safe access less
-error prone.
+simply combines a value with a reentrant lock (`threading.RLock`) to make thread-safe use
+of the variable less error prone.
 
-Other stdlib options include `threading.Event` (for shared booleans), `queue.Queue` (for
+Often the standard “Pythonic” approach is to use locks directly, but for some common use
+cases, `AtomicVar` may be simpler and more readable. Works on any type, including lists
+and dicts.
+
+Other options include `threading.Event` (for shared booleans), `queue.Queue` (for
 producer-consumer queues), and `multiprocessing.Value` (for process-safe primitives).
+
+Examples:
 
 ```python
 from strif import AtomicVar
@@ -492,11 +526,12 @@ my_list = AtomicVar([1, 2, 3])
 my_list_copy = my_list.copy()  # In any thread.
 my_list_deepcopy = my_list.deepcopy()  # In any thread.
 
-# For mutable types, the `updates()` context manager locks in-place mutations:
+# For mutable types, the `updates()` context manager gives a simple way to
+# lock on updates:
 with my_list.updates() as value:
     value.append(5)
 
-# Or via a function:
+# Or if you prefer, via a function:
 my_list.update(lambda x: x.append(4))  # In any thread.
 
 
@@ -504,14 +539,15 @@ def load_items() -> list[str]:
     return ["a", "b"]
 
 
-# Encapsulate locked one-time initialization:
+# You can also use the var's lock directly. In particular, this encapsulates
+# locked one-time initialization:
 lazy_var: AtomicVar[list[str] | None] = AtomicVar(None)
 with lazy_var.lock:
-    if not lazy_var:
+    if lazy_var.value is None:
         lazy_var.set(load_items())
 ```
 
-## Validated String Templates
+## Simple String Template
 
 `StringTemplate` validates a template string at construction time so it allows only
 explicitly listed plain field names (rejecting positional fields and attribute/index
@@ -559,48 +595,41 @@ See the full migration details and pre-`3.2.0` cache-key compatibility helper in
 
 ### Why bother, if it’s so small?
 
-Small utilities are where subtle bugs hide—and where both humans and coding agents spend
-hours re-solving the same problems. Writing atomic file replacement with cross-platform
-cleanup, case-insensitive sortable IDs, safe backup rotation, or cross-platform file
-locking from scratch repeatedly hits the same edge cases: partial writes on crash,
-Windows rename and permission races, symlink traps, `flock` silently degrading to
-host-local on NFS, or `fcntl` dropping locks across threads.
-
-With `strif`, humans and coding agents get vetted, zero-dependency implementations they
-can adopt in one import instead of re-implementing and debugging those edge cases in every
-project. Because the whole library is \~5,000 lines of pure standard-library Python across
-6 modules with zero runtime dependencies, a developer or agent can audit the relevant
-module in minutes—or copy a standalone file like `dir_lock.py` directly if they prefer
-not to add a dependency.
+Because it saves time, saves you stupid bugs and clumsy repetition, and has zero (yes
+zero) dependencies.
 
 ### Are there other libraries that offer these utilities?
 
-Yes, for parts of the library:
+A few yes. Some support has improved in Python 3; for example `textwrap.shorten()` can be
+used instead of `abbrev_str()` (that said, strif also offers `abbrev_list()`).
 
-- **Standard library:** `textwrap.shorten()` covers word-aware truncation (though `strif`
-  also offers `abbrev_list()` and `single_line()`), and `tempfile` and `hashlib` provide
-  the underlying primitives `strif` wraps ergonomically.
-- **General utility suites:** [boltons](https://github.com/mahmoud/boltons) covers a much
-  broader set of utilities; `strif` is intentionally much smaller and focused on everyday
-  strings, IDs, hashing, atomic files, and file locking.
-- **Atomic writes:** [atomicwrites](https://github.com/untitaker/python-atomicwrites) is
-  similar to `atomic_output_file()` but is no longer maintained.
-- **File locking:** Libraries like `filelock` and `portalocker` wrap OS advisory locks
-  (`flock`/`fcntl`/`LockFileEx`), which carry NFS/FUSE silent host-local fallbacks,
-  `lockd` wedge risks, and thread/unlink traps. `strif.mkdir_lock` provides a
-  `flock`-free, pure-stdlib filesystem mutex instead (see
-  [docs/mkdir-lock-reference.md](docs/mkdir-lock-reference.md)).
+[boltons](https://github.com/mahmoud/boltons) is a much larger library of general
+utilities. strif is intended to be much smaller. The
+[atomicwrites](https://github.com/untitaker/python-atomicwrites) library is similar to
+`atomic_output_file()` but is no longer maintained. For some others like the base36 tools
+I haven’t seen equivalents elsewhere.
 
-### Is it tested and mature?
+For file locking, [filelock](https://github.com/tox-dev/filelock) and
+[portalocker](https://github.com/wolph/portalocker) wrap OS advisory locks
+(`flock`/`fcntl`/`LockFileEx`), which can silently degrade to host-local locks on NFS and
+FUSE mounts. `mkdir_lock()` is a `flock`-free alternative; see the
+[lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md)
+for the comparison.
 
-The core string, hashing, ID, and atomic-write utilities have been used in production for
-years; `move_file()` and backup rotation were hardened in `v3.2.0`, and `mkdir_lock()`
-adds cross-platform filesystem locking with the `mkdir_lock/v1.0` format and protocol
-specification. All 50 public exports are covered by a cross-platform test suite including
-multi-process stress tests, fault injection, and isolated README example execution. CI
-runs linting, type checking (BasedPyright, Ruff, codespell), and packaged sdist and wheel
-verification on Linux, and runs the test suite across Linux (Python 3.11–3.15), macOS, and
-Windows.
+If you don’t want the dependency on strif, also feel free to just copy the bit you want!
+They’re short.
+
+### Is it mature?
+
+I’ve used many of these functions in production situations for years. All 52 public
+exports are covered by a cross-platform test suite (Linux Python 3.11–3.15, macOS, and
+Windows) including failure-injection and concurrency tests, with the hardened
+`move_file()` and backup-rotation paths updated in `v3.2.0`. And they’re still small
+enough you can inspect them yourself.
+
+`mkdir_lock()` is new in `v4.0.0` (first published as `v4.0.0rc1`). Its test suite runs
+multi-process stress and fault-injection tests on Linux, macOS, and Windows, but it has
+not yet been run against live NFS or SMB mounts.
 
 * * *
 
