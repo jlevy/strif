@@ -3,9 +3,9 @@ type: is
 id: is-01m9tvv45xxs6z0y8f8rays90d
 title: "strif v3.2: engineering review, tooling refresh, core fixes, and test overhaul"
 kind: epic
-status: open
+status: closed
 priority: 1
-version: 27
+version: 28
 labels: []
 dependencies: []
 child_order_hints:
@@ -33,6 +33,11 @@ child_order_hints:
   - is-01m9wm09as1ctrsyynxdx8dr8t
   - is-01m9xx8pesa4njy04ygj9x5y9w
   - is-01m9xx952x61e9f3twkq65jcch
+review: null
 created_at: 2026-12-14T18:08:07.357Z
-updated_at: 2026-12-15T22:30:58.908Z
+updated_at: 2026-12-19T16:28:54.268Z
+closed_at: 2026-12-19T16:28:54.268Z
+close_reason: "Completed strif v3.2.0 release, simple-modern-uv v0.6.0 PR #19, upstream issue jlevy/simple-modern-uv#41, and prettyfmt v0.5.0 release"
+resolution: null
+duplicate_of: null
 ---
