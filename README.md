@@ -42,9 +42,10 @@ The whole library (all zero-dependency):
   handling. See `temp_output_file()`, `temp_output_dir()`.
 
 - **Cross-platform file locking (`mkdir_lock`)**: a `flock`-free advisory directory mutex
-  that works consistently across Linux, macOS, Windows, NFSv3/v4, and SMB without kernel
+  for Linux, macOS, and Windows, designed for NFSv3/v4 and SMB mounts too, without kernel
   `lockd` wedges or thread-scoped `fcntl` traps. See `mkdir_lock()`,
-  `acquire_mkdir_lock()`, `release_mkdir_lock()`, `MkdirLock`, `LockTimeoutError`.
+  `acquire_mkdir_lock()`, `release_mkdir_lock()`, `MkdirLock`, `LockTimeoutError`,
+  `LockLostError`.
 
 - **Random and timestamped IDs** in **base 36** (concise, case-insensitive,
   filename-safe), including UTC ISO-timestamped IDs that sort by creation time.
@@ -388,38 +389,46 @@ until exit. On Windows, it guards against different-file FD reuse via `samestat`
 
 ## File Locking (`mkdir_lock`)
 
-Cross-platform, NFS- and SMB-safe advisory directory mutex using atomic staged directory
-rename:
+An advisory directory mutex built on one atomic directory rename, for local filesystems on
+Linux, macOS, and Windows, and designed for NFSv3/v4 and SMB mounts (see the verification
+boundary below):
 
-- **`mkdir_lock(lock_path, *, timeout=30.0, poll_interval=0.05, reclaim_dead=True)`**
+- **`mkdir_lock(lock_path, *, timeout=30.0, poll_interval=0.05, reclaim_dead=True,
+  make_parents=False)`**
 
-  Context manager holding an exclusive directory lock at `lock_path` (auto-creating
-  missing parent directories, unlike `atomic_output_file()` which defaults to
-  `make_parents=False`). Implements the `strif` Directory Lock Format and Protocol
-  Specification (`mkdir_lock/v1.0`): stages `lock_info.json` inside an ephemeral
-  `.<name>.locktmp/` directory using UTC-timestamped base36 IDs and publishes it to
-  `lock_path` in one atomic `os.rename()` syscall, removing `.<name>.locktmp/` whenever
-  empty. With `reclaim_dead=True` (default), holders strictly proven dead on the local
-  `(host, boot_id, pidns, pid, start_ticks/create_time)` scope are quarantined atomically
-  into non-empty `stale-<token>` tombstones protected by `guard-<id>` hazard pointers;
-  live local holders, remote holders, and records with missing or mismatched scope are
-  never evicted by age. Pass `reclaim_dead=False` for Git-style operator-only fail-closed
-  mode. On normal exit from the `with` block, `OSError` during release propagates so a
-  stranded lock is never hidden; if the body itself raised an exception, that exception
-  is preserved and the secondary release failure is logged as a warning.
+  Context manager that holds an exclusive lock at `lock_path` and yields its `MkdirLock`.
+  The parent directory must exist unless `make_parents=True`, as with
+  `atomic_output_file()`. It implements the `strif` Directory Lock Format and Protocol
+  (`mkdir_lock/v1.0`): it stages `lock_info.json` inside an ephemeral `.<name>.locktmp/`
+  directory, publishes it to `lock_path` in one atomic `os.rename()`, and removes
+  `.<name>.locktmp/` whenever it is empty. With `reclaim_dead=True` (the default), a
+  holder proven dead on the same host, boot, and PID namespace is reclaimed; live,
+  remote, and ambiguous holders are never evicted by age. Pass `reclaim_dead=False` for
+  Git-style operator-only mode. On a normal exit from the block, a release `OSError`
+  propagates so a stranded lock is never hidden, and a lock that was no longer held
+  raises `LockLostError`, because the critical section may not have been exclusive. If
+  the body raised, its exception propagates and either condition is logged as a
+  warning.
 
-- **`acquire_mkdir_lock(...) -> MkdirLock`** and **`release_mkdir_lock(lock_path, ...)`**
+- **`acquire_mkdir_lock(...) -> MkdirLock`** and **`release_mkdir_lock(lock_path, *,
+  token)`**
 
-  Split acquire/release API returning a token- and inode-bound `MkdirLock` handle whose
-  `.release()` safely releases only its own acquisition—use this API when you need to
-  retry a failed unlock without risking releasing a successor. Raises `LockTimeoutError`
-  if the lock cannot be acquired within `timeout`, and `NotADirectoryError` immediately if
-  `lock_path` is a symlink, NTFS junction/reparse point, or regular file.
+  The split API. `MkdirLock.release()` releases only its own acquisition (bound to its
+  token and inode), returns `False` if the lock was no longer held, and can be retried
+  after a transient `OSError` without risking a successor’s lock.
+  `release_mkdir_lock()` requires the holder’s token; it is the operator path for a lock
+  whose holder is gone. Acquisition raises `LockTimeoutError` (with `.lock_path` and
+  `.holder_token`) if the lock stays held past `timeout`, and `NotADirectoryError` at
+  once if `lock_path` is a symlink, NTFS junction or reparse point, or regular file.
+
+- **Constants**: `DEFAULT_LOCK_TIMEOUT_S`, `DEFAULT_LOCK_POLL_INTERVAL_S`,
+  `LOCK_INFO_FILE_NAME`, `LOCK_FORMAT_VERSION` (`"mkdir_lock/v1.0"`), and
+  `LOCK_QUARANTINE_RETENTION_S`.
 
 ### Why `mkdir_lock` (and Why Not `flock`)?
 
-`mkdir_lock` is a `flock`-free alternative to `flock` that is often preferable even for
-“local” scripts, which routinely run on NFS home directories, cloud filestores (AWS EFS,
+`mkdir_lock` uses no OS advisory locks, which is often preferable even for “local”
+scripts, because they routinely run on NFS home directories, cloud filestores (AWS EFS,
 GCP Filestore), SMB shares, or bind mounts. OS advisory locks
 (`flock`/`fcntl`/`lockf`/`LockFileEx`) do not merely lack support on some mounts—they can
 **degrade silently, wedge, hang indefinitely, or drop locks mid-flight**:
@@ -434,18 +443,58 @@ GCP Filestore), SMB shares, or bind mounts. OS advisory locks
 
 Like Git’s `O_CREAT | O_EXCL` `.lock` files, `mkdir_lock` deliberately rejects kernel
 advisory locks in favor of visible, crash-inspectable filesystem paths without kernel
-`lockd` state or age-based breaking. It generalizes that philosophy to arbitrary
-multi-file critical sections via 1-syscall staged directory rename with atomic
-`lock_info.json` and fail-closed scoped dead-owner recovery (`reclaim_dead=False` matches
-Git’s operator-only mode).
+`lockd` state or age-based breaking. It generalizes that approach to multi-file critical
+sections, with an atomic `lock_info.json` naming the holder and fail-closed recovery from
+dead owners (`reclaim_dead=False` matches Git’s operator-only mode). A lock left by a
+holder that died on another host, boot, or PID namespace still needs an operator, as with
+NLM, but the lock is a visible directory that names its holder, and one call releases it
+(see below).
 
-For full primary-source kernel evidence, the Git lockfile comparison, first-principles
-protocol rationale, and the `strif` Directory Lock Format and Protocol Specification
-(`mkdir_lock/v1.0`), see [docs/mkdir-lock-reference.md](docs/mkdir-lock-reference.md). Use
-`mkdir_lock` as the default filesystem mutex on both local and shared POSIX mounts; for
+For primary-source kernel evidence, the Git lockfile comparison, the protocol rationale,
+and the specification, see the [lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md). Use `mkdir_lock` as the default
+filesystem mutex for same-user processes on local and shared POSIX mounts; for
 high-frequency single-host coordination prefer a single-writer daemon or SQLite, and for
 object storage or high-frequency multi-host writes use a database or object-store
 conditional writes.
+
+### Semantics and Limits
+
+- **Same user.** Every process sharing a lock must run as the same user, or share a group
+  with umask `002` on a setgid, non-sticky parent directory. Sticky directories (`/tmp`,
+  `/run/lock`, `/dev/shm`) are unsuitable for cross-user locks. A permission failure
+  raises `PermissionError` naming this rule, or, while the lock is held, is reported in
+  the `LockTimeoutError` message.
+
+- **Recovery is local.** Only a holder proven dead on the same host name, boot, and PID
+  namespace is reclaimed. After a reboot, a container restart, or a crash on another
+  host, the lock stays held until an operator releases it. Reclaiming assumes host names
+  are unique among the machines that share the directory; use `reclaim_dead=False` for
+  fleets of snapshot-cloned VMs.
+
+- **Operator release.** `LockTimeoutError` names the holder and its token. Once you have
+  confirmed that the holder process is no longer running, call
+  `release_mkdir_lock(lock_path, token=...)` with that token (from the message,
+  `.holder_token`, or `<lock_path>/lock_info.json`). Never `rm -r` a lock directory: that
+  passes through the empty-directory state the note below forbids.
+
+- **Owned by the acquiring process.** The lock is not reentrant: a nested acquire waits
+  like any other contender. After `fork()`, the child neither holds nor releases the
+  parent’s lock: leaving a `with mkdir_lock()` block in the child does nothing, and
+  `MkdirLock.release()` there raises `RuntimeError`. If the parent exits while a child is
+  still working, the lock becomes reclaimable.
+
+- **Timeouts.** `timeout=0` makes a single attempt, and there is no infinite wait
+  (non-finite timeouts are rejected). Waiters sleep `poll_interval` with ±50% jitter
+  between attempts.
+
+- **Cost.** On a local disk, an uncontended acquire and release together take about a
+  millisecond (median). A cycle issues about a hundred system calls on the lock’s
+  directories, and on a network mount many of them are server round trips, so prefer
+  coarse critical sections over many short ones.
+
+- **Verification boundary.** The test suite runs multi-process stress and
+  fault-injection tests on Linux, macOS, and Windows local filesystems. It has not yet
+  been run against live NFS or SMB mounts.
 
 > [!NOTE]
 >
@@ -475,18 +524,22 @@ from strif import acquire_mkdir_lock, atomic_write_text, mkdir_lock
 
 # Portable cross-process lock paired with atomic writes:
 index_path = Path("state/index.json")
-with mkdir_lock("state/index.lock", timeout=15.0):
+with mkdir_lock("state/index.lock", timeout=15.0, make_parents=True):
     try:
         data = json.loads(index_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         data = {"count": 0}
     data["count"] += 1
-    atomic_write_text(index_path, json.dumps(data), make_parents=True)
+    atomic_write_text(index_path, json.dumps(data))
 
-# Split acquire/release with a bound MkdirLock handle (Git-style operator-only mode):
+# Split acquire/release with a bound MkdirLock handle (Git-style operator-only mode).
+# Read the record again under this lease: another writer may have changed it since the
+# block above released its lock.
 lock = acquire_mkdir_lock("state/index.lock", timeout=15.0, reclaim_dead=False)
 try:
-    atomic_write_text(index_path, json.dumps({"count": 2}), make_parents=True)
+    data = json.loads(index_path.read_text(encoding="utf-8"))
+    data["count"] += 1
+    atomic_write_text(index_path, json.dumps(data))
 finally:
     lock.release()
 ```
@@ -621,7 +674,7 @@ They’re short.
 
 ### Is it mature?
 
-I’ve used many of these functions in production situations for years. All 52 public
+I’ve used many of these functions in production situations for years. All 53 public
 exports are covered by a cross-platform test suite (Linux Python 3.11–3.15, macOS, and
 Windows) including failure-injection and concurrency tests, with the hardened
 `move_file()` and backup-rotation paths updated in `v3.2.0`. And they’re still small
@@ -635,8 +688,8 @@ not yet been run against live NFS or SMB mounts.
 
 ## Development
 
-For cross-platform file locking research and protocol details, see
-[mkdir-lock-reference.md](docs/mkdir-lock-reference.md).
+For cross-platform file locking research and protocol details, see the
+[lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md).
 
 For how to install uv and Python, see [installation.md](docs/installation.md).
 
