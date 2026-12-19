@@ -402,10 +402,11 @@ boundary below):
   (`mkdir_lock/v1.0`): it stages `lock_info.json` inside an ephemeral `.<name>.locktmp/`
   directory, publishes it to `lock_path` in one atomic `os.rename()`, and removes
   `.<name>.locktmp/` whenever it is empty. With `reclaim_dead=True` (the default), a
-  holder proven dead on the same host and in the same PID namespace (in this boot, or in
-  an earlier boot of this host) is reclaimed; live, remote, and ambiguous holders are
-  never evicted by age. Pass `reclaim_dead=False` for
-  Git-style operator-only mode. On a normal exit from the block, a release `OSError`
+  holder proven dead on this machine and in the same PID namespace (in this boot, or in
+  an earlier boot) is reclaimed; live, remote, and ambiguous holders are never evicted
+  by age. Pass `reclaim_dead=False` for Git-style operator-only mode, which acts on no
+  liveness inference at all. Calling the yielded lock’s `release()` inside the block
+  ends the critical section early, and the block then skips its own release. On a normal exit from the block, a release `OSError`
   propagates so a stranded lock is never hidden, and a lock that was no longer held
   raises `LockLostError`, because the critical section may not have been exclusive. If
   the body raised, its exception propagates and either condition is logged as a
@@ -423,8 +424,7 @@ boundary below):
   once if `lock_path` is a symlink, NTFS junction or reparse point, or regular file.
 
 - **Constants**: `DEFAULT_LOCK_TIMEOUT_S`, `DEFAULT_LOCK_POLL_INTERVAL_S`,
-  `LOCK_INFO_FILE_NAME`, `LOCK_FORMAT_VERSION` (`"mkdir_lock/v1.0"`), and
-  `LOCK_QUARANTINE_RETENTION_S`.
+  `LOCK_INFO_FILE_NAME`, and `LOCK_FORMAT_VERSION` (`"mkdir_lock/v1.0"`).
 
 ### Why `mkdir_lock` (and Why Not `flock`)?
 
@@ -464,15 +464,23 @@ conditional writes.
   with umask `002` on a setgid, non-sticky parent directory. Sticky directories (`/tmp`,
   `/run/lock`, `/dev/shm`) are unsuitable for cross-user locks. A permission failure
   raises `PermissionError` naming this rule. A contender that finds another user’s lock
-  it could not wait for without blocking that holder’s release raises at once, so the
-  holder always releases normally.
+  it could not wait for without blocking that holder’s release raises at once, so a
+  contender never waits in the holder’s way. One case remains: if another user’s
+  contender is killed between creating its own `.<name>.locktmp/` and removing it, the
+  holder’s release raises `PermissionError` until that directory is removed.
 
-- **Recovery is local.** Only a holder proven dead on the same host name and in the same
-  PID namespace is reclaimed, in this boot or (with an exact kernel boot ID, as on Linux
-  and macOS) in an earlier boot of this host. After a container restart, a Windows
-  reboot, or a crash on another host, the lock stays held until an operator releases it.
-  Reclaiming assumes host names are unique among the machines that share the directory;
-  use `reclaim_dead=False` for fleets of snapshot-cloned VMs or repeated host names.
+- **Recovery is local.** Only a holder proven dead on this machine (the same host name
+  and machine ID) and in the same PID namespace is reclaimed, in this boot or in an
+  earlier boot. The machine ID is a keyed hash of `/etc/machine-id`, the macOS hardware
+  UUID, or the Windows `MachineGuid`; the raw ID is never written. After a container
+  restart, a crash on another host, or a reboot of a machine without a readable machine
+  ID, the lock stays held until an operator releases it. Reclaiming assumes machine IDs
+  are unique among the machines that share the directory: regenerate a machine ID baked
+  into a cloned image, or use `reclaim_dead=False` for fleets of snapshot-cloned VMs.
+
+- **Durability.** The record is flushed to disk before the lock is published, so after a
+  power loss the lock path holds either nothing or a complete record, which the
+  earlier-boot rule then reclaims.
 
 - **Operator release.** `LockTimeoutError` names the holder and its token. Once you have
   confirmed that the holder process is no longer running, call
@@ -491,9 +499,10 @@ conditional writes.
   between attempts.
 
 - **Cost.** On a local disk, an uncontended acquire and release together take about a
-  millisecond (median). A cycle issues about 150 system calls, most of them on the lock’s
-  directories, and on a network mount many of them are server round trips, so prefer
-  coarse critical sections over many short ones.
+  millisecond (median), plus the record’s flush, which costs a journal commit and a disk
+  cache flush on disks that honor flushes. A cycle issues about 140 system calls, most of
+  them on the lock’s directories, and on a network mount many of them are server round
+  trips, so prefer coarse critical sections over many short ones.
 
 - **Verification boundary.** The test suite runs multi-process stress and
   fault-injection tests on Linux, macOS, and Windows local filesystems. It has not yet
@@ -668,7 +677,13 @@ I haven’t seen equivalents elsewhere.
 For file locking, [filelock](https://github.com/tox-dev/filelock) and
 [portalocker](https://github.com/wolph/portalocker) wrap OS advisory locks
 (`flock`/`fcntl`/`LockFileEx`), which can silently degrade to host-local locks on NFS and
-FUSE mounts. `mkdir_lock()` is a `flock`-free alternative; see the
+FUSE mounts. filelock also ships `SoftFileLock`, which, like `mkdir_lock()`, takes no OS
+lock: it creates the lock file exclusively and treats its existence as the lock. Recent
+releases record the holder’s PID and host name and break a lock whose same-host PID is
+gone (or, with a `lifetime`, any lock old enough, live holder or not). `mkdir_lock()`
+scopes that proof to one machine, boot, and PID namespace, never breaks a lock by age,
+and releases and reclaims by atomic renames into tombstones guarded against a delayed
+second actor; see the
 [lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md)
 for the comparison.
 
@@ -677,7 +692,7 @@ They’re short.
 
 ### Is it mature?
 
-I’ve used many of these functions in production situations for years. All 53 public
+I’ve used many of these functions in production situations for years. All 52 public
 exports are covered by a cross-platform test suite (Linux Python 3.11–3.15, macOS, and
 Windows) including failure-injection and concurrency tests, with the hardened
 `move_file()` and backup-rotation paths updated in `v3.2.0`. And they’re still small
