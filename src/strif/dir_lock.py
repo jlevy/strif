@@ -10,7 +10,9 @@ atomic `os.rename()`; releases and dead-owner reclaims move the lock aside into 
 `stale-<token>` tombstone first. Locks held by a process proven dead on this machine
 (host name and machine id) and in this PID namespace, in this boot or an earlier one, are
 reclaimed (`reclaim_dead=True`); anything live, remote, or ambiguous fails closed, given
-that machine ids are unique among the machines sharing the directory.
+that machine ids are unique among the machines sharing the directory. On Linux an earlier
+boot is proven only in the initial PID namespace: containers often share their image's
+machine id and host name, so a container never reclaims a lock across a reboot.
 
 Contract in brief (details in the reference below):
 
@@ -18,7 +20,8 @@ Contract in brief (details in the reference below):
   on a setgid, non-sticky parent directory.
 - Machines sharing a lock directory have unique machine ids (`/etc/machine-id`, the macOS
   hardware UUID, or the Windows `MachineGuid`; only a keyed hash is recorded), or pass
-  `reclaim_dead=False`, which acts on no liveness inference.
+  `reclaim_dead=False`, which acts on no liveness inference. Processes that share a PID
+  namespace but read different machine ids never reclaim each other's locks.
 - The lock belongs to the acquiring process: it is not reentrant, and a forked child
   neither holds nor releases it.
 - The parent directory must exist unless `make_parents=True`.
@@ -102,6 +105,13 @@ _OWNER_KEYS = frozenset(
     {"pid", "host", "machine_id", "boot_id", "pidns", "timens", "create_time", "start_ticks"}
 )
 _LOCKTMP_SUFFIX = ".locktmp"
+# Case-insensitive volumes treat `.x.LOCKTMP` as `.x.locktmp`, so the reserved suffix is
+# matched after folding case: ASCII letters, plus U+212A KELVIN SIGN, the one other code
+# point whose Unicode case folding lands in `.locktmp`. A fixed table, so the answer never
+# depends on the interpreter's Unicode database.
+_LOCKTMP_CASE_FOLD = str.maketrans(
+    {**{chr(cp): chr(cp + 32) for cp in range(ord("A"), ord("Z") + 1)}, "\u212a": "k"}
+)
 _LOCKTMP_RACE_RETRIES = 64
 _LOCKTMP_RACE_ERRNOS = frozenset({errno.ENOENT, errno.EINVAL, errno.ESTALE})
 _STAGE_REFRESH_INTERVAL_S = _QUARANTINE_RETENTION_S / 4.0
@@ -169,10 +179,17 @@ _GENERIC_HOST_NAMES = frozenset(
 )
 _MAX_POSIX_PID = 0x7FFF_FFFF
 _MAX_WIN_PID = 0xFFFF_FFFF
+# The initial PID namespace as `readlink("/proc/self/ns/pid")` names it. The kernel fixes its
+# inode number as `PROC_PID_INIT_INO` (0xEFFFFFFC, `include/linux/proc_ns.h`), and current
+# kernels also export it to user space as `PID_NS_INIT_INO` in `linux/nsfs.h`. Every other
+# PID namespace is numbered when it is created, from numbers the kernel recycles.
+_INITIAL_PIDNS = f"pid:[{0xEFFFFFFC}]"
 
 # Machine identity: the recorded `machine_id` is an application-specific keyed hash of the
 # platform's machine identifier, never the identifier itself, which machine-id(5) asks to
-# keep confidential (the same construction as systemd's sd_id128_get_machine_app_specific).
+# keep confidential. It is modeled on systemd's sd_id128_get_machine_app_specific but is
+# not equal to it: systemd keys the HMAC with the 16 bytes the id encodes and sets UUID
+# version bits, while this keys it with the identifier's text as read and sets none.
 _MACHINE_ID_HMAC_MESSAGE = b"strif.mkdir_lock/v1.0 machine_id"
 _MACHINE_ID_HEX_CHARS = 32
 _LINUX_MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
@@ -186,9 +203,11 @@ _MACOS_PROC_PIDTBSDINFO = 3
 _MACOS_PROC_BSDINFO_SIZE = 136
 _MACOS_SZOMB = 5
 
-# Windows OpenProcess / GetExitCodeProcess / FILETIME constants.
+# Windows OpenProcess / GetExitCodeProcess / FlushFileBuffers / FILETIME constants.
 _WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_ERROR_INVALID_FUNCTION = 1
 _WIN_ERROR_ACCESS_DENIED = 5
+_WIN_ERROR_NOT_SUPPORTED = 50
 _WIN_ERROR_INVALID_PARAMETER = 87
 _WIN_STILL_ACTIVE = 259
 _WIN_FILETIME_TICKS_PER_S = 10_000_000.0
@@ -305,6 +324,8 @@ def _win_kernel32() -> Any | None:
         k32.GetProcessTimes.restype = ct.c_int
         k32.CloseHandle.argtypes = [ct.c_void_p]
         k32.CloseHandle.restype = ct.c_int
+        k32.FlushFileBuffers.argtypes = [ct.c_void_p]
+        k32.FlushFileBuffers.restype = ct.c_int
         return k32
     except (OSError, AttributeError):
         return None
@@ -418,7 +439,7 @@ def _boot_ids_match(recorded: str | None, current: str | None) -> bool:
 
 
 def _is_earlier_boot_of_this_machine(
-    host: str, machine_id: str | None, recorded: str, current: str
+    host: str, machine_id: str | None, pidns: str | None, recorded: str, current: str
 ) -> bool:
     """
     Return `True` if a record with this host's name, machine id, and PID namespace was
@@ -428,8 +449,16 @@ def _is_earlier_boot_of_this_machine(
     ids must be exact kernel boot ids, not `boot:<seconds>` fallbacks, which a clock step
     can change without a reboot. Generic host names (`localhost` and its variants) never
     qualify, as images cloned with a baked machine id often keep them too.
+
+    On Linux the PID namespace must be the initial one, which has the same fixed number in
+    every boot. Any other namespace is numbered when it is created, from numbers the kernel
+    recycles, so an equal number on another boot or another host is a coincidence.
+    Containers built from one image share a machine id and often a host name, so this
+    proof is never taken from a container's namespace.
     """
     if machine_id is None or host.lower() in _GENERIC_HOST_NAMES:
+        return False
+    if sys.platform.startswith("linux") and pidns != _INITIAL_PIDNS:
         return False
     if recorded.startswith(_BOOT_PREFIX) or current.startswith(_BOOT_PREFIX):
         return False
@@ -811,11 +840,11 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
 
     Returns `False` only when the owner is strictly proven dead: either within the current
     `(host, machine_id, boot_id, pidns, timens, pid, start_ticks/create_time)` scope, or
-    because the record names this machine (a known machine id) and PID namespace in an
-    earlier boot, every process of which has exited. On Windows, which has no exact boot
-    id but records absolute process creation times, a known machine id scopes
-    `(pid, create_time)` without a boot comparison. Any missing, remote, or mismatched
-    scope fails closed (`None`).
+    because the record names this machine (a known machine id) and PID namespace (on
+    Linux, the initial one) in an earlier boot, every process of which has exited. On
+    Windows, which has no exact boot id but records absolute process creation times, a
+    known machine id scopes `(pid, create_time)` without a boot comparison. Any missing,
+    remote, or mismatched scope fails closed (`None`).
     """
     host = owner.get("host")
     if not isinstance(host, str) or not host or host != platform.node():
@@ -842,7 +871,9 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
         if cur_boot is None or rec_boot is None:
             return None
         if not _boot_ids_match(rec_boot, cur_boot):
-            earlier = _is_earlier_boot_of_this_machine(host, machine_id, rec_boot, cur_boot)
+            earlier = _is_earlier_boot_of_this_machine(
+                host, machine_id, cur_pidns, rec_boot, cur_boot
+            )
             return False if earlier else None
         if linux and owner.get("timens") != _local_timens():
             # `start_ticks` is shown relative to the reader's time namespace.
@@ -1019,9 +1050,11 @@ def _validate_lock_path(lock_path: str | os.PathLike[str]) -> Path:
     path = Path(raw)
     if not _is_valid_lock_name(path.name):
         raise ValueError(
-            f"invalid lock path name: {raw!r} (the final component must be printable, "
-            f"contain no '/' or '\\', and must not match the reserved "
-            f"'.<name>{_LOCKTMP_SUFFIX}' administration-directory pattern)"
+            f"invalid lock path name: {raw!r} (the final component must be at most "
+            f"{_MAX_TEXT_FIELD_CHARS} characters with no control, line or paragraph "
+            f"separator, bidirectional formatting, '/', or '\\' characters, and must not "
+            f"match the reserved '.<name>{_LOCKTMP_SUFFIX}' administration-directory pattern "
+            f"in any letter case)"
         )
     if not path.is_absolute():
         anchored = Path(os.getcwd()) / path
@@ -1337,14 +1370,15 @@ def _is_valid_lock_name(raw: object) -> bool:
     """
     Lock basename grammar shared by writers and readers: a non-empty text field (see
     `_is_text_field`), not `.` or `..`, with no `/` or `\\`, and not shaped like an
-    administration directory (`.<name>.locktmp`), which would alias another lock's one.
+    administration directory (`.<name>.locktmp`, in any letter case), which would alias
+    another lock's one on a case-insensitive volume.
     """
     if not _is_text_field(raw, allow_empty=False):
         return False
     assert isinstance(raw, str)
     if raw in {".", ".."} or "/" in raw or "\\" in raw:
         return False
-    return not (raw.startswith(".") and raw.endswith(_LOCKTMP_SUFFIX))
+    return not (raw.startswith(".") and raw.translate(_LOCKTMP_CASE_FOLD).endswith(_LOCKTMP_SUFFIX))
 
 
 def _owner_lock_name_matches(lock_path: Path, locktmp: Path, rec_lock_name: object) -> bool:
@@ -2007,10 +2041,41 @@ def _prune_expired_sidecars(
 _FSYNC_UNSUPPORTED_ERRNOS = frozenset(
     {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, getattr(errno, "ENOSYS", errno.EINVAL)}
 )
+# The Win32 errors with which `FlushFileBuffers` reports a volume or redirector that does
+# not implement flushing.
+_WIN_FLUSH_UNSUPPORTED_ERRORS = frozenset({_WIN_ERROR_INVALID_FUNCTION, _WIN_ERROR_NOT_SUPPORTED})
+
+
+def _win_flush_file_buffers(fd: int) -> bool:
+    """
+    Flush `fd` with `FlushFileBuffers`, as `os.fsync()` does on Windows, but keep the Win32
+    error: `os.fsync()` there is the C runtime's `_commit()`, which reports every failure
+    as `EBADF`. Return `False` if `ctypes` or `msvcrt` is unavailable, and `True` once the
+    flush succeeds or the volume reports that it does not implement flushing. Raise
+    `OSError` carrying the Win32 error for any other failure.
+    """
+    ct = _import_ctypes()
+    k32 = _win_kernel32()
+    set_last_error = getattr(ct, "set_last_error", None) if ct is not None else None
+    get_last_error = getattr(ct, "get_last_error", None) if ct is not None else None
+    if k32 is None or set_last_error is None or get_last_error is None:
+        return False
+    try:
+        import msvcrt
+    except ImportError:
+        return False
+    set_last_error(0)
+    if not k32.FlushFileBuffers(msvcrt.get_osfhandle(fd)):
+        err = int(get_last_error())
+        if err not in _WIN_FLUSH_UNSUPPORTED_ERRORS:
+            raise OSError(None, "FlushFileBuffers failed", None, err)
+    return True
 
 
 def _fsync_if_supported(fd: int) -> None:
-    """`fsync()` a descriptor, ignoring only filesystems that do not support it."""
+    """Flush a descriptor to storage, ignoring only filesystems that do not support it."""
+    if sys.platform == "win32" and _win_flush_file_buffers(fd):
+        return
     try:
         os.fsync(fd)
     except OSError as exc:
@@ -2080,7 +2145,9 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
             written += n
         # Make the record durable before the commit rename can be: otherwise an unclean
         # shutdown can keep the rename and lose the data, leaving an empty record at
-        # lock_path that no rule may reclaim.
+        # lock_path that no rule may reclaim. This holds only where the flush reaches
+        # stable storage: macOS fsync() leaves the drive's cache unflushed, so a power
+        # loss there can still leave an empty record (see Durability in the reference).
         _fsync_if_supported(fd)
         # Detach fd before closing so an NFS flush error on close() never triggers a
         # second os.close() (which would mask the original error with EBADF or close a reused fd).
@@ -2450,7 +2517,8 @@ def _format_timeout_message(
     elif insp.kind == "valid" and insp.info is not None and insp.token is not None:
         owner = insp.owner or {}
         host = owner.get("host")
-        # Validated owner text is printable and at most 255 characters, so it is shown whole.
+        # Validated owner text passes the text rule (at most 255 characters, no controls,
+        # separators, or bidirectional formatting characters), so it is shown whole.
         shown_host = host if isinstance(host, str) else "?"
         detail = (
             f"held by pid={owner.get('pid', '?')} host={shown_host!r} token={insp.token} "
@@ -2526,9 +2594,10 @@ def acquire_mkdir_lock(
 
     Stages `.<name>.locktmp/stage-<id>/lock_info.json`, makes it durable, publishes it
     to `lock_path` in one atomic `os.rename()` syscall, refreshes `lock_path`'s mtime on
-    commit (so that mtime is the acquisition time), and removes `.<name>.locktmp/` when
-    empty. The lock is not reentrant: a second acquire of the same path, even from the
-    same thread, waits like any other contender.
+    commit (best effort; that mtime shows the acquisition time until a release or reclaim
+    attempt refreshes it again), and removes `.<name>.locktmp/` when empty. The lock is
+    not reentrant: a second acquire of the same path, even from the same thread, waits
+    like any other contender.
 
     Example:
 
@@ -2542,8 +2611,10 @@ def acquire_mkdir_lock(
 
     Args:
         lock_path: Target directory path representing the mutex. Its final component
-            must be a printable name without `/` or `\\`, not `.` or `..`, and not
-            shaped like an administration directory (`.<name>.locktmp`).
+            must be at most 255 characters with no control, line or paragraph
+            separator, or bidirectional formatting characters and no `/` or `\\`, must
+            not be `.` or `..`, and must not be shaped like an administration directory
+            (`.<name>.locktmp`, in any letter case).
         timeout: Maximum seconds to wait before raising `LockTimeoutError`. Must be
             finite and non-negative; `0` makes a single attempt (there is no infinite
             wait).
@@ -2552,8 +2623,9 @@ def acquire_mkdir_lock(
             finite and non-negative.
         reclaim_dead: When `True` (default), automatically reclaim a lock whose owner
             is strictly proven dead on this machine and in this PID namespace (in this
-            boot, or in an earlier boot), and prune guards of dead owners. Pass `False`
-            for operator-only mode, which acts on no liveness inference (see Operator
+            boot, or in an earlier boot when that namespace is the initial one or the
+            platform has none), and prune guards of dead owners. Pass `False` for
+            operator-only mode, which acts on no liveness inference (see Operator
             Recovery in the reference).
         make_parents: When `True`, create missing parent directories. Defaults to
             `False`, like the other `strif` file APIs, so a mistyped path or an

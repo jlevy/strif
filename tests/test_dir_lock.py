@@ -13,12 +13,14 @@ import logging
 import os
 import pickle
 import platform
+import re
+import shutil
 import stat
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast, final
@@ -125,6 +127,20 @@ def _subproc_env() -> dict[str, str]:
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
     return env
+
+
+@pytest.fixture(autouse=True)
+def fresh_platform_caches() -> Iterator[None]:
+    """
+    Recompute the cached platform reads after each test. A test that impersonates another
+    platform (`sys.platform = "win32"`) would otherwise leave the value it read cached for
+    every later test, so a test's outcome could depend on which tests ran before it.
+    """
+    yield
+    for name in ("_local_boot_id", "_local_machine_id", "_win_kernel32", "_macos_libc"):
+        clear = getattr(getattr(ml, name), "cache_clear", None)
+        if clear is not None:
+            clear()
 
 
 def test_dir_lock_is_zero_dependency_stdlib_only() -> None:
@@ -1472,6 +1488,10 @@ def test_windows_ctypes_ffi_signatures_64bit_handles_and_last_error(
             self.GetExitCodeProcess = _FakeFn(self._get_exit_code)
             self.GetProcessTimes = _FakeFn(self._get_process_times)
             self.CloseHandle = _FakeFn(self._close_handle)
+            self.FlushFileBuffers = _FakeFn(self._flush_file_buffers)
+
+        def _flush_file_buffers(self, _handle: int) -> int:
+            return 1
 
         def _open_process(self, _access: int, _inherit: int, _pid: int) -> int:
             if open_mode[0] == "access_denied":
@@ -1531,6 +1551,8 @@ def test_windows_ctypes_ffi_signatures_64bit_handles_and_last_error(
         assert fake_k32.OpenProcess.restype is ctypes.c_void_p
         assert fake_k32.CloseHandle.argtypes == [ctypes.c_void_p]
         assert fake_k32.GetTickCount64.restype is ctypes.c_uint64
+        assert fake_k32.FlushFileBuffers.argtypes == [ctypes.c_void_p]
+        assert fake_k32.FlushFileBuffers.restype is ctypes.c_int
 
         # 2. Active 64-bit handle -> (True, create_time, None) and CloseHandle called.
         info = ml._platform_pid_info(4242)
@@ -4839,14 +4861,38 @@ def test_timeout_message_neutralizes_hostile_owner_host(tmp_path: Path) -> None:
 
 def test_reserved_and_unsafe_lock_names_are_rejected_at_acquisition(tmp_path: Path) -> None:
     """A lock may not be named like an admin directory, and every writable name is readable."""
-    names = [".a.lock.locktmp", ".locktmp", "tab\t.lock", "bad\udcff.lock"]
+    # On a case-insensitive volume `.x.LOCKTMP` is lock `x`'s `.x.locktmp/`, so the
+    # reserved suffix is matched in any letter case.
+    names = [
+        ".a.lock.locktmp",
+        ".locktmp",
+        ".x.LOCKTMP",
+        ".a.lock.LockTmp",
+        ".x.loc\u212atmp",
+        "tab\t.lock",
+        "bad\udcff.lock",
+        "x" * 256,
+    ]
     if sys.platform != "win32":  # On Windows a backslash separates path components.
         names.append("back\\slash.lock")
     for name in names:
-        with pytest.raises(ValueError, match="invalid lock path name"):
+        with pytest.raises(ValueError, match="invalid lock path name") as exc_info:
             acquire_mkdir_lock(tmp_path / name, timeout=0.0)
+        assert "at most 255 characters" in str(exc_info.value)
+        assert "printable" not in str(exc_info.value)
         with pytest.raises(ValueError, match="invalid lock path name"):
             release_mkdir_lock(tmp_path / name, token=ml._new_lock_token())
+        assert not ml._is_valid_lock_name(name)
+    assert list(tmp_path.iterdir()) == []
+    # The fixed fold table matches what full Unicode case folding does to the suffix.
+    folding_into_suffix = {
+        chr(cp)
+        for cp in range(0x110000)
+        if chr(cp).casefold() in set(ml._LOCKTMP_SUFFIX) and chr(cp).casefold() != chr(cp)
+    }
+    assert folding_into_suffix == {*"LOCKTMP", "\u212a"}
+    for ch in folding_into_suffix:
+        assert ch.translate(ml._LOCKTMP_CASE_FOLD) == ch.casefold()
     # Ordinary dotted names remain valid.
     with mkdir_lock(tmp_path / ".hidden.lock"):
         pass
@@ -5529,8 +5575,15 @@ _EARLIER_BOOT_ID = "00000000-0000-4000-8000-000000000000"
 def test_owner_from_an_earlier_boot_of_this_host_is_reclaimed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Same host and PID namespace with another exact boot id: every such owner has exited."""
+    """Same host and initial PID namespace, another exact boot id: every such owner has exited."""
     lock_path = tmp_path / "reboot.lock"
+    if sys.platform.startswith("linux"):
+        # The rule holds only in the initial PID namespace; pin it so the test means the same
+        # thing when the suite itself runs in a container.
+        def initial_pidns(**_kwargs: bool) -> str:
+            return ml._INITIAL_PIDNS
+
+        monkeypatch.setattr(ml, "_local_pidns", initial_pidns)
     # A PID that is alive now: the boot rule decides without probing it.
     live_pid_overrides: dict[str, object] = {
         "boot_id": _EARLIER_BOOT_ID,
@@ -5586,6 +5639,268 @@ def test_owner_from_an_earlier_boot_of_this_host_is_reclaimed(
     assert _operator_release(lock_path) is True
     # The reclaimed generation's tombstone stays for the retention period, by design.
     assert [p.name for p in tmp_path.iterdir()] == [_locktmp(lock_path).name]
+
+
+_CONTAINER_PIDNS = "pid:[4026532305]"
+
+
+@pytest.mark.parametrize(
+    ("label", "platform_name", "local_pidns", "recorded_pidns", "expected"),
+    [
+        ("linux-initial", "linux", "pid:[4026531836]", "pid:[4026531836]", False),
+        # A PID namespace does not outlive a boot: an equal number on another boot or host
+        # is a coincidence, so a container never proves an earlier boot.
+        ("linux-container", "linux", _CONTAINER_PIDNS, _CONTAINER_PIDNS, None),
+        ("linux-recorded-in-container", "linux", "pid:[4026531836]", _CONTAINER_PIDNS, None),
+        ("linux-reader-in-container", "linux", _CONTAINER_PIDNS, "pid:[4026531836]", None),
+        ("linux-foreign-procfs", "linux", None, "pid:[4026531836]", None),
+        ("linux-unrecorded", "linux", "pid:[4026531836]", None, None),
+        ("macos-no-namespaces", "darwin", None, None, False),
+    ],
+)
+def test_earlier_boot_rule_decision_table(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    platform_name: str,
+    local_pidns: str | None,
+    recorded_pidns: str | None,
+    expected: bool | None,
+) -> None:
+    """Rule 6.2 proves an earlier boot only where PID namespaces mean the same across boots."""
+    del label
+
+    def probe_must_not_run(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("a boot mismatch is decided without probing the PID")
+
+    def pidns(**_kwargs: bool) -> str | None:
+        return local_pidns
+
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(platform, "node", lambda: "worker-01.example")
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: "11111111-2222-4333-8444-555555555555")
+    monkeypatch.setattr(ml, "_local_pidns", pidns)
+    monkeypatch.setattr(ml, "_probe_local_pid", probe_must_not_run)
+    owner: dict[str, object] = {
+        "pid": 4242,
+        "host": "worker-01.example",
+        "machine_id": "a" * 32,
+        "boot_id": _EARLIER_BOOT_ID,
+        "pidns": recorded_pidns,
+        "timens": None,
+        "create_time": None,
+        "start_ticks": None,
+    }
+    assert ml._probe_owner_liveness(owner) is expected
+
+
+def test_container_still_reclaims_a_dead_owner_of_its_own_boot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a non-initial PID namespace, the same boot's owners are still probed and reclaimed."""
+    probed: list[object] = []
+
+    def record_probe(pid: object, **_kwargs: object) -> bool:
+        probed.append(pid)
+        return False
+
+    def pidns(**_kwargs: bool) -> str:
+        return _CONTAINER_PIDNS
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "node", lambda: "worker-01.example")
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: _EARLIER_BOOT_ID)
+    monkeypatch.setattr(ml, "_local_pidns", pidns)
+    monkeypatch.setattr(ml, "_local_timens", lambda: "time:[4026531834]")
+    monkeypatch.setattr(ml, "_probe_local_pid", record_probe)
+    owner: dict[str, object] = {
+        "pid": 4242,
+        "host": "worker-01.example",
+        "machine_id": "a" * 32,
+        "boot_id": _EARLIER_BOOT_ID,
+        "pidns": _CONTAINER_PIDNS,
+        "timens": "time:[4026531834]",
+        "create_time": None,
+        "start_ticks": None,
+    }
+    assert ml._probe_owner_liveness(owner) is False
+    assert probed == [4242]
+
+
+# Real kernel namespaces for rule 6.2. The driver stands in for one container image (a fixed
+# host name and a machine id baked into the image) and runs either as PID 1 of a fresh PID
+# namespace or in the initial one. Each contender runs in its own mount namespace, where a
+# bind mount over `boot_id` makes it look like a host that booted separately (or, with
+# `other-machine`, a container that reads another image's machine id).
+_NS_HOLDER_SCRIPT = (
+    "import sys, time\n"
+    "from pathlib import Path\n"
+    "from strif import acquire_mkdir_lock\n"
+    "lock, ready, go = (Path(arg) for arg in sys.argv[1:4])\n"
+    "lease = acquire_mkdir_lock(lock, timeout=5.0)\n"
+    "ready.write_text(lease.token, encoding='utf-8')\n"
+    "deadline = time.monotonic() + 60.0\n"
+    "while not go.exists() and time.monotonic() < deadline:\n"
+    "    time.sleep(0.01)\n"
+    "print('released' if lease.release() else 'lost', flush=True)\n"
+)
+
+_NS_CONTENDER_SCRIPT = (
+    "import json, subprocess, sys\n"
+    "from pathlib import Path\n"
+    "lock, boot, mid = Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n"
+    "for value, target in ((boot, '/proc/sys/kernel/random/boot_id'), (mid, '/etc/machine-id')):\n"
+    "    if value != '-':\n"
+    "        view = lock.parent / f'{lock.name}.view-{Path(target).name}'\n"
+    "        view.write_text(value + '\\n', encoding='ascii')\n"
+    "        try:\n"
+    "            subprocess.run(['mount', '--bind', str(view), target], check=True,\n"
+    "                           capture_output=True)\n"
+    "        except (OSError, subprocess.CalledProcessError) as exc:\n"
+    "            print(repr(exc), file=sys.stderr)\n"
+    "            sys.exit(77)\n"
+    "import strif.dir_lock as ml\n"
+    "from strif import LockTimeoutError, acquire_mkdir_lock\n"
+    "try:\n"
+    "    acquire_mkdir_lock(lock, timeout=1.0, poll_interval=0.02).release()\n"
+    "    result = 'acquired'\n"
+    "except LockTimeoutError:\n"
+    "    result = 'timeout'\n"
+    "print(json.dumps({'result': result, 'boot_id': ml._local_boot_id(),\n"
+    "                  'pidns': ml._local_pidns(), 'machine_id': ml._local_machine_id()}))\n"
+)
+
+_NS_DRIVER_SCRIPT = (
+    "import json, socket, subprocess, sys, time\n"
+    "from pathlib import Path\n"
+    "work, holder_src, contender_src = Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n"
+    "def setup_failed(why):\n"
+    "    print(why, file=sys.stderr)\n"
+    "    sys.exit(77)\n"
+    "try:\n"
+    "    socket.sethostname('strif-ns-worker')\n"
+    "    baked = work / 'baked-machine-id'\n"
+    "    baked.write_text('0123456789abcdef0123456789abcdef\\n', encoding='ascii')\n"
+    "    subprocess.run(['mount', '--bind', str(baked), '/etc/machine-id'], check=True,\n"
+    "                   capture_output=True)\n"
+    "except (OSError, subprocess.CalledProcessError) as exc:\n"
+    "    setup_failed(repr(exc))\n"
+    "import strif.dir_lock as ml\n"
+    "from strif import release_mkdir_lock\n"
+    "out = {'pidns': ml._local_pidns(), 'boot_id': ml._local_boot_id()}\n"
+    "for name in sys.argv[4:]:\n"
+    "    lock, ready, go = (work / f'{name}{ext}' for ext in ('.lock', '.ready', '.go'))\n"
+    "    holder = subprocess.Popen([sys.executable, '-c', holder_src, str(lock), str(ready),\n"
+    "                               str(go)], stdout=subprocess.PIPE, text=True)\n"
+    "    deadline = time.monotonic() + 30.0\n"
+    "    while not ready.exists() and holder.poll() is None and time.monotonic() < deadline:\n"
+    "        time.sleep(0.01)\n"
+    "    token = ready.read_text(encoding='utf-8')\n"
+    "    live = name.startswith('live')\n"
+    "    if not live:\n"
+    "        holder.kill()\n"
+    "        holder.wait()\n"
+    "    boot = '11111111-2222-4333-8444-555555555555' if 'reboot' in name else '-'\n"
+    "    mid = 'fedcba9876543210fedcba9876543210' if 'other-machine' in name else '-'\n"
+    "    c = subprocess.run(['unshare', '--mount', sys.executable, '-c', contender_src,\n"
+    "                        str(lock), boot, mid], capture_output=True, text=True,\n"
+    "                       timeout=60.0)\n"
+    "    if c.returncode == 77:\n"
+    "        setup_failed(c.stderr)\n"
+    "    entry = {'contender': json.loads(c.stdout) if c.returncode == 0 else c.stderr}\n"
+    "    if live:\n"
+    "        go.write_text('', encoding='utf-8')\n"
+    "        entry['holder'] = holder.communicate(timeout=60.0)[0].strip()\n"
+    "    else:\n"
+    "        entry['operator_release'] = release_mkdir_lock(lock, token=token)\n"
+    "    out[name] = entry\n"
+    "print(json.dumps(out), flush=True)\n"
+)
+
+
+def _run_namespace_scenarios(
+    work: Path, *, fresh_pidns: bool, scenarios: list[str]
+) -> dict[str, Any]:
+    """Run the namespace driver under `unshare`, skipping where namespaces are not permitted."""
+    if shutil.which("unshare") is None or shutil.which("mount") is None:
+        pytest.skip("needs util-linux unshare and mount")
+    cmd = ["unshare", "--mount", "--uts"]
+    if os.geteuid() != 0:
+        cmd.append("--map-root-user")
+    if fresh_pidns:
+        cmd += ["--pid", "--fork", "--mount-proc"]
+    probe = subprocess.run([*cmd, "true"], capture_output=True, text=True, timeout=60.0)
+    if probe.returncode != 0:
+        pytest.skip(f"namespaces not permitted here: {probe.stderr.strip()}")
+    work.mkdir()
+    proc = subprocess.run(
+        [
+            *cmd,
+            sys.executable,
+            "-c",
+            _NS_DRIVER_SCRIPT,
+            str(work),
+            _NS_HOLDER_SCRIPT,
+            _NS_CONTENDER_SCRIPT,
+            *scenarios,
+        ],
+        env=_subproc_env(),
+        capture_output=True,
+        text=True,
+        timeout=240.0,
+    )
+    if proc.returncode == 77:
+        pytest.skip(f"namespace setup not permitted here: {proc.stderr.strip()[-300:]}")
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    return cast("dict[str, Any]", json.loads(proc.stdout))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux PID namespaces")
+def test_container_never_proves_an_earlier_boot_from_its_pid_namespace(tmp_path: Path) -> None:
+    """
+    Review M1, reproduced with real namespaces: containers built from one image share a host
+    name and a machine id, and a fresh PID namespace's number can repeat on another host.
+    A contender that sees the holder's PID-namespace number with another boot id must not
+    take the lock of a live holder, nor reclaim a dead one's.
+    """
+    out = _run_namespace_scenarios(
+        tmp_path / "container",
+        fresh_pidns=True,
+        scenarios=["live-reboot", "dead-reboot", "dead-other-machine"],
+    )
+    assert out["pidns"] != ml._INITIAL_PIDNS, out
+    live = out["live-reboot"]
+    # The contender shares the holder's PID-namespace number, host name, and machine id,
+    # and differs only in its boot id: what a second host from the same image looks like.
+    assert live["contender"]["pidns"] == out["pidns"], out
+    assert live["contender"]["boot_id"] != out["boot_id"], out
+    assert live["contender"]["result"] == "timeout", out
+    assert live["holder"] == "released", out
+    # After a real reboot a container cannot tell either: an operator releases the lock.
+    assert out["dead-reboot"]["contender"]["result"] == "timeout", out
+    assert out["dead-reboot"]["operator_release"] is True, out
+    # Processes that share a PID namespace but read different machine ids (a pod that
+    # shares its PID namespace) cannot reclaim each other's dead locks: fail closed.
+    other = out["dead-other-machine"]
+    assert other["contender"]["machine_id"] != live["contender"]["machine_id"], out
+    assert other["contender"]["result"] == "timeout", out
+    assert other["operator_release"] is True, out
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux PID namespaces")
+def test_initial_pid_namespace_still_reclaims_an_earlier_boot_owner(tmp_path: Path) -> None:
+    """In the initial PID namespace the same driver reclaims a dead owner of an earlier boot."""
+    if ml._local_pidns() != ml._INITIAL_PIDNS:
+        pytest.skip("the test process does not run in the initial PID namespace")
+    out = _run_namespace_scenarios(
+        tmp_path / "host", fresh_pidns=False, scenarios=["dead-reboot", "live-same-boot"]
+    )
+    assert out["pidns"] == ml._INITIAL_PIDNS, out
+    assert out["dead-reboot"]["contender"]["result"] == "acquired", out
+    assert out["dead-reboot"]["operator_release"] is False, out
+    assert out["live-same-boot"]["contender"]["result"] == "timeout", out
+    assert out["live-same-boot"]["holder"] == "released", out
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission semantics")
@@ -5776,6 +6091,49 @@ def test_windows_reclaims_a_dead_owner_recorded_under_another_boot_estimate(
     assert _operator_release(lock_path) is True
 
 
+def _independent_platform_machine_id() -> bytes | None:
+    """
+    The platform identifier read the way an administrator would, without `dir_lock`, to
+    pin the exact form a second implementation must reproduce.
+    """
+    if sys.platform == "darwin":
+        out = subprocess.run(
+            ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60.0,
+        ).stdout
+        found = re.search(r'"IOPlatformUUID" = "([^"]+)"', out)
+        return found.group(1).encode("ascii") if found else None
+    if sys.platform == "win32":
+        out = subprocess.run(
+            [
+                "reg",
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                "/v",
+                "MachineGuid",
+                "/reg:64",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60.0,
+        ).stdout
+        found = re.search(r"MachineGuid\s+REG_SZ\s+(\S+)", out)
+        return found.group(1).encode("utf-8") if found else None
+    if sys.platform.startswith("linux"):
+        for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+            try:
+                value = Path(path).read_text(encoding="ascii").strip()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if re.fullmatch(r"[0-9a-f]{32}", value) and value != "0" * 32:
+                return value.encode("ascii")
+    return None
+
+
 def test_machine_id_is_a_keyed_hash_of_the_platform_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5804,6 +6162,13 @@ def test_machine_id_is_a_keyed_hash_of_the_platform_id(
     raw = ml._platform_machine_id()
     if sys.platform in {"darwin", "win32"}:
         assert raw is not None
+    # The form is pinned against an independent reader: an uppercase hyphenated UUID from
+    # `ioreg` on macOS, the `MachineGuid` string from `reg query` on Windows, and the
+    # stripped `/etc/machine-id` (else the D-Bus copy) on Linux.
+    assert raw == _independent_platform_machine_id()
+    if sys.platform == "darwin":
+        assert raw is not None
+        assert re.fullmatch(rb"[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}", raw)
     if raw is None:
         assert ml._local_machine_id() is None
         return
@@ -5843,48 +6208,133 @@ def test_text_grammar_is_a_fixed_list_of_code_points() -> None:
 def test_record_is_durable_before_the_commit_rename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The staged record (and, on POSIX, its directory) is fsynced before the commit."""
+    """The staged record (and, on POSIX, its directory) is flushed before the commit."""
     lock_path = tmp_path / "durable.lock"
     events: list[str] = []
-    real_fsync = os.fsync
+    real_flush = ml._fsync_if_supported
     real_rename = os.rename
 
-    def spy_fsync(fd: int) -> None:
-        events.append("fsync-dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "fsync-file")
-        real_fsync(fd)
+    def spy_flush(fd: int) -> None:
+        events.append("flush-dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "flush-file")
+        real_flush(fd)
 
     def spy_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
         if Path(dst) == lock_path:
             events.append("commit")
         real_rename(src, dst, *args, **kwargs)
 
-    monkeypatch.setattr(os, "fsync", spy_fsync)
+    monkeypatch.setattr(ml, "_fsync_if_supported", spy_flush)
     monkeypatch.setattr(os, "rename", spy_rename)
     with mkdir_lock(lock_path):
         pass
     expected = (
-        ["fsync-file", "commit"]
+        ["flush-file", "commit"]
         if sys.platform == "win32"
-        else ["fsync-file", "fsync-dir", "commit"]
+        else ["flush-file", "flush-dir", "commit"]
     )
     assert events == expected
 
-    # A filesystem without fsync support still locks; a failed fsync fails the acquire.
+    # A filesystem without flush support still locks; a failed flush fails the acquire.
     def unsupported_fsync(_fd: int) -> None:
         raise OSError(errno.EINVAL, "fsync not supported")
 
-    monkeypatch.setattr(os, "fsync", unsupported_fsync)
-    with mkdir_lock(lock_path):
-        pass
-
-    def failing_fsync(_fd: int) -> None:
+    def failing_flush(_fd: int) -> None:
         raise OSError(errno.EIO, "I/O error")
 
-    monkeypatch.setattr(os, "fsync", failing_fsync)
+    monkeypatch.setattr(ml, "_fsync_if_supported", real_flush)
+    if sys.platform != "win32":
+        monkeypatch.setattr(os, "fsync", unsupported_fsync)
+        with mkdir_lock(lock_path):
+            pass
+    monkeypatch.setattr(ml, "_fsync_if_supported", failing_flush)
     with pytest.raises(OSError) as exc_info:
         acquire_mkdir_lock(lock_path, timeout=0.0)
     assert exc_info.value.errno == errno.EIO
     assert list(tmp_path.iterdir()) == []
+
+
+def _raising_fsync(code: int) -> Callable[[int], None]:
+    def fsync(_fd: int) -> None:
+        raise OSError(code, os.strerror(code))
+
+    return fsync
+
+
+def test_flush_ignores_only_filesystems_that_cannot_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Only errors that mean "flushing is not supported" are ignored. On Windows `os.fsync()`
+    is the C runtime's `_commit()`, which turns every `FlushFileBuffers` failure into
+    `EBADF`, so the flush calls `FlushFileBuffers` and lets its Win32 error decide.
+    """
+    fd = os.open(tmp_path / "record", os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        monkeypatch.setattr(sys, "platform", "linux")
+        for code in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            monkeypatch.setattr(os, "fsync", _raising_fsync(code))
+            ml._fsync_if_supported(fd)
+        for code in (errno.EIO, errno.EBADF):
+            monkeypatch.setattr(os, "fsync", _raising_fsync(code))
+            with pytest.raises(OSError) as exc_info:
+                ml._fsync_if_supported(fd)
+            assert exc_info.value.errno == code
+
+        # Windows: `os.fsync()` now raises what `_commit()` raises for every failed flush.
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(os, "fsync", _raising_fsync(errno.EBADF))
+        win_handle = 0x0000_0001_0000_0042
+        flushed: list[int] = []
+        flush_error = [0]
+        last_error = [0]
+
+        def flush_file_buffers(handle: int) -> int:
+            flushed.append(handle)
+            last_error[0] = flush_error[0]
+            return 0 if flush_error[0] else 1
+
+        def set_last_error(code: int) -> None:
+            last_error[0] = code
+
+        fake_k32 = SimpleNamespace(FlushFileBuffers=flush_file_buffers)
+        monkeypatch.setattr(ml, "_win_kernel32", lambda: fake_k32)
+        monkeypatch.setattr(ctypes, "set_last_error", set_last_error, raising=False)
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error[0], raising=False)
+
+        def get_osfhandle(_fd: int) -> int:
+            return win_handle
+
+        monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=get_osfhandle))
+        ml._fsync_if_supported(fd)
+        assert flushed == [win_handle]
+        # ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED: the volume does not flush.
+        for code in (1, 50):
+            flush_error[0] = code
+            ml._fsync_if_supported(fd)
+        # ERROR_ACCESS_DENIED and ERROR_IO_DEVICE: a real failure fails the acquisition.
+        for code in (5, 1117):
+            flush_error[0] = code
+            with pytest.raises(OSError, match="FlushFileBuffers failed") as exc_info:
+                ml._fsync_if_supported(fd)
+            if os.name == "nt":
+                assert exc_info.value.winerror == code
+        # Without `msvcrt` (or `ctypes`), `os.fsync()` decides, and any failure fails.
+        monkeypatch.setitem(sys.modules, "msvcrt", None)
+        with pytest.raises(OSError) as exc_info:
+            ml._fsync_if_supported(fd)
+        assert exc_info.value.errno == errno.EBADF
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows FlushFileBuffers")
+def test_windows_flushes_a_real_file_through_flush_file_buffers(tmp_path: Path) -> None:
+    fd = os.open(tmp_path / "record", os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, b"{}")
+        assert ml._win_flush_file_buffers(fd) is True
+    finally:
+        os.close(fd)
 
 
 def test_failed_acquisition_that_may_hold_the_lock_says_so(
