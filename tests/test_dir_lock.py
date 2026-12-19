@@ -4743,6 +4743,18 @@ def test_timeout_message_neutralizes_hostile_owner_host(tmp_path: Path) -> None:
         assert exc_info.value.holder_token is None
         (lock_path / LOCK_INFO_FILE_NAME).unlink()
         lock_path.rmdir()
+    for fmt in ("mkdir_lock/v1.0\n\x1b[2J", "x\ud800" * 100, "\u202e" + "y" * 10_000):
+        lock_path = tmp_path / "format.lock"
+        payload = _dead_owner_record()
+        payload["format"] = fmt
+        _write_owner_record(lock_path, payload)
+        with pytest.raises(LockTimeoutError, match="unsupported lock format") as exc_info:
+            acquire_mkdir_lock(lock_path, timeout=0.0)
+        msg = str(exc_info.value)
+        msg.encode("utf-8")
+        assert msg.isprintable() and len(msg) < 1_000
+        (lock_path / LOCK_INFO_FILE_NAME).unlink()
+        lock_path.rmdir()
 
 
 def test_reserved_and_unsafe_lock_names_are_rejected_at_acquisition(tmp_path: Path) -> None:
