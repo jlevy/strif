@@ -402,8 +402,9 @@ boundary below):
   (`mkdir_lock/v1.0`): it stages `lock_info.json` inside an ephemeral `.<name>.locktmp/`
   directory, publishes it to `lock_path` in one atomic `os.rename()`, and removes
   `.<name>.locktmp/` whenever it is empty. With `reclaim_dead=True` (the default), a
-  holder proven dead on the same host, boot, and PID namespace is reclaimed; live,
-  remote, and ambiguous holders are never evicted by age. Pass `reclaim_dead=False` for
+  holder proven dead on the same host and in the same PID namespace (in this boot, or in
+  an earlier boot of this host) is reclaimed; live, remote, and ambiguous holders are
+  never evicted by age. Pass `reclaim_dead=False` for
   Git-style operator-only mode. On a normal exit from the block, a release `OSError`
   propagates so a stranded lock is never hidden, and a lock that was no longer held
   raises `LockLostError`, because the critical section may not have been exclusive. If
@@ -429,7 +430,7 @@ boundary below):
 
 `mkdir_lock` uses no OS advisory locks, which is often preferable even for “local”
 scripts, because they routinely run on NFS home directories, cloud filestores (AWS EFS,
-GCP Filestore), SMB shares, or bind mounts. OS advisory locks
+GCP Filestore), or SMB shares. OS advisory locks
 (`flock`/`fcntl`/`lockf`/`LockFileEx`) do not merely lack support on some mounts—they can
 **degrade silently, wedge, hang indefinitely, or drop locks mid-flight**:
 
@@ -446,9 +447,9 @@ advisory locks in favor of visible, crash-inspectable filesystem paths without k
 `lockd` state or age-based breaking. It generalizes that approach to multi-file critical
 sections, with an atomic `lock_info.json` naming the holder and fail-closed recovery from
 dead owners (`reclaim_dead=False` matches Git’s operator-only mode). A lock left by a
-holder that died on another host, boot, or PID namespace still needs an operator, as with
-NLM, but the lock is a visible directory that names its holder, and one call releases it
-(see below).
+holder that died on another host or in another PID namespace still needs an operator, as
+with NLM, but the lock is a visible directory that names its holder, and one call
+releases it (see below).
 
 For primary-source kernel evidence, the Git lockfile comparison, the protocol rationale,
 and the specification, see the [lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md). Use `mkdir_lock` as the default
@@ -462,14 +463,16 @@ conditional writes.
 - **Same user.** Every process sharing a lock must run as the same user, or share a group
   with umask `002` on a setgid, non-sticky parent directory. Sticky directories (`/tmp`,
   `/run/lock`, `/dev/shm`) are unsuitable for cross-user locks. A permission failure
-  raises `PermissionError` naming this rule, or, while the lock is held, is reported in
-  the `LockTimeoutError` message.
+  raises `PermissionError` naming this rule. A contender that finds another user’s lock
+  it could not wait for without blocking that holder’s release raises at once, so the
+  holder always releases normally.
 
-- **Recovery is local.** Only a holder proven dead on the same host name, boot, and PID
-  namespace is reclaimed. After a reboot, a container restart, or a crash on another
-  host, the lock stays held until an operator releases it. Reclaiming assumes host names
-  are unique among the machines that share the directory; use `reclaim_dead=False` for
-  fleets of snapshot-cloned VMs.
+- **Recovery is local.** Only a holder proven dead on the same host name and in the same
+  PID namespace is reclaimed, in this boot or (with an exact kernel boot ID, as on Linux
+  and macOS) in an earlier boot of this host. After a container restart, a Windows
+  reboot, or a crash on another host, the lock stays held until an operator releases it.
+  Reclaiming assumes host names are unique among the machines that share the directory;
+  use `reclaim_dead=False` for fleets of snapshot-cloned VMs or repeated host names.
 
 - **Operator release.** `LockTimeoutError` names the holder and its token. Once you have
   confirmed that the holder process is no longer running, call
@@ -488,7 +491,7 @@ conditional writes.
   between attempts.
 
 - **Cost.** On a local disk, an uncontended acquire and release together take about a
-  millisecond (median). A cycle issues about a hundred system calls on the lock’s
+  millisecond (median). A cycle issues about 150 system calls, most of them on the lock’s
   directories, and on a network mount many of them are server round trips, so prefer
   coarse critical sections over many short ones.
 
