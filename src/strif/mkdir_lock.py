@@ -20,7 +20,7 @@ Why `mkdir_lock` (and why a `flock`-free lock is often preferable)?
     transient protocol sidecars live inside one ephemeral sibling directory
     `.<name>.locktmp/` (removed via atomic `os.rmdir()` whenever empty), using
     `strif`-style UTC-timestamped base36 IDs so `ls -la .*.locktmp/` sorts
-    chronologically for crash triage. Acquirers stage `stage-<id>/owner.json`
+    chronologically for crash triage. Acquirers stage `stage-<id>/lock_info.json`
     and publish it to `lock_path` in one atomic `os.rename()` syscall; every
     release and dead-owner quarantine coordinates through non-empty
     `stale-<token>` tombstones protected by `guard-<id>` hazard pointers
@@ -40,9 +40,9 @@ Boundaries & preconditions:
     - Exclusive ownership: POSIX `rename(non_empty_dir, empty_dir)` overwrites
       an existing **empty** directory, whereas renaming onto a non-empty
       directory fails atomically with `ENOTEMPTY`/`EEXIST`. This module
-      exclusively owns `lock_path`, `<lock_path>/owner.json`, and
+      exclusively owns `lock_path`, `<lock_path>/lock_info.json`, and
       `.<name>.locktmp/`; never create a bare empty directory at `lock_path`,
-      delete `owner.json`, or place unrelated files inside `lock_path` or
+      delete `lock_info.json`, or place unrelated files inside `lock_path` or
       `.<name>.locktmp/`.
     - Minimal filename overhead: `.<name>.locktmp` adds only 9 bytes to
       `lock_path.name` (supporting up to 246-byte basenames on `NAME_MAX=255`),
@@ -61,7 +61,7 @@ Boundaries & preconditions:
 
 Full primary-source research and `strif` Directory Lock Format & Protocol
 Specification (`mkdir_lock/v1.0`):
-    https://github.com/jlevy/strif/blob/master/docs/file-locking.md
+    https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md
 """
 
 from __future__ import annotations
@@ -91,7 +91,7 @@ __all__ = (
     "DEFAULT_LOCK_TIMEOUT_S",
     "DEFAULT_LOCK_POLL_INTERVAL_S",
     "LOCK_QUARANTINE_RETENTION_S",
-    "LOCK_OWNER_FILE_NAME",
+    "LOCK_INFO_FILE_NAME",
     "LOCK_FORMAT_VERSION",
     "LockTimeoutError",
     "MkdirLock",
@@ -111,14 +111,14 @@ DEFAULT_LOCK_POLL_INTERVAL_S = 0.05
 LOCK_QUARANTINE_RETENTION_S = 300.0
 """Minimum seconds to retain quarantined `stale-<token>` tombstones before pruning."""
 
-LOCK_OWNER_FILE_NAME = "owner.json"
-"""Filename of the exclusive JSON owner record stored inside a held lock directory."""
+LOCK_INFO_FILE_NAME = "lock_info.json"
+"""Filename of the exclusive JSON lock info record stored inside a held lock directory."""
 
 LOCK_FORMAT_VERSION = "mkdir_lock/v1.0"
-"""Self-identifying wire format version for `owner.json` and `guard-*` records (Spec v1.0)."""
+"""Self-identifying wire format version for `lock_info.json` and `guard-*` records (Spec v1.0)."""
 
 _LOCK_FORMAT_MAJOR = 1
-_LOCK_FORMAT_RE = re.compile(r"^mkdir_lock/v([1-9][0-9]*)\.([0-9]+)$")
+_LOCK_FORMAT_RE = re.compile(r"^mkdir_lock/v([1-9][0-9]{0,8})\.([0-9]{1,9})$")
 _LOCKTMP_SUFFIX = ".locktmp"
 _LOCKTMP_RACE_RETRIES = 64
 _LOCKTMP_RACE_ERRNOS = frozenset({errno.ENOENT, errno.EINVAL, errno.ESTALE})
@@ -189,7 +189,10 @@ def _parse_format_version(raw: object) -> tuple[int, int] | None:
     m = _LOCK_FORMAT_RE.fullmatch(raw)
     if m is None:
         return None
-    return int(m.group(1)), int(m.group(2))
+    try:
+        return int(m.group(1)), int(m.group(2))
+    except ValueError:
+        return None
 
 
 def _is_compatible_format(record: dict[str, object]) -> bool:
@@ -509,16 +512,42 @@ def _probe_local_pid(
     return True
 
 
+def _build_owner_identity() -> dict[str, object]:
+    """Return the current process's scoped owner-identity sub-object."""
+    pid = os.getpid()
+    create_time, start_ticks = _process_identity_times(pid)
+    return {
+        "pid": pid,
+        "host": platform.node(),
+        "boot_id": _local_boot_id(),
+        "pidns": _local_pidns(),
+        "create_time": create_time,
+        "start_ticks": start_ticks,
+    }
+
+
+def _extract_valid_owner(record: dict[str, object]) -> dict[str, object] | None:
+    """Return the validated `"owner"` sub-object from a `mkdir_lock/v1.x` record, or `None`."""
+    raw_owner = record.get("owner")
+    if not isinstance(raw_owner, dict):
+        return None
+    owner = {str(k): v for k, v in cast("dict[object, object]", raw_owner).items()}
+    pid = owner.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return None
+    if not isinstance(owner.get("host"), str):
+        return None
+    return owner
+
+
 def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
     """
-    Check whether a serialized owner record belongs to a live local process.
+    Check whether a serialized `"owner"` identity object belongs to a live local process.
 
     Returns `False` only when the owner is strictly proven dead within the
     current `(host, boot_id, pidns, pid, start_ticks/create_time)` scope.
     Any missing, malformed, remote, or mismatched scope fails closed (`None`).
     """
-    if not _is_compatible_format(owner):
-        return None
     raw_host = owner.get("host")
     if not isinstance(raw_host, str) or not raw_host or raw_host != platform.node():
         return None
@@ -571,6 +600,9 @@ class MkdirLock:
     """
     Token- and inode-bound handle returned by `acquire_mkdir_lock()` for split
     acquire/release lock flows.
+
+    See https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md
+    for design rationale and the `mkdir_lock/v1.0` format and protocol specification.
     """
 
     lock_path: Path
@@ -593,13 +625,17 @@ class _LockInspection:
     dev: int = 0
     ino: int = 0
     mtime: float = 0.0
-    owner: dict[str, object] | None = None
+    info: dict[str, object] | None = None
     detail: str = ""
 
     @property
     def safe_token(self) -> str | None:
-        raw = self.owner.get("token") if self.owner is not None else None
+        raw = self.info.get("token") if self.info is not None else None
         return raw if isinstance(raw, str) and _SAFE_TOKEN_RE.fullmatch(raw) else None
+
+    @property
+    def owner(self) -> dict[str, object] | None:
+        return _extract_valid_owner(self.info) if self.info is not None else None
 
 
 def _validate_lock_path(lock_path: str | os.PathLike[str]) -> Path:
@@ -896,13 +932,13 @@ def _remove_flat_dir(detached: Path) -> None:
         try:
             with contextlib.suppress(FileNotFoundError):
                 if not stat.S_ISREG(
-                    os.stat(LOCK_OWNER_FILE_NAME, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                    os.stat(LOCK_INFO_FILE_NAME, dir_fd=dir_fd, follow_symlinks=False).st_mode
                 ):
                     raise OSError(
-                        f"refusing to remove non-regular {LOCK_OWNER_FILE_NAME!r} in {detached}"
+                        f"refusing to remove non-regular {LOCK_INFO_FILE_NAME!r} in {detached}"
                     )
                 _retry_win_permission(
-                    functools.partial(os.unlink, LOCK_OWNER_FILE_NAME, dir_fd=dir_fd)
+                    functools.partial(os.unlink, LOCK_INFO_FILE_NAME, dir_fd=dir_fd)
                 )
         finally:
             os.close(dir_fd)
@@ -913,34 +949,39 @@ def _remove_flat_dir(detached: Path) -> None:
             return
         if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
             raise NotADirectoryError(f"refusing to remove non-directory: {detached}")
-        file_path = detached / LOCK_OWNER_FILE_NAME
+        file_path = detached / LOCK_INFO_FILE_NAME
         with contextlib.suppress(FileNotFoundError):
             fst = os.lstat(file_path)
             if _is_symlink_or_reparse_point(fst) or not stat.S_ISREG(fst.st_mode):
                 raise OSError(
-                    f"refusing to remove non-regular {LOCK_OWNER_FILE_NAME!r} in {detached}"
+                    f"refusing to remove non-regular {LOCK_INFO_FILE_NAME!r} in {detached}"
                 )
             _retry_win_permission(functools.partial(os.unlink, file_path))
     with contextlib.suppress(FileNotFoundError):
         _retry_win_permission(functools.partial(os.rmdir, detached))
 
 
+def _is_valid_lock_name(raw: object) -> bool:
+    if not isinstance(raw, str) or not raw:
+        return False
+    if "\x00" in raw or raw in {".", ".."} or os.sep in raw:
+        return False
+    return not (os.altsep and os.altsep in raw)
+
+
 def _owner_lock_name_matches(lock_path: Path, locktmp: Path, rec_lock_name: object) -> bool:
-    if not isinstance(rec_lock_name, str) or not rec_lock_name:
+    if not _is_valid_lock_name(rec_lock_name):
         return False
-    if rec_lock_name in {".", ".."} or os.sep in rec_lock_name:
-        return False
-    if os.altsep and os.altsep in rec_lock_name:
-        return False
+    assert isinstance(rec_lock_name, str)
     if rec_lock_name == lock_path.name:
         return True
     # On case-insensitive or Unicode-normalizing volumes, different spellings of the same
     # lock name share the exact same `.<name>.locktmp` directory inode without following symlinks.
-    alt_locktmp = lock_path.parent / f".{rec_lock_name}{_LOCKTMP_SUFFIX}"
     try:
+        alt_locktmp = lock_path.parent / f".{rec_lock_name}{_LOCKTMP_SUFFIX}"
         st_locktmp = os.lstat(locktmp)
         st_alt = os.lstat(alt_locktmp)
-    except OSError:
+    except (OSError, ValueError):
         return False
     if (
         _is_symlink_or_reparse_point(st_locktmp)
@@ -955,25 +996,22 @@ def _owner_lock_name_matches(lock_path: Path, locktmp: Path, rec_lock_name: obje
     )
 
 
-def _is_matching_sidecar_owner(
-    owner: dict[str, object],
+def _is_matching_sidecar_info(
+    info: dict[str, object],
     lock_path: Path,
     locktmp: Path,
     *,
     kind: Literal["stage", "stale", "clean"],
     suffix_token: str | None,
 ) -> bool:
-    if not _is_compatible_format(owner):
+    if not _is_compatible_format(info):
         return False
-    pid = owner.get("pid")
-    if isinstance(pid, bool) or not isinstance(pid, int):
+    if _extract_valid_owner(info) is None:
         return False
-    if not isinstance(owner.get("host"), str):
-        return False
-    tok = owner.get("token")
+    tok = info.get("token")
     if not isinstance(tok, str) or not _SAFE_TOKEN_RE.fullmatch(tok):
         return False
-    if not _owner_lock_name_matches(lock_path, locktmp, owner.get("lock_name")):
+    if not _owner_lock_name_matches(lock_path, locktmp, info.get("lock_name")):
         return False
     if kind in {"stage", "stale"}:
         return suffix_token is not None and tok == suffix_token
@@ -992,16 +1030,14 @@ def _verify_sidecar_dir_fd(
     entries = os.listdir(dir_fd)
     if not entries:
         return "empty" if kind in {"stage", "clean"} else "skip"
-    if entries != [LOCK_OWNER_FILE_NAME]:
+    if entries != [LOCK_INFO_FILE_NAME]:
         return "skip"
-    status, owner, _detail = _read_owner_file_fd(dir_fd)
-    if status != "ok" or owner is None:
+    status, info, _detail = _read_lock_info_fd(dir_fd)
+    if status != "ok" or info is None:
         return "skip"
     return (
         "valid"
-        if _is_matching_sidecar_owner(
-            owner, lock_path, locktmp, kind=kind, suffix_token=suffix_token
-        )
+        if _is_matching_sidecar_info(info, lock_path, locktmp, kind=kind, suffix_token=suffix_token)
         else "skip"
     )
 
@@ -1026,9 +1062,9 @@ def _verify_sidecar_dir_win(
         return "skip"
     if not entries:
         return "empty" if kind in {"stage", "clean"} else "skip"
-    if entries != [LOCK_OWNER_FILE_NAME]:
+    if entries != [LOCK_INFO_FILE_NAME]:
         return "skip"
-    rec_path = dir_path / LOCK_OWNER_FILE_NAME
+    rec_path = dir_path / LOCK_INFO_FILE_NAME
     try:
         rst = os.lstat(rec_path)
         if (
@@ -1041,7 +1077,7 @@ def _verify_sidecar_dir_win(
             raw = fh.read(_MAX_OWNER_BYTES + 1)
         if len(raw) > _MAX_OWNER_BYTES:
             return "skip"
-        owner = _parse_owner_record(raw)
+        info = _parse_lock_info(raw)
         live = os.lstat(dir_path)
     except OSError:
         return "skip"
@@ -1051,13 +1087,11 @@ def _verify_sidecar_dir_win(
         or (st.st_ino != 0 and (live.st_dev, live.st_ino) != (st.st_dev, st.st_ino))
     ):
         return "skip"
-    if owner is None:
+    if info is None:
         return "skip"
     return (
         "valid"
-        if _is_matching_sidecar_owner(
-            owner, lock_path, locktmp, kind=kind, suffix_token=suffix_token
-        )
+        if _is_matching_sidecar_info(info, lock_path, locktmp, kind=kind, suffix_token=suffix_token)
         else "skip"
     )
 
@@ -1083,11 +1117,11 @@ def _remove_verified_cleanup_dir(
             if verdict == "valid":
                 with contextlib.suppress(FileNotFoundError):
                     if not stat.S_ISREG(
-                        os.stat(LOCK_OWNER_FILE_NAME, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                        os.stat(LOCK_INFO_FILE_NAME, dir_fd=dir_fd, follow_symlinks=False).st_mode
                     ):
                         return False
                     _retry_win_permission(
-                        functools.partial(os.unlink, LOCK_OWNER_FILE_NAME, dir_fd=dir_fd)
+                        functools.partial(os.unlink, LOCK_INFO_FILE_NAME, dir_fd=dir_fd)
                     )
         finally:
             os.close(dir_fd)
@@ -1098,7 +1132,7 @@ def _remove_verified_cleanup_dir(
         if verdict == "skip":
             return False
         if verdict == "valid":
-            file_path = cleanup_path / LOCK_OWNER_FILE_NAME
+            file_path = cleanup_path / LOCK_INFO_FILE_NAME
             with contextlib.suppress(FileNotFoundError):
                 fst = os.lstat(file_path)
                 if _is_symlink_or_reparse_point(fst) or not stat.S_ISREG(fst.st_mode):
@@ -1160,7 +1194,7 @@ def _prune_verified_sidecar_dir(
     if kind == "clean":
         return _remove_verified_cleanup_dir(entry_path, lock_path, locktmp, suffix_token=None)
     # Atomically detach stage-* and stale-* to a unique clean-<id> BEFORE unlinking
-    # owner.json so a paused waiter can never publish a partially pruned empty stage dir.
+    # lock_info.json so a paused waiter can never publish a partially pruned empty stage dir.
     cleanup_path = locktmp / f"clean-{_new_lock_token()}"
     try:
         _retry_win_permission(functools.partial(os.rename, entry_path, cleanup_path))
@@ -1174,21 +1208,13 @@ def _publish_reclaim_guard(
     lock_path: Path, target_token: str, *, raise_on_error: bool = False
 ) -> Path | None:
     """Atomically publish a regular-file hazard pointer inside `.<name>.locktmp/`."""
-    pid = os.getpid()
-    create_time, start_ticks = _process_identity_times(pid)
     encoded = json.dumps(
         {
             "format": LOCK_FORMAT_VERSION,
             "kind": "reclaim_guard",
             "lock_name": lock_path.name,
             "target_token": target_token,
-            "host": platform.node(),
-            "boot_id": _local_boot_id(),
-            "pidns": _local_pidns(),
-            "pid": pid,
-            "create_time": create_time,
-            "start_ticks": start_ticks,
-            "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "owner": _build_owner_identity(),
         },
         sort_keys=True,
     ).encode("utf-8")
@@ -1316,12 +1342,11 @@ def _read_reclaim_guard_file(
 
 
 def _is_valid_reclaim_guard_schema(guard: dict[str, object]) -> bool:
-    rec_name = guard.get("lock_name")
     return (
         _is_compatible_format(guard)
         and guard.get("kind") == "reclaim_guard"
-        and isinstance(rec_name, str)
-        and bool(rec_name)
+        and _is_valid_lock_name(guard.get("lock_name"))
+        and _extract_valid_owner(guard) is not None
     )
 
 
@@ -1391,10 +1416,16 @@ def _scan_reclaim_guards(
         status, guard = _read_reclaim_guard_file(guard_path)
         if status == "absent":
             continue
-        if status != "ok" or guard is None or not _is_valid_reclaim_guard_schema(guard):
+        guard_owner = _extract_valid_owner(guard) if guard is not None else None
+        if (
+            status != "ok"
+            or guard is None
+            or guard_owner is None
+            or not _is_valid_reclaim_guard_schema(guard)
+        ):
             block_all_stale = True
             continue
-        alive = _probe_owner_liveness(guard)
+        alive = _probe_owner_liveness(guard_owner)
         if alive is False:
             if (
                 prune_dead
@@ -1487,12 +1518,14 @@ def _prune_expired_sidecars(
         if (resolved_now - est_mtime) > retention_s:
             with contextlib.suppress(OSError):
                 status, guard = _read_reclaim_guard_file(file_path)
+                guard_owner = _extract_valid_owner(guard) if guard is not None else None
                 if (
                     status == "ok"
                     and guard is not None
+                    and guard_owner is not None
                     and _is_valid_reclaim_guard_schema(guard)
                     and _owner_lock_name_matches(lock_path, locktmp, guard.get("lock_name"))
-                    and _probe_owner_liveness(guard) is False
+                    and _probe_owner_liveness(guard_owner) is False
                 ):
                     _unlink_reclaim_guard(file_path)
                     pruned_any = True
@@ -1544,20 +1577,13 @@ def _prune_expired_sidecars(
 
 
 def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_result]:
-    pid = os.getpid()
-    create_time, start_ticks = _process_identity_times(pid)
     encoded = json.dumps(
         {
             "format": LOCK_FORMAT_VERSION,
             "lock_name": lock_path.name,
             "token": token,
-            "host": platform.node(),
-            "boot_id": _local_boot_id(),
-            "pidns": _local_pidns(),
-            "pid": pid,
-            "create_time": create_time,
-            "start_ticks": start_ticks,
-            "acquired_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "acquired_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "owner": _build_owner_identity(),
         },
         sort_keys=True,
     ).encode("utf-8")
@@ -1583,7 +1609,7 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
                 raise
         assert stage_dir is not None
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
-        fd = os.open(stage_dir / LOCK_OWNER_FILE_NAME, flags, 0o644)
+        fd = os.open(stage_dir / LOCK_INFO_FILE_NAME, flags, 0o644)
         written = 0
         while written < len(encoded):
             n = os.write(fd, encoded[written:])
@@ -1607,64 +1633,75 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
         raise
 
 
-def _parse_owner_record_with_detail(raw: bytes) -> tuple[dict[str, object] | None, str]:
+def _parse_lock_info_with_detail(raw: bytes) -> tuple[dict[str, object] | None, str]:
     try:
         decoded = cast(object, json.loads(raw.decode("utf-8")))
     except (UnicodeDecodeError, ValueError, RecursionError):
-        return None, f"invalid {LOCK_OWNER_FILE_NAME}"
+        return None, f"invalid {LOCK_INFO_FILE_NAME}"
     if not isinstance(decoded, dict):
-        return None, f"invalid {LOCK_OWNER_FILE_NAME}"
-    owner = {str(k): v for k, v in cast("dict[object, object]", decoded).items()}
-    raw_fmt = owner.get("format")
+        return None, f"invalid {LOCK_INFO_FILE_NAME}"
+    info = {str(k): v for k, v in cast("dict[object, object]", decoded).items()}
+    raw_fmt = info.get("format")
     parsed_fmt = _parse_format_version(raw_fmt)
     if parsed_fmt is None:
         if isinstance(raw_fmt, str) and raw_fmt:
-            return None, f"unsupported lock format {raw_fmt!r}"
-        return None, f"missing or invalid lock format in {LOCK_OWNER_FILE_NAME}"
+            shown = raw_fmt if len(raw_fmt) <= 64 else f"{raw_fmt[:61]}..."
+            return None, f"unsupported lock format {shown!r}"
+        return None, f"missing or invalid lock format in {LOCK_INFO_FILE_NAME}"
     if parsed_fmt[0] != _LOCK_FORMAT_MAJOR:
         return None, f"unsupported lock format {raw_fmt!r}"
-    tok = owner.get("token")
+    tok = info.get("token")
     if not isinstance(tok, str) or not _SAFE_TOKEN_RE.fullmatch(tok):
-        return None, f"invalid {LOCK_OWNER_FILE_NAME}"
-    return owner, ""
+        return None, f"invalid {LOCK_INFO_FILE_NAME}"
+    if _extract_valid_owner(info) is None:
+        return None, f"invalid {LOCK_INFO_FILE_NAME}"
+    return info, ""
 
 
-def _parse_owner_record(raw: bytes) -> dict[str, object] | None:
-    owner, _detail = _parse_owner_record_with_detail(raw)
-    return owner
+def _parse_lock_info(raw: bytes) -> dict[str, object] | None:
+    info, _detail = _parse_lock_info_with_detail(raw)
+    return info
 
 
-def _read_owner_file_fd(
+def _read_lock_info_fd(
     dir_fd: int,
+    *,
+    raise_on_error: bool = False,
 ) -> tuple[Literal["ok", "missing", "error"], dict[str, object] | None, str]:
     try:
         rec_fd = os.open(
-            LOCK_OWNER_FILE_NAME,
+            LOCK_INFO_FILE_NAME,
             os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK,
             dir_fd=dir_fd,
         )
     except FileNotFoundError:
-        return "missing", None, f"lock directory is missing {LOCK_OWNER_FILE_NAME}"
+        return "missing", None, f"lock directory is missing {LOCK_INFO_FILE_NAME}"
     except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
+            return "error", None, f"invalid {LOCK_INFO_FILE_NAME}"
+        if raise_on_error:
+            raise
         if exc.errno == errno.ESTALE:
-            return "missing", None, f"stale file handle for {LOCK_OWNER_FILE_NAME}"
-        return "error", None, f"cannot open {LOCK_OWNER_FILE_NAME}: {exc}"
+            return "missing", None, f"stale file handle for {LOCK_INFO_FILE_NAME}"
+        return "error", None, f"cannot open {LOCK_INFO_FILE_NAME}: {exc}"
     try:
         st = os.fstat(rec_fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_OWNER_BYTES:
-            return "error", None, f"invalid {LOCK_OWNER_FILE_NAME}"
+            return "error", None, f"invalid {LOCK_INFO_FILE_NAME}"
         raw = bytearray()
         while len(raw) <= _MAX_OWNER_BYTES and (chunk := os.read(rec_fd, 65_536)):
             raw.extend(chunk)
         if len(raw) > _MAX_OWNER_BYTES:
-            return "error", None, f"{LOCK_OWNER_FILE_NAME} exceeds max size"
+            return "error", None, f"{LOCK_INFO_FILE_NAME} exceeds max size"
     except OSError as exc:
+        if raise_on_error:
+            raise
         tag: Literal["missing", "error"] = "missing" if exc.errno == errno.ESTALE else "error"
-        return tag, None, f"cannot read {LOCK_OWNER_FILE_NAME}: {exc}"
+        return tag, None, f"cannot read {LOCK_INFO_FILE_NAME}: {exc}"
     finally:
         os.close(rec_fd)
-    owner, parse_detail = _parse_owner_record_with_detail(bytes(raw))
-    return ("ok", owner, "") if owner is not None else ("error", None, parse_detail)
+    info, parse_detail = _parse_lock_info_with_detail(bytes(raw))
+    return ("ok", info, "") if info is not None else ("error", None, parse_detail)
 
 
 def _inspect_lock_path(lock_path: Path, *, raise_on_error: bool = False) -> _LockInspection:
@@ -1685,16 +1722,23 @@ def _inspect_lock_path(lock_path: Path, *, raise_on_error: bool = False) -> _Loc
             return _LockInspection(kind="unexpected", detail=str(exc))
         try:
             fst = os.fstat(dir_fd)
-            status, owner, detail = _read_owner_file_fd(dir_fd)
+            try:
+                status, info, detail = _read_lock_info_fd(dir_fd, raise_on_error=raise_on_error)
+            except OSError:
+                if not _dir_handle_matches_live_path(
+                    lock_path, dir_fd, fst, raise_on_error=raise_on_error
+                ):
+                    return _LockInspection(kind="absent")
+                raise
             if not _dir_handle_matches_live_path(
                 lock_path, dir_fd, fst, raise_on_error=raise_on_error
             ):
                 return _LockInspection(kind="absent")
-            if status != "ok" or owner is None:
+            if status != "ok" or info is None:
                 return _LockInspection(
                     "unexpected", fst.st_dev, fst.st_ino, fst.st_mtime, detail=detail
                 )
-            return _LockInspection("valid", fst.st_dev, fst.st_ino, fst.st_mtime, owner=owner)
+            return _LockInspection("valid", fst.st_dev, fst.st_ino, fst.st_mtime, info=info)
         except FileNotFoundError:
             return _LockInspection(kind="absent")
         except OSError as exc:
@@ -1735,7 +1779,7 @@ def _inspect_lock_path(lock_path: Path, *, raise_on_error: bool = False) -> _Loc
     bad: Callable[[str], _LockInspection] = lambda m: _LockInspection(
         "unexpected", st.st_dev, st.st_ino, st.st_mtime, detail=m
     )
-    rec_path = lock_path / LOCK_OWNER_FILE_NAME
+    rec_path = lock_path / LOCK_INFO_FILE_NAME
     try:
         rst = os.lstat(rec_path)
         if (
@@ -1745,27 +1789,31 @@ def _inspect_lock_path(lock_path: Path, *, raise_on_error: bool = False) -> _Loc
         ):
             if not _still_same_dir():
                 return _LockInspection(kind="absent")
-            return bad(f"invalid {LOCK_OWNER_FILE_NAME}")
+            return bad(f"invalid {LOCK_INFO_FILE_NAME}")
         with rec_path.open("rb") as fh:
             raw = fh.read(_MAX_OWNER_BYTES + 1)
         if len(raw) > _MAX_OWNER_BYTES:
             if not _still_same_dir():
                 return _LockInspection(kind="absent")
-            return bad(f"{LOCK_OWNER_FILE_NAME} exceeds max size")
-        owner, parse_detail = _parse_owner_record_with_detail(raw)
+            return bad(f"{LOCK_INFO_FILE_NAME} exceeds max size")
+        info, parse_detail = _parse_lock_info_with_detail(raw)
         if not _still_same_dir():
             return _LockInspection(kind="absent")
     except FileNotFoundError:
         if not _still_same_dir():
             return _LockInspection(kind="absent")
-        return bad(f"lock directory is missing {LOCK_OWNER_FILE_NAME}")
+        return bad(f"lock directory is missing {LOCK_INFO_FILE_NAME}")
     except OSError as exc:
         if not _still_same_dir():
             return _LockInspection(kind="absent")
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
+            return bad(f"invalid {LOCK_INFO_FILE_NAME}")
+        if raise_on_error:
+            raise
         return bad(str(exc))
     return (
-        _LockInspection("valid", st.st_dev, st.st_ino, st.st_mtime, owner=owner)
-        if owner
+        _LockInspection("valid", st.st_dev, st.st_ino, st.st_mtime, info=info)
+        if info
         else bad(parse_detail)
     )
 
@@ -1831,11 +1879,11 @@ def _format_timeout_message(
 ) -> str:
     if insp.kind in {"unexpected", "not_a_dir"}:
         detail = insp.detail or "unexpected lock path state"
-    elif insp.kind == "valid" and insp.owner is not None:
-        o = insp.owner
+    elif insp.kind == "valid" and insp.info is not None:
+        o = insp.owner or {}
         detail = (
             f"held by pid={o.get('pid', '?')} host={o.get('host', '?')} "
-            f"token={o.get('token', '?')} age={max(0.0, now_s - insp.mtime):.1f}s"
+            f"token={insp.info.get('token', '?')} age={max(0.0, now_s - insp.mtime):.1f}s"
         )
     else:
         detail = "contended by another process"
@@ -1857,7 +1905,7 @@ def acquire_mkdir_lock(
     Acquire an exclusive directory lock at `lock_path` and return a bound `MkdirLock`.
 
     Auto-creates missing parent directories (`mkdir(parents=True, exist_ok=True)`),
-    stages `.<name>.locktmp/stage-<id>/owner.json` (with `acquired_at` stamped at
+    stages `.<name>.locktmp/stage-<id>/lock_info.json` (with `acquired_at` stamped at
     staging time), publishes it to `lock_path` in one atomic `os.rename()` syscall,
     refreshes `lock_path`'s mtime on commit, and removes `.<name>.locktmp/` when
     empty.
@@ -1896,6 +1944,11 @@ def acquire_mkdir_lock(
         LockTimeoutError: If the lock remains contended or unexpected past `timeout`.
         OSError: On unrecoverable filesystem errors (e.g., `EACCES`, `EROFS`,
             `ENOSPC`, `ENAMETOOLONG`).
+
+    See Also:
+        https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md
+        for design rationale and the `mkdir_lock/v1.0` format and protocol
+        specification.
     """
     path = _validate_lock_path(lock_path)
     _validate_timing(timeout, poll_interval)
@@ -1958,8 +2011,8 @@ def acquire_mkdir_lock(
                 insp = _inspect_lock_path(path, raise_on_error=True)
                 if (
                     insp.kind == "valid"
-                    and insp.owner is not None
-                    and insp.owner.get("token") == token
+                    and insp.info is not None
+                    and insp.info.get("token") == token
                     and (
                         stage_stat.st_ino == 0
                         or (insp.dev, insp.ino) == (stage_stat.st_dev, stage_stat.st_ino)
@@ -2084,7 +2137,7 @@ def _check_release_inspection(
         and (insp.dev, insp.ino) != (expected_dev, expected_ino)
     ):
         return False
-    if token is not None and (insp.owner is None or insp.owner.get("token") != token):
+    if token is not None and (insp.info is None or insp.info.get("token") != token):
         return False
     return True
 
@@ -2124,7 +2177,12 @@ def release_mkdir_lock(
         NotADirectoryError: If `lock_path` or `.<name>.locktmp` is a symlink,
             reparse point, or non-directory.
         OSError: On filesystem I/O failures (e.g., `EIO`, `EACCES`, `EROFS`, `ESTALE`)
-            or a same-inode directory with missing/corrupt `owner.json`.
+            or a same-inode directory with missing/corrupt `lock_info.json`.
+
+    See Also:
+        https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md
+        for design rationale and the `mkdir_lock/v1.0` format and protocol
+        specification.
     """
     path = _validate_lock_path(lock_path)
     with _serialize_in_process_release(path):
@@ -2260,17 +2318,39 @@ def mkdir_lock(
         NotADirectoryError: If `lock_path` or `.<name>.locktmp` is an existing
             symlink, NTFS junction/reparse point, or regular file.
         LockTimeoutError: If acquisition times out.
-        OSError: On unrecoverable filesystem errors during acquisition.
-            `OSError` during teardown release is logged at debug level and
-            suppressed so exceptions from the body are not masked.
+        OSError: On unrecoverable filesystem errors during acquisition, or
+            during teardown release after a normal (non-raising) exit from the
+            `with` block (so a stranded lock is never silently hidden). When the
+            body itself raises an exception, any secondary `OSError` during
+            teardown release is logged as a warning and suppressed so the body
+            exception is preserved. Callers that need to retry a failed release
+            without risking releasing a successor should use the split
+            `acquire_mkdir_lock()` / `lock.release()` API, which binds
+            `(token, dev, ino)` to the `MkdirLock` handle.
+
+    See Also:
+        https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md
+        for design rationale and the `mkdir_lock/v1.0` format and protocol
+        specification.
     """
     lease = acquire_mkdir_lock(
         lock_path, timeout=timeout, poll_interval=poll_interval, reclaim_dead=reclaim_dead
     )
+    body_failed = False
     try:
         yield
+    except BaseException:
+        body_failed = True
+        raise
     finally:
         try:
             lease.release()
-        except OSError:
-            log.debug("Could not release lock %s", lock_path, exc_info=True)
+        except OSError as exc:
+            if not body_failed:
+                raise
+            log.warning(
+                "Failed to release directory lock %s after body exception: %s",
+                lease.lock_path,
+                exc,
+                exc_info=True,
+            )

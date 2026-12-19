@@ -37,7 +37,7 @@ EXPECTED_PUBLIC_EXPORTS = frozenset(
         "AtomicVar",
         "DEFAULT_LOCK_TIMEOUT_S",
         "DEFAULT_LOCK_POLL_INTERVAL_S",
-        "LOCK_OWNER_FILE_NAME",
+        "LOCK_INFO_FILE_NAME",
         "LockTimeoutError",
         "MkdirLock",
         "acquire_mkdir_lock",

@@ -3,17 +3,17 @@
 This document is the design rationale and wire-format specification backing
 [`strif.mkdir_lock`](../src/strif/mkdir_lock.py). It is organized into two parts:
 
-- **Part 1: Rationale** — primary-source evidence on why `flock`-free filesystem locks
+- **Part 1: Rationale**—primary-source evidence on why `flock`-free filesystem locks
   are often preferable, how `strif.mkdir_lock` compares with Git’s lockfiles, how to
   choose the right concurrency tier, and a first-principles derivation of every piece of
   the protocol.
-- **Part 2: `strif` Directory Lock Format & Protocol Specification (`mkdir_lock/v1.0`)** —
+- **Part 2: `strif` Directory Lock Format and Protocol Specification (`mkdir_lock/v1.0`)**—
   the normative on-disk layout, ID grammar, JSON schemas, protocol rules, liveness rules,
   error boundaries, and major/minor compatibility rules.
 
 ---
 
-# Part 1: Rationale (First Principles & Primary-Source Evidence)
+# Part 1: Rationale (First Principles and Primary-Source Evidence)
 
 ## Why a `flock`-Free Filesystem Lock Is Often Preferable
 
@@ -116,9 +116,9 @@ The technical difference lies in **scope and crash recovery**:
 
 | Aspect | Git Lockfiles (`lockfile.h` / `lockfile.c` / `tempfile.c`) | `strif.mkdir_lock` (`mkdir_lock/v1.0`) |
 | --- | --- | --- |
-| **Underlying primitive** | Regular file created via `open(..., O_RDWR \| O_CREAT \| O_EXCL \| O_CLOEXEC, mode)` (`repo_create_tempfile_mode`), retrying `EEXIST` with jittered quadratic backoff (`lock_file_timeout`). | Pre-populated staging directory `.<name>.locktmp/stage-<id>/owner.json`, published in one atomic `os.rename(stage_dir, lock_path)` syscall. |
+| **Underlying primitive** | Regular file created via `open(..., O_RDWR \| O_CREAT \| O_EXCL \| O_CLOEXEC, mode)` (`repo_create_tempfile_mode`), retrying `EEXIST` with jittered quadratic backoff (`lock_file_timeout`). | Pre-populated staging directory `.<name>.locktmp/stage-<id>/lock_info.json`, published in one atomic `os.rename(stage_dir, lock_path)` syscall. |
 | **What it protects** | Updating a **single target file**: Git writes new contents directly into `<target>.lock` and commits and unlocks atomically via `rename("<target>.lock", "<target>")` (`commit_lock_file`). Readers stay unblocked. | **Arbitrary multi-file critical sections** (or read-modify-write sequences paired with `atomic_write_text()` / `atomic_output_file()`), separate from target data paths. |
-| **Owner metadata** | None by default. Optional `core.lockfilePid` writes a sibling `<target>~pid.lock` sidecar (`LOCK_PID_INFIX "~pid"`, valid on Windows and forbidden in Git refnames) strictly for diagnostic hints in `unable_to_lock_message()`. | Always born non-empty with self-identifying `owner.json` (`"format": "mkdir_lock/v1.0"`) inside `lock_path`, recording `(lock_name, token, host, boot_id, pidns, pid, create_time, start_ticks, acquired_at)`. |
+| **Owner metadata** | None by default. Optional `core.lockfilePid` writes a sibling `<target>~pid.lock` sidecar (`LOCK_PID_INFIX "~pid"`, valid on Windows and forbidden in Git refnames) strictly for diagnostic hints in `unable_to_lock_message()`. | Always born non-empty with self-identifying `lock_info.json` (`"format": "mkdir_lock/v1.0"`) inside `lock_path`, recording `(lock_name, token, acquired_at)` and nested `owner` identity `(pid, host, boot_id, pidns, create_time, start_ticks)`. |
 | **Crash cleanup** | `atexit(3)` and signal handlers (`tempfile.c`, gated on `p->owner == getpid()` so forked children never delete parent locks). **Zero automatic stale-lock breaking** after `SIGKILL` or power loss—operators inspect and remove `<target>.lock`. | **Fail-closed scoped dead-owner recovery** by default (`reclaim_dead=True`): quarantines strictly proven-dead local holders via `stale-<token>` tombstones and `guard-<id>` hazard pointers inside ephemeral `.<name>.locktmp/`, while never evicting live, remote, or ambiguous owners. Pass `reclaim_dead=False` for Git-style operator-only mode. |
 
 ## Choose the Right Concurrency Tier First
@@ -192,13 +192,13 @@ SMB shares, and `gcsfuse` (`ENOSYS`).
 However, POSIX and Windows lack **three atomic syscalls** that a naive directory lock
 secretly wishes existed:
 
-1. **No atomic `create_dir_with_file(path, owner.json)`:** A classic `mkdir(lock_path)`
-   followed by writing `owner.json` creates an empty-directory window. During that
+1. **No atomic `create_dir_with_file(path, lock_info.json)`:** A classic `mkdir(lock_path)`
+   followed by writing `lock_info.json` creates an empty-directory window. During that
    window, readers cannot tell whether `lock_path` is a fresh lock still initializing or
    a half-deleted directory, and POSIX `rename(non_empty_dir, existing_empty_dir)`
    silently overwrites an empty directory!
-   - **Solution — `stage-<id>/owner.json` + 1-syscall `os.rename(stage, lock_path)`:**
-     Every lock is born **non-empty** with complete, self-identifying `owner.json` in a
+   - **Solution—`stage-<id>/lock_info.json` and 1-syscall `os.rename(stage, lock_path)`:**
+     Every lock is born **non-empty** with complete, self-identifying `lock_info.json` in a
      single atomic syscall. Because POSIX `rename` onto a *non-empty* directory fails
      atomically with `ENOTEMPTY`/`EEXIST`, no second acquirer can ever overwrite a held
      lock.
@@ -208,20 +208,20 @@ secretly wishes existed:
    an actor can pause (OS preemption, GC, NFS stall). While paused, another actor can
    release or reclaim `T` and a live successor `S` can acquire `lock_path`. When the
    paused actor resumes:
-   - Calling `unlink(lock_path/owner.json)` + `rmdir(lock_path)` deletes `S`’s live lock.
+   - Calling `unlink(lock_path/lock_info.json)` + `rmdir(lock_path)` deletes `S`’s live lock.
    - Calling `os.rename(lock_path, unique_random_name)` moves `S`’s live lock out of the
      way and admits a second holder!
-   - **Solution — deterministic non-empty `stale-<token>/` tombstone:** Every release
+   - **Solution—deterministic non-empty `stale-<token>/` tombstone:** Every release
      (including self-release) and every dead-owner quarantine renames `lock_path` into
      the **token-deterministic** path `stale-<token>/`. The first actor to move token
-     `T` occupies `stale-<T>/` with `T`’s non-empty directory (`owner.json` inside). Any
+     `T` occupies `stale-<T>/` with `T`’s non-empty directory (`lock_info.json` inside). Any
      delayed second actor targeting `T` executes `os.rename(lock_path, stale-<T>)` and
      collides atomically against the non-empty `stale-<T>/` (`ENOTEMPTY`/`EEXIST`),
      leaving successor `S` untouched.
 3. **Tombstone lifetime versus cleanup (who can delete `stale-<T>/` safely?):**
    If a fast caller deletes `stale-<T>/` while a delayed actor is still poised to execute
    `os.rename(lock_path, stale-<T>)`, the deterministic collision barrier disappears.
-   - **Solution — `guard-<id>` hazard pointers + `clean-<id>` detach-first cleanup:**
+   - **Solution—`guard-<id>` hazard pointers and `clean-<id>` detach-first cleanup:**
      - Every actor that can ever execute `os.rename(lock_path, stale-<T>)` (every
        releaser, every dead-owner reclaimer, and every stale-tombstone pruner) **first**
        publishes a `guard-<id>` regular file naming `target_token: T` *before* its final
@@ -234,7 +234,7 @@ secretly wishes existed:
        `stale-<T>` stays intact for retention (`max(300s, timeout + 300s)`) and until no
        live/unknown guard protects `T`.
      - Detaching `stage-<id>` and `stale-<T>` to a private `clean-<id>` *before*
-       unlinking `owner.json` ensures a paused acquirer can never publish a
+       unlinking `lock_info.json` ensures a paused acquirer can never publish a
        partially-pruned empty `stage-<id>` into `lock_path`, and a paused releaser can
        never see an empty `stale-<T>`.
 
@@ -266,11 +266,11 @@ practical problems by construction:
 
 ## Operational Boundaries and Non-Goals
 
-- **Exclusive ownership of `lock_path`, `owner.json`, and `.<name>.locktmp/`:** POSIX
+- **Exclusive ownership of `lock_path`, `lock_info.json`, and `.<name>.locktmp/`:** POSIX
   `rename(non_empty_dir, existing_empty_dir)` silently overwrites an *empty* directory,
   whereas renaming onto a *non-empty* directory fails atomically (`ENOTEMPTY`/`EEXIST`).
   Never share `lock_path` with bare-`mkdir` callers, never create an empty directory at
-  `lock_path`, never delete `owner.json`, and never store unrelated files inside
+  `lock_path`, never delete `lock_info.json`, and never store unrelated files inside
   `lock_path` or `.<name>.locktmp/`.
 - **Not for object-store FUSE mounts (`gcsfuse`, `s3fs`, `rclone mount`):** Object-store
   FUSE layers do not implement POSIX directory locking semantics.
@@ -328,12 +328,14 @@ Claims in this document fall into two explicit evidence categories:
   and `mkdir_lock/v2.0` fail-closed isolation, sidecar verification, detach-first stage
   pruning, delayed cross-process self-release protection, mixed-case and `ESTALE`
   guard-scan fault injection, `NAME_MAX - 9` component-limit boundary checks, ambiguous
-  post-rename `EIO` reconciliation, `ESTALE` mtime-refresh deadline bounds, strict
-  release `EIO` propagation, mixed-timeout and concurrent-pruner hazard-guard races,
-  dual-missing Linux `pidns`, post-rename `KeyboardInterrupt` recovery, POSIX FIFO
-  `timeout=0` nonblocking reads, `chdir` with relative paths, README read-modify-write
-  `EIO`/`EACCES` preservation, and Windows NTFS junction/reparse-point and
-  `PermissionError` retry paths.
+  post-rename `EIO` and lost-reply `lock_info.json` `EIO`/`ESTALE` reconciliation,
+  `ESTALE` mtime-refresh deadline bounds, strict release `EIO` propagation, `mkdir_lock()`
+  normal-exit release `OSError` propagation and body-exception preservation, 5,000-digit
+  format-string and NUL/surrogate `lock_name` fail-closed tests, nested `owner` schema
+  validation, mixed-timeout and concurrent-pruner hazard-guard races, dual-missing Linux
+  `pidns`, post-rename `KeyboardInterrupt` recovery, POSIX FIFO `timeout=0` nonblocking
+  reads, `chdir` with relative paths, README read-modify-write `EIO`/`EACCES`
+  preservation, and Windows NTFS junction/reparse-point and `PermissionError` retry paths.
 - **Verified from primary source code, RFCs, and unit mocks (not live-executed against
   live network mounts):** NFSv3, NFSv4, SMB, and `gcsfuse`. Protocol handling for lost
   NFSv3 `RENAME` replies, NFS single-close flush errors, and Windows/Linux platform
@@ -382,7 +384,7 @@ Claims in this document fall into two explicit evidence categories:
 
 ---
 
-# Part 2: `strif` Directory Lock Format & Protocol Specification (`mkdir_lock/v1.0`)
+# Part 2: `strif` Directory Lock Format and Protocol Specification (`mkdir_lock/v1.0`)
 
 This specification defines the on-disk format and protocol invariants for
 `mkdir_lock/v1.0` (`LOCK_FORMAT_VERSION = "mkdir_lock/v1.0"`).
@@ -391,28 +393,28 @@ This specification defines the on-disk format and protocol invariants for
 
 For a lock at `<parent>/<name>`:
 
-- **`<parent>/<name>/`** — the mutex directory itself. Exists **only** while locked, and
+- **`<parent>/<name>/`**—the mutex directory itself. Exists **only** while locked, and
   contains exactly one regular file:
-  - **`<parent>/<name>/owner.json`** (`LOCK_OWNER_FILE_NAME`): JSON owner record
+  - **`<parent>/<name>/lock_info.json`** (`LOCK_INFO_FILE_NAME`): JSON lock info record
     (`<= 64 KiB`).
-- **`<parent>/.<name>.locktmp/`** — ephemeral administration directory on the same
+- **`<parent>/.<name>.locktmp/`**—ephemeral administration directory on the same
   filesystem mount. Created on demand and removed via atomic `os.rmdir()` whenever
   empty. All transient sidecars live exclusively inside this directory:
-  - **`stage-<id>/owner.json`** — staging directory containing `owner.json` before
+  - **`stage-<id>/lock_info.json`**—staging directory containing `lock_info.json` before
     1-syscall `os.rename()` into `<parent>/<name>/`.
-  - **`stale-<token>/owner.json`** — non-empty deterministic tombstone holding a
+  - **`stale-<token>/lock_info.json`**—non-empty deterministic tombstone holding a
     released or quarantined lock directory.
-  - **`clean-<id>/`** or **`clean-<id>`** — private detached directory for immediate
+  - **`clean-<id>/`** or **`clean-<id>`**—private detached directory for immediate
     release cleanup and detach-first pruning, or temporary regular file for atomic
     guard publication and filesystem clock probing.
-  - **`guard-<id>`** — regular-file hazard pointer protecting `stale-<token>/` while a
+  - **`guard-<id>`**—regular-file hazard pointer protecting `stale-<token>/` while a
     release, dead-owner quarantine, or pruner is active.
 
 In steady state:
 
 - **Unlocked (uncontended):** `<parent>` contains neither `<name>/` nor
   `.<name>.locktmp/`.
-- **Locked (uncontended):** `<parent>` contains only `<name>/` (with `owner.json` inside).
+- **Locked (uncontended):** `<parent>` contains only `<name>/` (with `lock_info.json` inside).
 - **Contended or post-crash:** `<parent>` contains at most `<name>/` and one
   `.<name>.locktmp/` directory.
 
@@ -444,26 +446,31 @@ Generated tokens and sidecar IDs use `strif`’s timestamped base36 format:
 - Random suffix: 96 bits of cryptographic randomness (`secrets.randbits(96)`) encoded in
   lowercase base36 `[0-9a-z]` (1–19 characters; regex
   `^[0-9]{8}T[0-9]{6}Z-[0-9]{6}-[0-9a-z]{1,24}$`).
-- `owner.json` token parser accepts safe ASCII tokens matching `^[A-Za-z0-9_-]{1,64}$`;
+- `lock_info.json` token parser accepts safe ASCII tokens matching `^[A-Za-z0-9_-]{1,64}$`;
   automated sidecar pruning strictly matches only generated timestamped base36 entries
   (`^(stage|stale|clean)-[0-9]{8}T[0-9]{6}Z-[0-9]{6}-[0-9a-z]{1,24}$`).
 
 ## JSON Schemas (`<= 64 KiB` UTF-8)
 
-### `owner.json` (inside `<name>/`, `stage-<id>/`, `stale-<token>/`, `clean-<id>/`)
+Both `lock_info.json` and `guard-<id>` embed the same nested `"owner"` process-identity
+object, recording `(pid, host, boot_id, pidns, create_time, start_ticks)`.
+
+### `lock_info.json` (inside `<name>/`, `stage-<id>/`, `stale-<token>/`, `clean-<id>/`)
 
 ```json
 {
   "format": "mkdir_lock/v1.0",
   "lock_name": "index.lock",
   "token": "20261219T143012Z-481920-k8f2x9q1m0v7c3b5p4n",
-  "host": "worker-01.example",
-  "boot_id": "550e8400-e29b-41d4-a716-446655440000",
-  "pidns": "pid:[4026531836]",
-  "pid": 12345,
-  "create_time": 1766154600.125,
-  "start_ticks": 987654,
-  "acquired_at": "2026-12-19T14:30:12Z"
+  "acquired_at": "2026-12-19T14:30:12.481920Z",
+  "owner": {
+    "pid": 12345,
+    "host": "worker-01.example",
+    "boot_id": "550e8400-e29b-41d4-a716-446655440000",
+    "pidns": "pid:[4026531836]",
+    "create_time": 1766154600.125,
+    "start_ticks": 987654
+  }
 }
 ```
 
@@ -472,13 +479,14 @@ Generated tokens and sidecar IDs use `strif`’s timestamped base36 format:
 | `format` | `str` | Self-identifying wire format (`"mkdir_lock/v1.0"`). |
 | `lock_name` | `str` | Exact basename of `lock_path` at acquisition time. |
 | `token` | `str` | Unique per-acquisition token (generated timestamped base36 ID). |
-| `host` | `str` | Local hostname (`platform.node()`). |
-| `boot_id` | `str \| null` | OS boot session ID (Linux `boot_id`, macOS `kern.bootsessionuuid` / `boot:<epoch>`, Windows `boot:<epoch>`). |
-| `pidns` | `str \| null` | Linux PID namespace link target (`pid:[...]`); `null` on non-Linux. |
-| `pid` | `int` | Owning process ID (`os.getpid()`). |
-| `create_time` | `float \| null` | Process creation timestamp (Unix seconds). |
-| `start_ticks` | `int \| null` | Monotonic Linux `/proc/<pid>/stat` field 22 ticks (`null` on non-Linux). |
-| `acquired_at` | `str` | UTC ISO 8601 staging timestamp (`YYYY-MM-DDTHH:MM:SSZ`). |
+| `acquired_at` | `str` | UTC ISO 8601 staging timestamp (`YYYY-MM-DDTHH:MM:SS.ffffffZ`). |
+| `owner` | `object` | Nested process-identity object (required: integer `pid` and string `host`). |
+| `owner.pid` | `int` | Owning process ID (`os.getpid()`). |
+| `owner.host` | `str` | Local hostname (`platform.node()`). |
+| `owner.boot_id` | `str \| null` | OS boot session ID (Linux `boot_id`, macOS `kern.bootsessionuuid` / `boot:<epoch>`, Windows `boot:<epoch>`). |
+| `owner.pidns` | `str \| null` | Linux PID namespace link target (`pid:[...]`); `null` on non-Linux. |
+| `owner.create_time` | `float \| null` | Process creation timestamp (Unix seconds). |
+| `owner.start_ticks` | `int \| null` | Monotonic Linux `/proc/<pid>/stat` field 22 ticks (`null` on non-Linux). |
 
 ### `guard-<id>` (regular file inside `.<name>.locktmp/`)
 
@@ -488,13 +496,14 @@ Generated tokens and sidecar IDs use `strif`’s timestamped base36 format:
   "kind": "reclaim_guard",
   "lock_name": "index.lock",
   "target_token": "20261219T143012Z-481920-k8f2x9q1m0v7c3b5p4n",
-  "host": "worker-01.example",
-  "boot_id": "550e8400-e29b-41d4-a716-446655440000",
-  "pidns": "pid:[4026531836]",
-  "pid": 12346,
-  "create_time": 1766154605.5,
-  "start_ticks": 988100,
-  "created_at": "2026-12-19T14:30:15Z"
+  "owner": {
+    "pid": 12346,
+    "host": "worker-01.example",
+    "boot_id": "550e8400-e29b-41d4-a716-446655440000",
+    "pidns": "pid:[4026531836]",
+    "create_time": 1766154605.5,
+    "start_ticks": 988100
+  }
 }
 ```
 
@@ -524,7 +533,7 @@ Staged via `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` into
 ### 2. Acquire (`acquire_mkdir_lock`)
 
 1. Ensure `<parent>` exists (`mkdir(parents=True, exist_ok=True)`).
-2. Stage `.<name>.locktmp/stage-<token>/owner.json` (detaching `fd` before `os.close()`
+2. Stage `.<name>.locktmp/stage-<token>/lock_info.json` (detaching `fd` before `os.close()`
    so NFS flush errors on `close()` are never masked by a second `os.close()`). Capture
    `(dev, ino)` via `lstat(stage_dir)`.
 3. Attempt atomic publication via `os.rename(stage_dir, lock_path)` (retrying Windows
@@ -535,9 +544,13 @@ Staged via `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` into
      any `BaseException` fires during post-commit steps, release the newly committed
      handle before re-raising.
    - **`FileNotFoundError` (lost NFSv3 `RENAME` reply or pruned stage):** If `stage_dir`
-     still exists, re-raise. Otherwise inspect `lock_path`: if `token` and `(dev, ino)`
-     match our stage, recover and complete commit; else rebuild a fresh `stage-<new_id>`
-     if time remains before `deadline`.
+     still exists, re-raise. Otherwise inspect `lock_path` strictly
+     (`raise_on_error=True`, propagating genuine I/O failures such as `EIO`/`ESTALE` from
+     opening, stating, or reading `lock_info.json` while `rename_attempted` and
+     `(token, dev, ino)` remain intact for outer `BaseException` reconciliation): if
+     `token` and `(dev, ino)` match our stage, recover and complete commit; else clear
+     `rename_attempted` and rebuild a fresh `stage-<new_id>` if time remains before
+     `deadline`.
    - **Contention (`FileExistsError`, `ENOTEMPTY`, `EEXIST`):** Clear `rename_attempted`
      and inspect `lock_path`:
      - `not_a_dir`: raise `NotADirectoryError` immediately without spinning.
@@ -563,7 +576,7 @@ protocol serialized per canonical path within the local process:
 1. Inspect `lock_path` strictly (`raise_on_error=True`). Return `False` on confirmed
    absence or `(token, dev, ino)` mismatch; raise `NotADirectoryError` on non-dir/symlink;
    raise `OSError` on I/O failures (`EIO`, `EACCES`, `EROFS`, `ESTALE`) or corrupt
-   same-inode `owner.json`.
+   same-inode `lock_info.json`.
 2. Publish `.<name>.locktmp/guard-<id>` naming `target_token` (`raise_on_error=True`).
 3. Inside `try: ... finally: unlink(guard); _try_remove_empty_locktmp`:
    - Re-inspect `lock_path` (`raise_on_error=True`) and re-verify `(token, dev, ino)`.
@@ -587,6 +600,15 @@ protocol serialized per canonical path within the local process:
        collides atomically and cannot displace a successor.
    - Return `True`.
 
+**Context manager teardown (`mkdir_lock()`):** On a normal (non-raising) exit from a
+`with mkdir_lock(...)` block, any `OSError` raised by `lease.release()` (such as `ENOSPC`
+or a read-only `.<name>.locktmp/`) propagates to the caller so a live stranded lock is
+never hidden. When the block body itself raised an exception, any secondary `OSError`
+from `lease.release()` is logged as a warning and suppressed so the original body
+exception is preserved. Callers that need to retry a failed release without risking
+releasing a successor should use the split `acquire_mkdir_lock()` / `lock.release()` API,
+whose `MkdirLock` handle stays bound to `(token, dev, ino)`.
+
 ### 4. Dead-Owner Quarantine (`reclaim_dead=True`)
 
 1. Publish `.<name>.locktmp/guard-<id>` naming the dead `target_token`.
@@ -606,17 +628,18 @@ protocol serialized per canonical path within the local process:
 2. Match only generated timestamped base36 names (`stage-<id>`, `stale-<id>`,
    `clean-<id>`) and check `age > max(300s, timeout + 300s)` against filesystem time.
 3. Before mutating any sidecar directory (and again after detaching to `clean-<id>`):
-   - Require the directory to contain **only** `owner.json` (or be empty for
+   - Require the directory to contain **only** `lock_info.json` (or be empty for
      `stage-*`/`clean-*`; empty `stale-*` is skipped).
    - Require valid JSON `<= 64 KiB` with compatible `"format"` (`mkdir_lock/v1.<minor>`),
-     matching `lock_name` (exact match, or `lstat`-verified non-symlink `(dev, ino)`
-     alias of `.<name>.locktmp` on case-insensitive/Unicode-normalizing volumes,
-     rejecting path separators and `.`/`..`), and `token == suffix` (for
+     valid nested `"owner"` (`pid: int`, `host: str`), matching `lock_name` (exact match,
+     or `lstat`-verified non-symlink `(dev, ino)` alias of `.<name>.locktmp` on
+     case-insensitive/Unicode-normalizing volumes, rejecting embedded NULs, unrepresentable
+     names, path separators, and `.`/`..`), and `token == suffix` (for
      `stage-*`/`stale-*`).
    - Skip symlinks, NTFS reparse points, multi-file directories, unrelated records,
-     records missing `lock_name`, and incompatible major versions untouched.
+     records missing `lock_name` or `"owner"`, and incompatible major versions untouched.
 4. Detach expired `stage-*` and `stale-*` to a unique `clean-<new_id>` via `os.rename()`
-   **before** unlinking `owner.json`.
+   **before** unlinking `lock_info.json`.
 5. Before pruning any expired `stale-<T>`:
    - Scan `.<name>.locktmp/` for all `guard-*` entries (`prune_dead=True`).
    - Skip if `block_all` is `True` or `T in blocked_tokens`.
@@ -657,7 +680,7 @@ even on minimal Python builds without `_ctypes`):
   `NAME_MAX - 9` fail immediately with `ENAMETOOLONG` at acquisition before any lock is
   published.
 - **Symlinks, NTFS junctions, and FIFOs:** POSIX opens `lock_path`, `.<name>.locktmp/`,
-  `owner.json`, and `guard-*` with `O_NOFOLLOW | O_CLOEXEC` (and `O_NONBLOCK` for files,
+  `lock_info.json`, and `guard-*` with `O_NOFOLLOW | O_CLOEXEC` (and `O_NONBLOCK` for files,
   verifying `S_ISREG` before reading so planted FIFOs never hang even `timeout=0`).
   Windows checks `S_ISLNK`, `st_reparse_tag`, and `FILE_ATTRIBUTE_REPARSE_POINT`.
 - **`ESTALE` fail-closed:** On `guard-*` open/`fstat`/`read` (or listing `locktmp`),
@@ -665,17 +688,21 @@ even on minimal Python builds without `_ctypes`):
   `OSError` return `"unreadable"` (`block_all = True`), preserving tombstones. In
   `_refresh_verified_dead_dir_mtime`, `ESTALE` returns `"failed"` (or raises under
   `raise_on_error=True`), never `"absent"`.
+- **Malformed metadata fail-closed:** Embedded NUL bytes, path separators, `.`/`..`, and
+  unrepresentable names in `lock_name`, missing or invalid `"owner"` sub-objects, and
+  oversized format-version digit strings are rejected as invalid metadata without raising
+  `ValueError` or `UnicodeEncodeError`, leaving unrecognized records intact on disk.
 - **Exception hierarchy:** `LockTimeoutError` inherits from `RuntimeError`, not
   `OSError`, so filesystem `except OSError:` handlers never accidentally swallow a
   timeout.
 
-## Format Versioning & Compatibility
+## Format Versioning and Compatibility
 
-Every `owner.json` and `guard-<id>` record carries a self-identifying `"format"` field
+Every `lock_info.json` and `guard-<id>` record carries a self-identifying `"format"` field
 matching:
 
 ```text
-^mkdir_lock/v([1-9][0-9]*)\.([0-9]+)$
+^mkdir_lock/v([1-9][0-9]{0,8})\.([0-9]{1,9})$
 ```
 
 The current wire format is `"mkdir_lock/v1.0"` (`major = 1, minor = 0`).

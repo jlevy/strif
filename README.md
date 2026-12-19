@@ -1,6 +1,6 @@
 # strif
 
-Strif is a compact (\~4,900 lines across 6 modules) library of \~50 string, file, and
+Strif is a compact (\~5,000 lines across 6 modules) library of \~50 string, file, and
 concurrency utilities for modern Python (3.11+). It has **zero dependencies**.
 
 It is simply a few functions and tricks that have repeatedly shown value in various
@@ -367,8 +367,8 @@ rename:
 
   Context manager holding an exclusive directory lock at `lock_path` (auto-creating
   missing parent directories, unlike `atomic_output_file()` which defaults to
-  `make_parents=False`). Implements the `strif` Directory Lock Format & Protocol
-  Specification (`mkdir_lock/v1.0`): stages `owner.json` inside an ephemeral
+  `make_parents=False`). Implements the `strif` Directory Lock Format and Protocol
+  Specification (`mkdir_lock/v1.0`): stages `lock_info.json` inside an ephemeral
   `.<name>.locktmp/` directory using UTC-timestamped base36 IDs and publishes it to
   `lock_path` in one atomic `os.rename()` syscall, removing `.<name>.locktmp/` whenever
   empty. With `reclaim_dead=True` (default), holders strictly proven dead on the local
@@ -376,13 +376,16 @@ rename:
   into non-empty `stale-<token>` tombstones protected by `guard-<id>` hazard pointers;
   live local holders, remote holders, and records with missing or mismatched scope are
   never evicted by age. Pass `reclaim_dead=False` for Git-style operator-only fail-closed
-  mode.
+  mode. On normal exit from the `with` block, `OSError` during release propagates so a
+  stranded lock is never hidden; if the body itself raised an exception, that exception
+  is preserved and the secondary release failure is logged as a warning.
 
 - **`acquire_mkdir_lock(...) -> MkdirLock`** and **`release_mkdir_lock(lock_path, ...)`**
 
   Split acquire/release API returning a token- and inode-bound `MkdirLock` handle whose
-  `.release()` safely releases only its own acquisition. Raises `LockTimeoutError` if the
-  lock cannot be acquired within `timeout`, and `NotADirectoryError` immediately if
+  `.release()` safely releases only its own acquisition—use this API when you need to
+  retry a failed unlock without risking releasing a successor. Raises `LockTimeoutError`
+  if the lock cannot be acquired within `timeout`, and `NotADirectoryError` immediately if
   `lock_path` is a symlink, NTFS junction/reparse point, or regular file.
 
 ### Why `mkdir_lock` (and Why Not `flock`)?
@@ -405,23 +408,25 @@ Like Git’s `O_CREAT | O_EXCL` `.lock` files, `mkdir_lock` deliberately rejects
 advisory locks in favor of visible, crash-inspectable filesystem paths without kernel
 `lockd` state or age-based breaking. It generalizes that philosophy to arbitrary
 multi-file critical sections via 1-syscall staged directory rename with atomic
-`owner.json` and fail-closed scoped dead-owner recovery (`reclaim_dead=False` matches
+`lock_info.json` and fail-closed scoped dead-owner recovery (`reclaim_dead=False` matches
 Git’s operator-only mode).
 
 For full primary-source kernel evidence, the Git lockfile comparison, first-principles
-protocol rationale, and the `strif` Directory Lock Format & Protocol Specification
-(`mkdir_lock/v1.0`), see [docs/file-locking.md](docs/file-locking.md). Use `mkdir_lock` as
-the default filesystem mutex on both local and shared POSIX mounts; for high-frequency
-single-host coordination prefer a single-writer daemon or SQLite, and for object storage
-or high-frequency multi-host writes use a database or object-store conditional writes.
+protocol rationale, and the `strif` Directory Lock Format and Protocol Specification
+(`mkdir_lock/v1.0`), see [docs/mkdir-lock-reference.md](docs/mkdir-lock-reference.md). Use
+`mkdir_lock` as the default filesystem mutex on both local and shared POSIX mounts; for
+high-frequency single-host coordination prefer a single-writer daemon or SQLite, and for
+object storage or high-frequency multi-host writes use a database or object-store
+conditional writes.
 
 > [!NOTE]
 >
-> `mkdir_lock()` exclusively owns `lock_path`, `<lock_path>/owner.json`, and its ephemeral
-> administration directory `.<name>.locktmp/` (POSIX `rename` overwrites an existing empty
-> directory). Never create a bare empty directory at `lock_path`, delete `owner.json`, or
-> place other files inside `lock_path` or `.<name>.locktmp/`. Not suitable for
-> object-store FUSE mounts (`gcsfuse`, `s3fs`), which lack atomic directory rename.
+> `mkdir_lock()` exclusively owns `lock_path`, `<lock_path>/lock_info.json`, and its
+> ephemeral administration directory `.<name>.locktmp/` (POSIX `rename` overwrites an
+> existing empty directory). Never create a bare empty directory at `lock_path`, delete
+> `lock_info.json`, or place other files inside `lock_path` or `.<name>.locktmp/`. Not
+> suitable for object-store FUSE mounts (`gcsfuse`, `s3fs`), which lack atomic directory
+> rename.
 
 Recommended naming and `.gitignore` rules (name locks `*.lock`, such as
 `state/index.lock`; their ephemeral administration directories match `.*.locktmp/`):
@@ -552,36 +557,57 @@ See the full migration details and pre-`3.2.0` cache-key compatibility helper in
 
 ## FAQ
 
-### Why bother, if it’s so short?
+### Why bother, if it’s so small?
 
-Because it saves time, prevents subtle bugs and boilerplate repetition, and has zero
-runtime dependencies.
+Small utilities are where subtle bugs hide—and where both humans and coding agents spend
+hours re-solving the same problems. Writing atomic file replacement with cross-platform
+cleanup, case-insensitive sortable IDs, safe backup rotation, or cross-platform file
+locking from scratch repeatedly hits the same edge cases: partial writes on crash,
+Windows rename and permission races, symlink traps, `flock` silently degrading to
+host-local on NFS, or `fcntl` dropping locks across threads.
+
+With `strif`, humans and coding agents get vetted, zero-dependency implementations they
+can adopt in one import instead of re-implementing and debugging those edge cases in every
+project. Because the whole library is \~5,000 lines of pure standard-library Python across
+6 modules with zero runtime dependencies, a developer or agent can audit the relevant
+module in minutes—or copy a standalone file like `mkdir_lock.py` directly if they prefer
+not to add a dependency.
 
 ### Are there other libraries that offer these utilities?
 
-Yes. Standard library support has improved (for example `textwrap.shorten()` for
-word-aware truncation), and [boltons](https://github.com/mahmoud/boltons) provides a much
-larger suite of utilities. The
-[atomicwrites](https://github.com/untitaker/python-atomicwrites) library is similar to
-`atomic_output_file()` but is no longer maintained. If you prefer not to take a
-dependency, the functions are small enough to copy directly.
+Yes, for parts of the library:
+
+- **Standard library:** `textwrap.shorten()` covers word-aware truncation (though `strif`
+  also offers `abbrev_list()` and `single_line()`), and `tempfile` and `hashlib` provide
+  the underlying primitives `strif` wraps ergonomically.
+- **General utility suites:** [boltons](https://github.com/mahmoud/boltons) covers a much
+  broader set of utilities; `strif` is intentionally much smaller and focused on everyday
+  strings, IDs, hashing, atomic files, and file locking.
+- **Atomic writes:** [atomicwrites](https://github.com/untitaker/python-atomicwrites) is
+  similar to `atomic_output_file()` but is no longer maintained.
+- **File locking:** Libraries like `filelock` and `portalocker` wrap OS advisory locks
+  (`flock`/`fcntl`/`LockFileEx`), which carry NFS/FUSE silent host-local fallbacks,
+  `lockd` wedge risks, and thread/unlink traps. `strif.mkdir_lock` provides a
+  `flock`-free, pure-stdlib filesystem mutex instead (see
+  [docs/mkdir-lock-reference.md](docs/mkdir-lock-reference.md)).
 
 ### Is it tested and mature?
 
-Yes, with a distinction between core and newer paths. The long-standing string, hashing,
-ID, and atomic-write utilities have been used in production for years; the hardened
-`move_file()` and backup-rotation paths were updated in `v3.2.0`, and `mkdir_lock()` adds
-cross-platform filesystem locking. All 50 public exports are covered by a cross-platform
-test suite that includes failure-injection and concurrency tests. CI runs linting, type
-checking, and packaged-artifact verification on Linux, and runs the test suite across
-Linux (Python 3.11–3.15), macOS, and Windows.
+The core string, hashing, ID, and atomic-write utilities have been used in production for
+years; `move_file()` and backup rotation were hardened in `v3.2.0`, and `mkdir_lock()`
+adds cross-platform filesystem locking with the `mkdir_lock/v1.0` format and protocol
+specification. All 50 public exports are covered by a cross-platform test suite including
+multi-process stress tests, fault injection, and isolated README example execution. CI
+runs linting, type checking (BasedPyright, Ruff, codespell), and packaged sdist and wheel
+verification on Linux, and runs the test suite across Linux (Python 3.11–3.15), macOS, and
+Windows.
 
 * * *
 
 ## Development
 
 For cross-platform file locking research and protocol details, see
-[file-locking.md](docs/file-locking.md).
+[mkdir-lock-reference.md](docs/mkdir-lock-reference.md).
 
 For how to install uv and Python, see [installation.md](docs/installation.md).
 
