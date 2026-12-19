@@ -402,11 +402,12 @@ boundary below):
   (`mkdir_lock/v1.0`): it stages `lock_info.json` inside an ephemeral `.<name>.locktmp/`
   directory, publishes it to `lock_path` in one atomic `os.rename()`, and removes
   `.<name>.locktmp/` whenever it is empty. With `reclaim_dead=True` (the default), a
-  holder proven dead on this machine and in the same PID namespace (in this boot, or in
-  an earlier boot) is reclaimed; live, remote, and ambiguous holders are never evicted
-  by age. Pass `reclaim_dead=False` for Git-style operator-only mode, which acts on no
-  liveness inference at all. Calling the yielded lock’s `release()` inside the block
-  ends the critical section early, and the block then skips its own release. On a normal exit from the block, a release `OSError`
+  holder proven dead on this machine and in the same PID namespace (in this boot, or,
+  outside containers, in an earlier boot) is reclaimed; live, remote, and ambiguous
+  holders are never evicted by age. Pass `reclaim_dead=False` for Git-style
+  operator-only mode, which acts on no liveness inference at all. Calling the yielded
+  lock’s `release()` inside the block ends the critical section early, and the block
+  then skips its own release. On a normal exit from the block, a release `OSError`
   propagates so a stranded lock is never hidden, and a lock that was no longer held
   raises `LockLostError`, because the critical section may not have been exclusive. If
   the body raised, its exception propagates and either condition is logged as a
@@ -472,15 +473,23 @@ conditional writes.
 - **Recovery is local.** Only a holder proven dead on this machine (the same host name
   and machine ID) and in the same PID namespace is reclaimed, in this boot or in an
   earlier boot. The machine ID is a keyed hash of `/etc/machine-id`, the macOS hardware
-  UUID, or the Windows `MachineGuid`; the raw ID is never written. After a container
-  restart, a crash on another host, or a reboot of a machine without a readable machine
-  ID, the lock stays held until an operator releases it. Reclaiming assumes machine IDs
-  are unique among the machines that share the directory: regenerate a machine ID baked
-  into a cloned image, or use `reclaim_dead=False` for fleets of snapshot-cloned VMs.
+  UUID, or the Windows `MachineGuid`; the raw ID is never written. A container reads its
+  image’s machine ID and often has a fixed host name, so on Linux an earlier boot is
+  proven only in the initial PID namespace: a container or WSL2 distribution never
+  reclaims a lock across a reboot. After a container restart or a reboot under a
+  container, a crash on another host, or a reboot of a machine without a readable machine
+  ID, the lock stays held until an operator releases it. Processes that share a PID
+  namespace but read different machine IDs (a pod that shares its PID namespace) never
+  reclaim each other’s locks. Reclaiming assumes machine IDs are unique among the
+  machines that share the directory: regenerate a machine ID baked into a cloned image,
+  or use `reclaim_dead=False` for fleets of snapshot-cloned VMs.
 
-- **Durability.** The record is flushed to disk before the lock is published, so after a
-  power loss the lock path holds either nothing or a complete record, which the
-  earlier-boot rule then reclaims.
+- **Durability.** The record is flushed to disk before the lock is published, so on
+  filesystems and drives that honor the flush, a power loss leaves the lock path holding
+  either nothing or a complete record, which is reclaimed once its holder can be proven
+  dead (see above). On macOS, `fsync()` does not flush the drive’s write cache, so a
+  power loss there can still leave an empty record, which an operator removes as the
+  lock reference describes.
 
 - **Operator release.** `LockTimeoutError` names the holder and its token. Once you have
   confirmed that the holder process is no longer running, call
@@ -678,14 +687,18 @@ For file locking, [filelock](https://github.com/tox-dev/filelock) and
 [portalocker](https://github.com/wolph/portalocker) wrap OS advisory locks
 (`flock`/`fcntl`/`LockFileEx`), which can silently degrade to host-local locks on NFS and
 FUSE mounts. filelock also ships `SoftFileLock`, which, like `mkdir_lock()`, takes no OS
-lock: it creates the lock file exclusively and treats its existence as the lock. Recent
-releases record the holder’s PID and host name and break a lock whose same-host PID is
-gone (or, with a `lifetime`, any lock old enough, live holder or not). `mkdir_lock()`
-scopes that proof to one machine, boot, and PID namespace, never breaks a lock by age,
-and releases and reclaims by atomic renames into tombstones guarded against a delayed
-second actor; see the
+lock: it creates the lock file exclusively and treats its existence as the lock. As of
+filelock 4.7.0 (December 2026), its record names the holder’s PID, host name (with a
+PID-namespace suffix outside the initial namespace), and start time (on Linux, combined
+with the boot ID), and it breaks a lock whose holder is gone from a host of the same
+name. Two differences remain. filelock identifies a machine by host name alone, so a
+second machine with the same name counts as this one, where `mkdir_lock()` also requires
+a matching machine ID. And filelock breaks locks by age (any lock older than an optional
+`lifetime`, and a malformed record left unchanged for 2 seconds), where `mkdir_lock()`
+never does. `mkdir_lock()` also releases and reclaims by atomic renames into tombstones
+guarded against a delayed second actor; see the
 [lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md)
-for the comparison.
+for the design.
 
 If you don’t want the dependency on strif, also feel free to just copy the bit you want!
 They’re short.

@@ -338,23 +338,46 @@ practical problems by construction:
 
 - **Recovery is local-scope.** `reclaim_dead=True` reclaims only a holder proven dead on
   this machine (the same host name and machine ID) and in the same PID namespace, either
-  in this boot or in an earlier boot (see the liveness rules in Part 2). After a
-  container restart (a new PID namespace), a reboot of a machine whose machine ID cannot
-  be read, or a crash on another host sharing the mount, the lock stays held until an
-  operator releases it. That is the same end state as an NLM dead-client wedge, but the
-  lock is a visible directory naming its holder, and one token-bound call releases it
-  (see Operator Recovery).
+  in this boot or in an earlier boot; on Linux an earlier boot is proven only in the
+  initial PID namespace (see the liveness rules in Part 2). After a container restart (a
+  new PID namespace), a reboot of the host under a container or WSL2 distribution, a
+  reboot of a machine whose machine ID cannot be read, or a crash on another host sharing
+  the mount, the lock stays held until an operator releases it. That is the same end
+  state as an NLM dead-client wedge, but the lock is a visible directory naming its
+  holder, and one token-bound call releases it (see Operator Recovery).
 - **Machine IDs must be unique.** The liveness scope assumes that a host name and a
   machine ID (a keyed hash of `/etc/machine-id`, the macOS hardware UUID, or the Windows
-  `MachineGuid`) together identify one machine among those sharing the directory. A
-  record with this machine's name, machine ID, and PID namespace but another exact boot
-  ID is taken as proof that its owner exited, and on Windows such a record's PID is
-  probed on this machine. Same-named machines cloned from an image with a baked machine
-  ID (an `/etc/machine-id` copied into the image, a Windows image cloned without
-  `sysprep`) could therefore take each other's live locks; regenerate the machine ID on
-  first boot (for example with `systemd-machine-id-setup`), or pass `reclaim_dead=False`.
-  Snapshot-cloned VMs (microVM snapshots, instant clones, CRIU restores) can share a boot
-  ID as well. `localhost` and its variants never qualify for the earlier-boot rule.
+  `MachineGuid`) together identify one machine among those sharing the directory. On
+  Linux (in the initial PID namespace) and on macOS, a record with this machine's name
+  and machine ID but another exact boot ID is taken as proof that its owner exited. On
+  Windows, any record with this machine's name and machine ID has its PID probed here,
+  so the rule also relies on every process that records this `MachineGuid` being
+  visible to `OpenProcess` on this machine. Same-named machines cloned from an image
+  with a baked machine ID (an `/etc/machine-id` copied into the image, a Windows image
+  cloned without `sysprep`) could therefore take each other's live locks; regenerate the
+  machine ID on first boot (for example with `systemd-machine-id-setup`), or pass
+  `reclaim_dead=False`. A process that runs in the initial PID namespace but reads an
+  image's machine ID (a container started with the host's PID namespace, as with
+  `--pid=host`) is such a clone too. Snapshot-cloned VMs (microVM snapshots, instant
+  clones, CRIU restores) can share a boot ID as well. `localhost` and its variants never
+  qualify for the earlier-boot rule.
+- **Containers never reclaim across a reboot.** A container reads its image's machine
+  ID, not its host's, and an image that installed `systemd` or `dbus` ships one, so every
+  container from that image has the same machine ID on every host; its host name is often
+  fixed too (`--hostname`, a StatefulSet pod name). On Linux the earlier-boot rule
+  therefore applies only in the initial PID namespace: every boot's initial namespace has
+  the same fixed number, while any other namespace is numbered when it is created, from
+  numbers the kernel recycles, so an equal number on another boot or host proves nothing.
+  A container, an LXC or `systemd-nspawn` system container, or a WSL2 distribution never
+  reclaims a lock across a reboot of its host: an operator releases it (see Operator
+  Recovery). Within one boot, a container's dead holders are reclaimed as usual, because
+  the boot ID differs on every other host. Processes that share a PID namespace but read
+  different machine IDs (containers in a pod with `shareProcessNamespace`, a `--pid=host`
+  tool and its host) are outside each other's scope, so neither reclaims the other's dead
+  locks, which fails closed. Windows records have no PID-namespace field, so none of this
+  covers Windows containers, which have not been tested: containers that share one
+  `MachineGuid` must be able to see each other's processes, or pass
+  `reclaim_dead=False`.
 - **`reclaim_dead=False` acts on no liveness inference.** It reclaims no lock and deletes
   no guard, and every guard blocks the tombstone it protects. Leftovers of crashed
   processes then stay until a `reclaim_dead=True` caller or an operator removes them.
@@ -383,12 +406,21 @@ practical problems by construction:
 - **Parent directories.** The parent of `lock_path` must exist unless the caller passes
   `make_parents=True`, so a mistyped path or an unmounted share fails instead of
   silently yielding a private lock.
-- **Durability.** The staged record, and on POSIX its directory, is flushed with
-  `fsync()` before the commit rename. After an unclean shutdown, `lock_path` therefore
-  holds either nothing or a complete record, which the earlier-boot rule reclaims.
-  Sidecars whose data was lost (zero-length records and guards) are pruned after the
-  retention period. Releases are not flushed: a release lost in a crash leaves the lock
-  to the same recovery.
+- **Durability.** The staged record, and on POSIX its directory, is flushed before the
+  commit rename (rule 2.2). On filesystems and drives that honor the flush, `lock_path`
+  therefore holds either nothing or a complete record after an unclean shutdown, and
+  rule 6 reclaims that record once it proves the owner dead: by the earlier-boot rule on
+  macOS and in Linux's initial PID namespace, by the PID probe on Windows, and never with
+  `reclaim_dead=False` (see Recovery is local-scope). Two cases fall outside that
+  guarantee. A filesystem that reports that it cannot flush (rule 2.2) gets no flush and
+  no warning. On macOS, `fsync()` hands the data to the drive without flushing the
+  drive's write cache, so after a power loss the commit rename can survive while the
+  record does not. Only `fcntl(F_FULLFSYNC)` orders them, at a cost that can reach tens
+  of milliseconds per acquisition, which this library does not pay (SQLite also leaves
+  its `fullfsync` pragma off by default); a record emptied that way is unexpected content
+  (Operator Recovery, step 2). Sidecars whose data was lost (zero-length records and
+  guards) are pruned after the retention period. Releases are not flushed: a release
+  lost in a crash leaves the lock to the same recovery.
 - **Cost.** On Linux ext4, `strace -c` over 300 uncontended cycles, less 100 cycles,
   counts 136 system calls per acquire-and-release cycle with CPython 3.14: most act on
   the lock's two directories, and the rest read `/proc` to build the owner records and
@@ -405,8 +437,8 @@ practical problems by construction:
 ## Operator Recovery
 
 When a holder cannot be proven dead automatically (another host, a container restart, a
-machine whose machine ID cannot be read, or `reclaim_dead=False`), acquisition fails with
-`LockTimeoutError`.
+reboot under a container, a machine whose machine ID cannot be read, or
+`reclaim_dead=False`), acquisition fails with `LockTimeoutError`.
 Its message, its `holder_token` attribute, and `<lock_path>/lock_info.json` name the
 holder and its token.
 
@@ -485,9 +517,13 @@ Claims in this document fall into two evidence categories:
   (v3 and v4) and SMB mounts, including these cases, is the outstanding step.
 - **Exercised by fault injection or locally only:** PID and time namespaces, a `/proc`
   from another PID namespace, earlier-boot owners, and same-named machines are covered
-  by tests that substitute the namespace, boot, and machine identifiers, not by CI runs
-  inside such namespaces or on cloned machines. CI reads the real machine identifier on
-  all three platforms.
+  by tests that substitute the namespace, boot, and machine identifiers. Where the test
+  process may create namespaces (`unshare`, as root or through an unprivileged user
+  namespace; the tests skip elsewhere), a holder and a contender also run in a real fresh
+  PID namespace and in the initial one, with a bind-mounted machine ID and boot ID, so
+  the contender looks like a second host built from the same image. CI does not run on
+  cloned machines. CI reads the real machine identifier on all three platforms and
+  compares it with an independent reader (`/etc/machine-id`, `ioreg`, `reg query`).
   Cross-user behavior (sticky, world-writable, and shared-group setgid directories with
   two user IDs) was run locally in a private mount namespace; CI runs as one user.
 
@@ -504,6 +540,8 @@ Claims in this document fall into two evidence categories:
     `fs/nfs/nfs4state.c`
   - `fs/lockd/clntproc.c`, `fs/lockd/svclock.c`, `fs/lockd/svcsubs.c`, `fs/nfsd/lockd.c`
   - `fs/fuse/inode.c` (`no_lock`, `no_flock`), `fs/fuse/file.c`
+  - `include/linux/proc_ns.h` (`PROC_PID_INIT_INO`) and `include/uapi/linux/nsfs.h`
+    (`PID_NS_INIT_INO`, 0xEFFFFFFC): the fixed inode number of the initial PID namespace
   - [RFC 1813: NFS Version 3 Protocol Specification (§3.3.14 `RENAME`, §4.5 Duplicate Request Cache / `MKDIR`)](https://www.rfc-editor.org/rfc/rfc1813)
   - [RFC 7530: NFS Version 4 Protocol (§16.27 `RENAME`)](https://www.rfc-editor.org/rfc/rfc7530)
   - [`flock(2)`](https://man7.org/linux/man-pages/man2/flock.2.html) and
@@ -520,6 +558,10 @@ Claims in this document fall into two evidence categories:
 - **Language runtimes, FUSE, and storage specifications:**
   - [`python/cpython`](https://github.com/python/cpython): `Modules/posixmodule.c`
     (`os_kill_impl` on Windows mapping `0 == CTRL_C_EVENT`) and `Doc/library/os.rst`
+    (`os.fsync()` calls `_commit()` on Windows)
+  - Microsoft UCRT `_commit()` (`lowio/commit.cpp` in the Windows SDK's UCRT sources):
+    a failed `FlushFileBuffers` sets `errno` to `EBADF` and keeps the Win32 error in
+    `_doserrno`
   - [`libuv/libuv`](https://github.com/libuv/libuv): `src/win/process.c` (`uv_kill`,
     `uv__kill`)
   - [`GoogleCloudPlatform/gcsfuse`](https://github.com/GoogleCloudPlatform/gcsfuse):
@@ -609,9 +651,12 @@ other code point, assigned or not, is allowed, so the rule does not depend on a 
 version, and text that reaches a terminal cannot move the cursor or reorder the line.
 
 **Lock names.** The final component of `lock_path` (`<name>`, recorded as `lock_name`) is
-non-empty text, not `.` or `..`, containing no `/` or `\`, and not
-shaped like an administration directory (`.<anything>.locktmp`), which would alias
-another lock's `.<name>.locktmp/`. Acquisition and release reject any other name with
+non-empty text, not `.` or `..`, containing no `/` or `\`, and not shaped like an
+administration directory: a name that starts with `.` and ends with `.locktmp` in any
+letter case, which would alias another lock's `.<name>.locktmp/` on a case-insensitive
+volume. The comparison maps `A`–`Z` to `a`–`z` and U+212A KELVIN SIGN to `k` (the one
+other code point whose Unicode case folding lands in `.locktmp`), so `.x.LOCKTMP` is
+reserved too. Acquisition and release reject any other name with
 `ValueError`, so every name that can be written can also be read back. On a filesystem
 with `NAME_MAX = 255` bytes, the encoded name must also fit in `NAME_MAX - 9` bytes.
 
@@ -647,8 +692,12 @@ recycled to a reader that applies the liveness rules below.
 asks that it be kept confidential, and on macOS it is the hardware UUID. A writer reads
 the identifier as bytes, strips surrounding whitespace, and records the first 32
 lowercase hex digits of HMAC-SHA256 keyed by those bytes over the ASCII message
-`strif.mkdir_lock/v1.0 machine_id` (the construction of systemd's
-`sd_id128_get_machine_app_specific`). The identifier is:
+`strif.mkdir_lock/v1.0 machine_id`. This is modeled on systemd's
+`sd_id128_get_machine_app_specific` but does not equal it: systemd keys the HMAC with the
+16 bytes the machine ID encodes and sets UUID version bits in the result, while this
+derivation keys it with the identifier's text as read (on Linux, 32 ASCII hex digits)
+and sets none, so `systemd-id128 machine-id --app-specific=...` gives a different value.
+The test vectors below are normative. The identifier is:
 
 - Linux: `/etc/machine-id`, or else `/var/lib/dbus/machine-id`, each used only if it is
   32 lowercase hex digits and not all zeros (a machine ID that is not yet initialized is
@@ -698,7 +747,9 @@ and a reader treats every owner as unknown.
 | `owner` | `object` | The owner identity above. |
 
 The record carries no acquisition time: a waiter stages once and may commit much later.
-The lock directory's `mtime`, refreshed at commit, is the acquisition time.
+The lock directory's `mtime` is refreshed at commit (best effort), so it normally shows
+the acquisition time; it is refreshed again before each release or reclaim rename, so
+after a failed or retried release it shows the time of that attempt.
 
 ### `guard-<id>` (regular file inside `.<name>.locktmp/`)
 
@@ -757,17 +808,21 @@ A guard is created with `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` a
 1. If the parent of `lock_path` does not exist, raise `FileNotFoundError`, unless the
    caller asked to create parents.
 2. Generate a token and stage `.<name>.locktmp/stage-<token>/lock_info.json`. Flush the
-   record with `fsync()` and, on POSIX, then flush the stage directory, so the record is
-   durable before the commit can be; `EINVAL`, `ENOTSUP`, and `ENOSYS` (no `fsync`
-   support) are ignored, and any other `fsync` error fails the acquisition. Detach the
-   file descriptor before `close()` so an NFS flush error on `close()` is reported
-   once and never masked by a second `close()`. Record the stage directory's
-   `(dev, ino)` with `lstat`. On POSIX, a `PermissionError` here is raised with the
-   same-user precondition in its message. If the stage vanishes while it is being built
-   (`ENOENT`: pruned during a pause longer than the retention period), or its `mkdir`
-   reports `EEXIST` (a retransmitted NFS `MKDIR` whose first reply was lost; the empty
-   directory is removed), stage again under a fresh token while the parent exists, or
-   raise `LockTimeoutError` once the deadline has passed.
+   record and, on POSIX, then the stage directory, so the record is durable before the
+   commit can be. POSIX flushes with `fsync()` and ignores `EINVAL`, `ENOTSUP`,
+   `EOPNOTSUPP`, and `ENOSYS` (no `fsync` support). Windows calls `FlushFileBuffers` on
+   the file's handle and ignores `ERROR_INVALID_FUNCTION` and `ERROR_NOT_SUPPORTED` (a
+   volume or redirector that does not implement flushing); it does not rely on the C
+   runtime's `_commit()` (Python's `os.fsync()` there), which reports every flush
+   failure as `EBADF`, and falls back to it only when `ctypes` is unavailable. Any other
+   flush error fails the acquisition. Detach the file descriptor before `close()` so an
+   NFS flush error on `close()` is reported once and never masked by a second `close()`.
+   Record the stage directory's `(dev, ino)` with `lstat`. On POSIX, a `PermissionError`
+   here is raised with the same-user precondition in its message. If the stage vanishes
+   while it is being built (`ENOENT`: pruned during a pause longer than the retention
+   period), or its `mkdir` reports `EEXIST` (a retransmitted NFS `MKDIR` whose first
+   reply was lost; the empty directory is removed), stage again under a fresh token
+   while the parent exists, or raise `LockTimeoutError` once the deadline has passed.
 3. Publish with `rename(stage_dir, lock_path)` (on Windows, retrying a transient
    `PermissionError` until the deadline):
    - **Success:** refresh `lock_path`'s `mtime`, prune expired sidecars (rule 5) with
@@ -943,11 +998,18 @@ A reader decides whether a valid owner is **alive**, **dead** (strictly proven),
    both are `null`. On Windows, which has no exact boot ID, both `machine_id` values must
    instead be non-null (and equal), and `boot_id` is not compared: process creation times
    there are absolute, so a PID reused after a reboot or a clock step shows a later start
-   (rule 4). Out of scope is unknown.
+   (rule 4). An owner out of scope is unknown, unless rule 2 proves it dead.
 2. **Earlier boot.** If `host` equals the local node name, both `machine_id` values are
-   non-null and equal, the `pidns` values match as above, and both `boot_id` values are
-   exact kernel boot IDs (not `boot:<seconds>`, which a clock step can move) that differ,
-   the owner ran in an earlier boot of this machine and is dead. A generic host name
+   non-null and equal, the `pidns` values match as above and, on Linux, name the initial
+   PID namespace, and both `boot_id` values are exact kernel boot IDs (not
+   `boot:<seconds>`, which a clock step can move) that differ, the owner ran in an
+   earlier boot of this machine and is dead. The initial PID namespace is the one that
+   `readlink("/proc/self/ns/pid")` names `pid:[4026531836]`: the kernel fixes its inode
+   number as `PROC_PID_INIT_INO` (`include/linux/proc_ns.h`), 0xEFFFFFFC, which current
+   kernels also export to user space as `PID_NS_INIT_INO` in `linux/nsfs.h`. Any other PID
+   namespace is numbered when it is created, from numbers the kernel recycles, so an
+   equal number on another boot or another host is a coincidence and proves nothing (see
+   Containers never reclaim across a reboot, in Part 1). A generic host name
    (`localhost`, `localhost.localdomain`, `localhost6`, `localhost6.localdomain6`, in any
    case) never qualifies. Any other boot mismatch is unknown.
 3. **Process probe.** A PID that does not exist (`ESRCH`), or is a zombie or dead
