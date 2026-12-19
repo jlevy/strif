@@ -1578,6 +1578,7 @@ def test_linux_hidepid2_and_ntp_btime_step_immune(monkeypatch: pytest.MonkeyPatc
         return 100
 
     monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ml, "_procfs_is_own_pidns", lambda: True)  # a /proc of our own PID ns
     monkeypatch.setattr(Path, "read_text", fake_read_text)
     monkeypatch.setattr(os, "sysconf", _fake_sysconf, raising=False)
 
@@ -4222,19 +4223,32 @@ def test_mkdir_lock_context_propagates_release_oserror_and_preserves_body_except
     assert _operator_release(lock_path) is True
     assert not lock_path.exists()
 
-    # 2. Normal exit + read-only locktmp directory (POSIX non-root) -> PermissionError propagates.
+    # 2. Normal exit + read-only locktmp directory (POSIX non-root).
     ro_lock = tmp_path / "g2_ro.lock"
     ro_locktmp = _locktmp(ro_lock)
     geteuid = getattr(os, "geteuid", None)
     if os.name == "posix" and (geteuid is None or geteuid() != 0):
+        # 2a. An empty one is removed and recreated within the bounded denial retry.
+        with mkdir_lock(ro_lock, timeout=0.5):
+            ro_locktmp.mkdir(exist_ok=True)
+            ro_locktmp.chmod(0o555)
+        assert not ro_lock.exists()
+        assert not ro_locktmp.exists()
+        # 2b. A non-empty one outlasts the retry, so PermissionError propagates.
+        pinned = ro_locktmp / "pinned"
+        real_retry_s = ml._WIN_RETRY_S
+        monkeypatch.setattr(ml, "_WIN_RETRY_S", 0.05)
         try:
             with pytest.raises(PermissionError), mkdir_lock(ro_lock, timeout=0.5):
                 ro_locktmp.mkdir(exist_ok=True)
+                pinned.write_text("pinned", encoding="utf-8")
                 ro_locktmp.chmod(0o555)
             assert ro_lock.is_dir()
         finally:
+            monkeypatch.setattr(ml, "_WIN_RETRY_S", real_retry_s)
             if ro_locktmp.exists():
                 ro_locktmp.chmod(0o755)
+                pinned.unlink(missing_ok=True)
             assert _operator_release(ro_lock) is True
         assert not ro_lock.exists()
 
