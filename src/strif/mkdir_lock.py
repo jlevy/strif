@@ -120,7 +120,8 @@ LOCK_FORMAT_VERSION = "mkdir_lock/v1.0"
 _LOCK_FORMAT_MAJOR = 1
 _LOCK_FORMAT_RE = re.compile(r"^mkdir_lock/v([1-9][0-9]*)\.([0-9]+)$")
 _LOCKTMP_SUFFIX = ".locktmp"
-_LOCKTMP_RACE_RETRIES = 8
+_LOCKTMP_RACE_RETRIES = 64
+_LOCKTMP_RACE_ERRNOS = frozenset({errno.ENOENT, errno.EINVAL, errno.ESTALE})
 _STAGE_REFRESH_INTERVAL_S = LOCK_QUARANTINE_RETENTION_S / 4.0
 _CONTENTION_PRUNE_INTERVAL_S = 1.0
 _WIN_RETRY_S = 1.0
@@ -673,20 +674,33 @@ def _dir_handle_matches_live_path(
 
 
 def _retry_win_permission(op: Callable[[], _T], *, deadline: float | None = None) -> _T:
-    effective_deadline = time.monotonic() + _WIN_RETRY_S if deadline is None else deadline
+    effective_deadline = deadline
     while True:
         try:
             return op()
         except PermissionError:
-            if sys.platform != "win32" or (remaining := effective_deadline - time.monotonic()) <= 0:
+            if sys.platform != "win32":
+                raise
+            if effective_deadline is None:
+                effective_deadline = time.monotonic() + _WIN_RETRY_S
+            if (remaining := effective_deadline - time.monotonic()) <= 0:
                 raise
             time.sleep(min(_WIN_RETRY_POLL_S, remaining))
+
+
+def _is_locktmp_race_error(exc: OSError) -> bool:
+    return isinstance(exc, FileNotFoundError) or exc.errno in _LOCKTMP_RACE_ERRNOS
+
+
+def _locktmp_retry_backoff(attempt: int) -> None:
+    if attempt >= 4:
+        time.sleep(0.001)
 
 
 def _ensure_locktmp_dir(lock_path: Path) -> Path:
     """Ensure `<parent>/.<name>.locktmp` exists as a real directory (refusing symlinks/non-dirs)."""
     locktmp = _locktmp_dir(lock_path)
-    for _ in range(_LOCKTMP_RACE_RETRIES):
+    for attempt in range(_LOCKTMP_RACE_RETRIES):
         try:
             _retry_win_permission(functools.partial(os.mkdir, locktmp))
             return locktmp
@@ -694,6 +708,7 @@ def _ensure_locktmp_dir(lock_path: Path) -> Path:
             try:
                 st = os.lstat(locktmp)
             except FileNotFoundError:
+                _locktmp_retry_backoff(attempt)
                 continue
             if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
                 raise NotADirectoryError(
@@ -719,19 +734,29 @@ def _try_remove_empty_locktmp(lock_path: Path) -> None:
         os.rmdir(locktmp)
 
 
+def _create_empty_exclusive_file(path: Path) -> None:
+    with path.open("x", encoding="utf-8"):
+        pass
+
+
 def _probe_fs_now(lock_path: Path) -> float:
     probe: Path | None = None
+    candidate = _locktmp_dir(lock_path) / f"clean-{_new_lock_token()}"
+    create_op = functools.partial(_create_empty_exclusive_file, candidate)
     try:
         for attempt in range(_LOCKTMP_RACE_RETRIES):
-            locktmp = _ensure_locktmp_dir(lock_path)
-            candidate = locktmp / f"clean-{_new_lock_token()}"
             try:
-                with candidate.open("x", encoding="utf-8"):
-                    pass
+                _ensure_locktmp_dir(lock_path)
+                _retry_win_permission(create_op)
                 probe = candidate
                 return os.lstat(candidate).st_mtime
-            except FileNotFoundError:
-                if attempt + 1 < _LOCKTMP_RACE_RETRIES and lock_path.parent.is_dir():
+            except OSError as exc:
+                if (
+                    _is_locktmp_race_error(exc)
+                    and attempt + 1 < _LOCKTMP_RACE_RETRIES
+                    and lock_path.parent.is_dir()
+                ):
+                    _locktmp_retry_backoff(attempt)
                     continue
                 return time.time()
         return time.time()
@@ -903,15 +928,31 @@ def _remove_flat_dir(detached: Path) -> None:
 def _owner_lock_name_matches(lock_path: Path, locktmp: Path, rec_lock_name: object) -> bool:
     if not isinstance(rec_lock_name, str) or not rec_lock_name:
         return False
+    if rec_lock_name in {".", ".."} or os.sep in rec_lock_name:
+        return False
+    if os.altsep and os.altsep in rec_lock_name:
+        return False
     if rec_lock_name == lock_path.name:
         return True
     # On case-insensitive or Unicode-normalizing volumes, different spellings of the same
-    # lock name share the exact same `.<name>.locktmp` directory inode.
+    # lock name share the exact same `.<name>.locktmp` directory inode without following symlinks.
     alt_locktmp = lock_path.parent / f".{rec_lock_name}{_LOCKTMP_SUFFIX}"
     try:
-        return os.path.samefile(locktmp, alt_locktmp)
+        st_locktmp = os.lstat(locktmp)
+        st_alt = os.lstat(alt_locktmp)
     except OSError:
         return False
+    if (
+        _is_symlink_or_reparse_point(st_locktmp)
+        or _is_symlink_or_reparse_point(st_alt)
+        or not stat.S_ISDIR(st_locktmp.st_mode)
+        or not stat.S_ISDIR(st_alt.st_mode)
+    ):
+        return False
+    return st_locktmp.st_ino != 0 and (st_locktmp.st_dev, st_locktmp.st_ino) == (
+        st_alt.st_dev,
+        st_alt.st_ino,
+    )
 
 
 def _is_matching_sidecar_owner(
@@ -1152,23 +1193,27 @@ def _publish_reclaim_guard(
         sort_keys=True,
     ).encode("utf-8")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
-    tmp_path: Path | None = None
-    guard_path: Path | None = None
+    locktmp = _locktmp_dir(lock_path)
+    tmp_path = locktmp / f"clean-{_new_lock_token()}"
+    guard_path = locktmp / f"guard-{_new_lock_token()}"
+    open_op = functools.partial(os.open, tmp_path, flags, 0o644)
     fd = -1
     rename_started = False
     try:
         for attempt in range(_LOCKTMP_RACE_RETRIES):
-            locktmp = _ensure_locktmp_dir(lock_path)
-            tmp_path = locktmp / f"clean-{_new_lock_token()}"
-            guard_path = locktmp / f"guard-{_new_lock_token()}"
             try:
-                fd = os.open(tmp_path, flags, 0o644)
+                _ensure_locktmp_dir(lock_path)
+                fd = _retry_win_permission(open_op)
                 break
-            except FileNotFoundError:
-                if attempt + 1 < _LOCKTMP_RACE_RETRIES and lock_path.parent.is_dir():
+            except OSError as exc:
+                if (
+                    _is_locktmp_race_error(exc)
+                    and attempt + 1 < _LOCKTMP_RACE_RETRIES
+                    and lock_path.parent.is_dir()
+                ):
+                    _locktmp_retry_backoff(attempt)
                     continue
                 raise
-        assert tmp_path is not None and guard_path is not None
         written = 0
         while written < len(encoded):
             n = os.write(fd, encoded[written:])
@@ -1185,10 +1230,9 @@ def _publish_reclaim_guard(
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-        if rename_started and guard_path is not None:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        if rename_started:
             with contextlib.suppress(OSError):
                 os.unlink(guard_path)
         _try_remove_empty_locktmp(lock_path)
@@ -1200,10 +1244,9 @@ def _publish_reclaim_guard(
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-        if rename_started and guard_path is not None:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        if rename_started:
             with contextlib.suppress(OSError):
                 os.unlink(guard_path)
         _try_remove_empty_locktmp(lock_path)
@@ -1518,18 +1561,24 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
         },
         sort_keys=True,
     ).encode("utf-8")
+    candidate = _locktmp_dir(lock_path) / f"stage-{token}"
+    mkdir_op = functools.partial(os.mkdir, candidate)
     stage_dir: Path | None = None
     fd = -1
     try:
         for attempt in range(_LOCKTMP_RACE_RETRIES):
-            locktmp = _ensure_locktmp_dir(lock_path)
-            candidate = locktmp / f"stage-{token}"
             try:
-                os.mkdir(candidate)
+                _ensure_locktmp_dir(lock_path)
+                _retry_win_permission(mkdir_op)
                 stage_dir = candidate
                 break
-            except FileNotFoundError:
-                if attempt + 1 < _LOCKTMP_RACE_RETRIES and lock_path.parent.is_dir():
+            except OSError as exc:
+                if (
+                    _is_locktmp_race_error(exc)
+                    and attempt + 1 < _LOCKTMP_RACE_RETRIES
+                    and lock_path.parent.is_dir()
+                ):
+                    _locktmp_retry_backoff(attempt)
                     continue
                 raise
         assert stage_dir is not None
@@ -1906,7 +1955,7 @@ def acquire_mkdir_lock(
                     rename_attempted = False
                     raise
                 # Lost NFSv3 RENAME reply recovery: check whether our rename committed.
-                insp = _inspect_lock_path(path)
+                insp = _inspect_lock_path(path, raise_on_error=True)
                 if (
                     insp.kind == "valid"
                     and insp.owner is not None

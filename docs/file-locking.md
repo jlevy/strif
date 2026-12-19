@@ -513,8 +513,10 @@ Staged via `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` into
 - `_ensure_locktmp_dir` creates `<parent>/.<name>.locktmp` as a real directory and
   immediately raises `NotADirectoryError` if the path is a symlink, Windows NTFS
   reparse point/junction, or non-directory.
-- Creation inside `.<name>.locktmp/` retries `FileNotFoundError` up to a small bound
-  (8 attempts) to tolerate concurrent `os.rmdir(locktmp)` when empty. Once any entry
+- Creation inside `.<name>.locktmp/` retries `ENOENT`, `EINVAL` (macOS APFS
+  unlinked-parent-vnode window), `ESTALE` (NFS), and Windows transient
+  `PermissionError` (`STATUS_DELETE_PENDING`) up to a small bound (64 attempts with
+  brief backoff) to tolerate concurrent `os.rmdir(locktmp)` when empty. Once any entry
   exists inside `locktmp`, `locktmp` is kernel-pinned against concurrent `rmdir`.
 - Every exit path performs a best-effort `_try_remove_empty_locktmp` (verifying
   non-symlink/non-reparse directory before `os.rmdir`, ignoring `ENOTEMPTY`/`ENOENT`).
@@ -607,9 +609,10 @@ protocol serialized per canonical path within the local process:
    - Require the directory to contain **only** `owner.json` (or be empty for
      `stage-*`/`clean-*`; empty `stale-*` is skipped).
    - Require valid JSON `<= 64 KiB` with compatible `"format"` (`mkdir_lock/v1.<minor>`),
-     matching `lock_name` (exact match, or `os.path.samefile`-verified alias of
-     `.<name>.locktmp` on case-insensitive/Unicode-normalizing volumes), and `token ==
-     suffix` (for `stage-*`/`stale-*`).
+     matching `lock_name` (exact match, or `lstat`-verified non-symlink `(dev, ino)`
+     alias of `.<name>.locktmp` on case-insensitive/Unicode-normalizing volumes,
+     rejecting path separators and `.`/`..`), and `token == suffix` (for
+     `stage-*`/`stale-*`).
    - Skip symlinks, NTFS reparse points, multi-file directories, unrelated records,
      records missing `lock_name`, and incompatible major versions untouched.
 4. Detach expired `stage-*` and `stale-*` to a unique `clean-<new_id>` via `os.rename()`
