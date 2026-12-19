@@ -3,14 +3,18 @@ type: is
 id: is-01ma7n4q3aeeatrwpdh8yw0pfy
 title: "tbd#387: refresh the file-locking research brief for strif v4.0.0 (3.1.0 baseline, draft vocabulary, v1.0 finding, bead list, dedupe scope decision)"
 kind: task
-status: open
+status: in_progress
 priority: 1
-version: 1
+version: 2
+delegate: claude-code@vm
 labels: []
 dependencies: []
 parent_id: is-01ma7khq0tdbjxzvc5r39pn4vm
+hold: null
+hold_until: null
 created_at: 2026-12-19T17:21:09.225Z
-updated_at: 2026-12-19T17:21:09.225Z
+updated_at: 2026-12-19T20:18:44.994Z
+started_at: 2026-12-19T20:18:44.994Z
 ---
 Target: jlevy/tbd PR #387, file `docs/project/research/current/research-2026-12-13-file-locking-and-concurrency.md` (596 lines at 91add08e). Implements `tbd-rm6u` part (1) inside #387. Apply after strif v4.0.0 is tagged (strif-2ydv).
 

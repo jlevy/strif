@@ -5,7 +5,7 @@ title: "PR #17 (fix): final senior/correctness/security review round 7 (reviews 
 kind: task
 status: in_progress
 priority: 1
-version: 29
+version: 33
 delegate: claude-code@vm
 labels: []
 dependencies:
@@ -39,9 +39,13 @@ child_order_hints:
   - is-01ma7wb37x54x16shn1rsf7ztb
   - is-01ma7wb3zcnnpd11jrw7a2d5g8
   - is-01ma7wb4q9q4v09m76ctq61x64
+  - is-01ma7z0ptestdf1vtec72hgnza
+  - is-01ma7z0qkqr9xs4js8p2nbqepf
+  - is-01ma7zfwk8yrjaz1806n8xbg02
+  - is-01ma7zfxbttwe4t2j7arrsxtst
 hold: null
 hold_until: null
 created_at: 2026-12-19T16:51:02.464Z
-updated_at: 2026-12-19T19:26:59.817Z
+updated_at: 2026-12-19T20:22:01.850Z
 started_at: 2026-12-19T16:51:05.332Z
 ---

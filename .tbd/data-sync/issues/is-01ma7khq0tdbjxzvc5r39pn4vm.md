@@ -5,7 +5,7 @@ title: "Check tbd #387 (91add08e): state and how to update it with strif mkdir_l
 kind: task
 status: in_progress
 priority: 1
-version: 11
+version: 12
 delegate: claude-code@vm
 labels: []
 dependencies: []
@@ -20,9 +20,10 @@ child_order_hints:
   - is-01ma7n4txg1mcjn9232q5ndanc
   - is-01ma7n4vrpk1v55yavzmh8dktd
   - is-01ma7vned8mdx3frbnknx3r3d7
+  - is-01ma7z0ze7pjybragsx3gfc8yq
 hold: null
 hold_until: null
 created_at: 2026-12-19T16:53:17.978Z
-updated_at: 2026-12-19T19:15:08.839Z
+updated_at: 2026-12-19T20:13:52.455Z
 started_at: 2026-12-19T16:53:24.497Z
 ---

@@ -3,14 +3,18 @@ type: is
 id: is-01ma7n4eez61eqtf39dmew46h3
 title: "tbd#387: align the file-locking guideline with strif mkdir_lock/v1.0 after v4.0.0 (stale owner.json and sidecar names, missing format and one-protocol rules, cite strif)"
 kind: task
-status: open
+status: in_progress
 priority: 1
-version: 1
+version: 2
+delegate: claude-code@vm
 labels: []
 dependencies: []
 parent_id: is-01ma7khq0tdbjxzvc5r39pn4vm
+hold: null
+hold_until: null
 created_at: 2026-12-19T17:21:00.383Z
-updated_at: 2026-12-19T17:21:00.383Z
+updated_at: 2026-12-19T20:18:44.070Z
+started_at: 2026-12-19T20:18:44.069Z
 ---
 Target: jlevy/tbd PR #387 (`docs/file-locking-and-concurrency-guidelines`, head 91add08e), file `packages/tbd/docs/guidelines/file-locking-and-concurrency-guidelines.md`. Implements tbd bead `tbd-rm6u` part (2) inside #387 instead of a later PR. Apply only after strif v4.0.0 is tagged and on PyPI (strif-2ydv); verify every name against the tag, not PR head 43fa7b4.
 
