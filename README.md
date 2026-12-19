@@ -1,6 +1,6 @@
 # strif
 
-Strif is a compact (\~4,800 lines across 7 modules) library of \~50 string, file, and
+Strif is a compact (\~4,900 lines across 6 modules) library of \~50 string, file, and
 concurrency utilities for modern Python (3.11+). It has **zero dependencies**.
 
 It is simply a few functions and tricks that have repeatedly shown value in various
@@ -367,13 +367,16 @@ rename:
 
   Context manager holding an exclusive directory lock at `lock_path` (auto-creating
   missing parent directories, unlike `atomic_output_file()` which defaults to
-  `make_parents=False`). Stages `.<name>.stage-<token>/owner.json` and publishes it in
-  one atomic `os.rename()` syscall. With `reclaim_dead=True` (default), holders strictly
-  proven dead on the local `(host, boot_id, pidns, pid, start_ticks/create_time)` scope
-  are quarantined atomically into non-empty `.<name>.stale-<token>` tombstones protected
-  by `.reclaiming-<24hex>` hazard guards; live local holders, remote holders, and records
-  with missing or mismatched scope are never evicted by age. Pass `reclaim_dead=False` for
-  Git-style operator-only fail-closed mode.
+  `make_parents=False`). Implements the `strif` Directory Lock Format & Protocol
+  Specification (`mkdir_lock/v1.0`): stages `owner.json` inside an ephemeral
+  `.<name>.locktmp/` directory using UTC-timestamped base36 IDs and publishes it to
+  `lock_path` in one atomic `os.rename()` syscall, removing `.<name>.locktmp/` whenever
+  empty. With `reclaim_dead=True` (default), holders strictly proven dead on the local
+  `(host, boot_id, pidns, pid, start_ticks/create_time)` scope are quarantined atomically
+  into non-empty `stale-<token>` tombstones protected by `guard-<id>` hazard pointers;
+  live local holders, remote holders, and records with missing or mismatched scope are
+  never evicted by age. Pass `reclaim_dead=False` for Git-style operator-only fail-closed
+  mode.
 
 - **`acquire_mkdir_lock(...) -> MkdirLock`** and **`release_mkdir_lock(lock_path, ...)`**
 
@@ -405,20 +408,29 @@ multi-file critical sections via 1-syscall staged directory rename with atomic
 `owner.json` and fail-closed scoped dead-owner recovery (`reclaim_dead=False` matches
 Git’s operator-only mode).
 
-For full primary-source kernel evidence, the Git lockfile comparison, protocol invariants,
-and operational boundaries, see [docs/file-locking.md](docs/file-locking.md). Use
-`mkdir_lock` as the default filesystem mutex on both local and shared POSIX mounts; for
-high-frequency single-host coordination prefer a single-writer daemon or SQLite, and for
-object storage or high-frequency multi-host writes use a database or object-store
-conditional writes.
+For full primary-source kernel evidence, the Git lockfile comparison, first-principles
+protocol rationale, and the `strif` Directory Lock Format & Protocol Specification
+(`mkdir_lock/v1.0`), see [docs/file-locking.md](docs/file-locking.md). Use `mkdir_lock` as
+the default filesystem mutex on both local and shared POSIX mounts; for high-frequency
+single-host coordination prefer a single-writer daemon or SQLite, and for object storage
+or high-frequency multi-host writes use a database or object-store conditional writes.
 
 > [!NOTE]
 >
-> `mkdir_lock()` exclusively owns `lock_path` and `<lock_path>/owner.json` (POSIX `rename`
-> overwrites an existing empty directory). Never create a bare empty directory at
-> `lock_path`, delete `owner.json`, or place other files inside the lock directory. Not
-> suitable for object-store FUSE mounts (`gcsfuse`, `s3fs`), which lack atomic directory
-> rename.
+> `mkdir_lock()` exclusively owns `lock_path`, `<lock_path>/owner.json`, and its ephemeral
+> administration directory `.<name>.locktmp/` (POSIX `rename` overwrites an existing empty
+> directory). Never create a bare empty directory at `lock_path`, delete `owner.json`, or
+> place other files inside `lock_path` or `.<name>.locktmp/`. Not suitable for
+> object-store FUSE mounts (`gcsfuse`, `s3fs`), which lack atomic directory rename.
+
+Recommended naming and `.gitignore` rules (name locks `*.lock`, such as
+`state/index.lock`; their ephemeral administration directories match `.*.locktmp/`):
+
+```gitignore
+# strif mkdir_lock lock directories and ephemeral admin directories
+*.lock/
+.*.locktmp/
+```
 
 Examples:
 
@@ -431,7 +443,10 @@ from strif import acquire_mkdir_lock, atomic_write_text, mkdir_lock
 # Portable cross-process lock paired with atomic writes:
 index_path = Path("state/index.json")
 with mkdir_lock("state/index.lock", timeout=15.0):
-    data = json.loads(index_path.read_text()) if index_path.exists() else {"count": 0}
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        data = {"count": 0}
     data["count"] += 1
     atomic_write_text(index_path, json.dumps(data), make_parents=True)
 
