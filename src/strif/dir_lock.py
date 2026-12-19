@@ -2018,10 +2018,6 @@ def _quarantine_dead_lock(
         _try_remove_empty_locktmp(lock_path)
 
 
-def _shorten(text: str, limit: int = 64) -> str:
-    return text if len(text) <= limit else f"{text[: limit - 3]}..."
-
-
 def _with_cross_user_hint(exc: OSError, action: str) -> PermissionError:
     """Re-describe a POSIX `EACCES`/`EPERM` so it names the likely ownership mismatch."""
     return PermissionError(
@@ -2047,7 +2043,8 @@ def _format_timeout_message(
     elif insp.kind == "valid" and insp.info is not None and insp.token is not None:
         owner = insp.owner or {}
         host = owner.get("host")
-        shown_host = _shorten(host) if isinstance(host, str) else "?"
+        # Validated owner text is printable and at most 255 characters, so it is shown whole.
+        shown_host = host if isinstance(host, str) else "?"
         detail = (
             f"held by pid={owner.get('pid', '?')} host={shown_host!r} token={insp.token} "
             f"age={max(0.0, now_s - insp.mtime):.1f}s"

@@ -4743,6 +4743,14 @@ def test_timeout_message_neutralizes_hostile_owner_host(tmp_path: Path) -> None:
         assert exc_info.value.holder_token is None
         (lock_path / LOCK_INFO_FILE_NAME).unlink()
         lock_path.rmdir()
+    # A valid host name of the maximum length is shown whole, so operators can find it.
+    long_host = "h" * 200 + ".example.internal"
+    lock_path = tmp_path / "long_host.lock"
+    _write_owner_record(lock_path, _dead_owner_record(owner_overrides={"host": long_host}))
+    with pytest.raises(LockTimeoutError) as exc_info:
+        acquire_mkdir_lock(lock_path, timeout=0.0, reclaim_dead=False)
+    assert f"host={long_host!r}" in str(exc_info.value)
+    assert _operator_release(lock_path) is True
     for fmt in ("mkdir_lock/v1.0\n\x1b[2J", "x\ud800" * 100, "\u202e" + "y" * 10_000):
         lock_path = tmp_path / "format.lock"
         payload = _dead_owner_record()
@@ -4759,7 +4767,10 @@ def test_timeout_message_neutralizes_hostile_owner_host(tmp_path: Path) -> None:
 
 def test_reserved_and_unsafe_lock_names_are_rejected_at_acquisition(tmp_path: Path) -> None:
     """A lock may not be named like an admin directory, and every writable name is readable."""
-    for name in (".a.lock.locktmp", ".locktmp", "tab\t.lock", "back\\slash.lock", "bad\udcff.lock"):
+    names = [".a.lock.locktmp", ".locktmp", "tab\t.lock", "bad\udcff.lock"]
+    if sys.platform != "win32":  # On Windows a backslash separates path components.
+        names.append("back\\slash.lock")
+    for name in names:
         with pytest.raises(ValueError, match="invalid lock path name"):
             acquire_mkdir_lock(tmp_path / name, timeout=0.0)
         with pytest.raises(ValueError, match="invalid lock path name"):
