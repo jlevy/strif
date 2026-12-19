@@ -5,12 +5,12 @@ title: "metaproc: hold the next release until the strif swap lands, so deploymen
 kind: task
 status: open
 priority: 1
-version: 1
+version: 2
 labels: []
 dependencies: []
 parent_id: is-01ma7khpac69b9eewd6he1rek7
 created_at: 2026-12-19T17:23:50.618Z
-updated_at: 2026-12-19T17:23:50.618Z
+updated_at: 2026-12-19T22:01:01.163Z
 ---
 Released metaproc v0.7.0 locks with a bare `mkdir` (empty directory, age-based reclaim after 60 s). #138 writes `<lock>/owner.json` with sibling sidecars. strif `mkdir_lock/v1.0` writes `<lock>/lock_info.json` with `.<name>.locktmp/`. No two of the three interoperate.
 
@@ -23,3 +23,7 @@ Measured on local ext4 with separate processes per version (scratch probes, stri
 If a metaproc release ships #138's format, deployments take two non-rolling cutovers and keep #138-format debris that strif never prunes.
 
 Action: do not tag a metaproc release between merging Stack #139 and the strif swap PR. Release notes for that release state the non-rolling cutover.
+
+## Notes
+
+2026-12-19: jlevy/metaproc#141 (layer 3 on #138) states the hold in a WARNING block at the top of its body: tag no metaproc release between merging #137/#138 and #141, and land the stack as a whole. Its CHANGELOG Changed entry carries the non-rolling cutover text for the next release notes. Close when the stack (including #141) has merged with no release in between.

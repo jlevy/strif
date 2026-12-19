@@ -5,15 +5,18 @@ title: "metaproc: follow-up PR adopting strif>=4.0.0, replacing io/mkdir_lock.py
 kind: task
 status: in_progress
 priority: 1
-version: 4
+version: 7
 delegate: claude-code@vm
 labels: []
 dependencies: []
 parent_id: is-01ma7khpac69b9eewd6he1rek7
+child_order_hints:
+  - is-01ma8545dxq9c8kg0k4q53r15p
+  - is-01ma85469y37103pr3cw1f49g7
 hold: null
 hold_until: null
 created_at: 2026-12-19T17:23:51.442Z
-updated_at: 2026-12-19T21:34:11.117Z
+updated_at: 2026-12-19T22:00:59.172Z
 started_at: 2026-12-19T21:34:11.116Z
 ---
 Follow-up PR on jlevy/metaproc (its bead: mp-mkdt), opened after Stack #139 merges and strif v4.0.0 is on PyPI. Do not fold it into the stack.
@@ -37,3 +40,5 @@ Cost per uncontended `with mkdir_lock` cycle, measured on local ext4 (median): m
 ## Notes
 
 User decision 2026-12-19 (verbatim): 'yes all jlevy packages are exempt as they are first party'. Depend on strif==4.0.0rc1 end to end first (prerelease allowed for strif), via a package-scoped uv.toml [exclude-newer-package] strif entry plus an 'Audited First-Party Exceptions' entry in SUPPLY-CHAIN-SECURITY.md, following the existing softschema/frontmatter-format pattern; then move to strif>=4.0.0 after the final tag.
+
+2026-12-19: Draft PR jlevy/metaproc#141 (branch feat/adopt-strif-mkdir-lock, base refactor/simplify-mkdir-lock-and-admission = #138 at b6aad2fd), head 32d2ed7c. Commits: 3e8aa8f8 (temporary strif git pin @4c49134, strif>=4.0.0rc1), a26e95ae (delete io/mkdir_lock.py, direct strif imports at 7 call sites, contract test, crashed-holder fixtures), a09dbbe9 (docs, CHANGELOG, SUPPLY-CHAIN strif==4.0.0rc1 exception), 32d2ed7c (help registry word count + skill). 432 added / 5,270 removed. Local: 6408 passed/17 skipped at b6aad2fd and with only the pin; 6371 passed/16 skipped at 32d2ed7c; lint-check, flowmark, links, doc dates, hygiene, supply chain pass; uv build + wheel/sdist inspection pass; smoke install fails until rc1 is on PyPI (expected). Not formally in Stack #139 (REST could not add it): strif-wcoy. rc1 switch checklist: strif-559n. uv.toml strif entry deferred to the switch, since exclude-newer does not apply to a git source.
