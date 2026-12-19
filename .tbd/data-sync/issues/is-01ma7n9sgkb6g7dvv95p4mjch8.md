@@ -3,14 +3,22 @@ type: is
 id: is-01ma7n9sgkb6g7dvv95p4mjch8
 title: "strif PR #17: export LOCK_FORMAT_VERSION and LOCK_QUARANTINE_RETENTION_S from the package, or drop them from mkdir_lock.__all__"
 kind: task
-status: open
+status: closed
 priority: 2
-version: 1
+version: 3
+delegate: claude-code@vm
 labels: []
 dependencies: []
 parent_id: is-01ma7khpac69b9eewd6he1rek7
+hold: null
+hold_until: null
 created_at: 2026-12-19T17:23:55.539Z
-updated_at: 2026-12-19T17:23:55.539Z
+updated_at: 2026-12-19T20:01:57.262Z
+started_at: 2026-12-19T20:01:48.218Z
+closed_at: 2026-12-19T20:01:57.262Z
+close_reason: "Fixed in PR #17 (commits 251bd00, b8491a9, ec48dde; head df4b92e, CI 11/11 green); strif-q0di item 8 deferred to strif-4nn1. Dispositions: https://github.com/jlevy/strif/pull/17#issuecomment-7873780596"
+resolution: null
+duplicate_of: null
 ---
 Target: jlevy/strif PR #17. Line references are at 43fa7b4.
 

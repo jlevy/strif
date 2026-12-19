@@ -3,14 +3,22 @@ type: is
 id: is-01ma7n4t3gw5yvqf4x4ngvc9hx
 title: "strif#17: reset in-process release locks in forked children (reproduced child deadlock in release_mkdir_lock)"
 kind: task
-status: open
+status: closed
 priority: 1
-version: 1
+version: 3
+delegate: claude-code@vm
 labels: []
 dependencies: []
 parent_id: is-01ma7khq0tdbjxzvc5r39pn4vm
+hold: null
+hold_until: null
 created_at: 2026-12-19T17:21:12.304Z
-updated_at: 2026-12-19T17:21:12.304Z
+updated_at: 2026-12-19T20:01:57.248Z
+started_at: 2026-12-19T20:01:48.208Z
+closed_at: 2026-12-19T20:01:57.248Z
+close_reason: "Fixed in PR #17 (commits 251bd00, b8491a9, ec48dde; head df4b92e, CI 11/11 green); strif-q0di item 8 deferred to strif-4nn1. Dispositions: https://github.com/jlevy/strif/pull/17#issuecomment-7873780596"
+resolution: null
+duplicate_of: null
 ---
 strif PR #17 at 43fa7b4. `src/strif/mkdir_lock.py:142-143` defines module-level `_RELEASE_LOCKS_GUARD = threading.Lock()` and `_RELEASE_LOCKS`; `_serialize_in_process_release` (`:808-828`) holds a per-path `threading.Lock` for the whole of `release_mkdir_lock` (`:2188`), including filesystem I/O. Nothing resets them after `fork()`: `os.register_at_fork` appears nowhere in `src/` or `tests/`.
 

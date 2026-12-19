@@ -3,14 +3,22 @@ type: is
 id: is-01ma7n4txg1mcjn9232q5ndanc
 title: "strif#17: document token-bound operator recovery and name it in the LockTimeoutError message"
 kind: task
-status: open
+status: closed
 priority: 2
-version: 1
+version: 3
+delegate: claude-code@vm
 labels: []
 dependencies: []
 parent_id: is-01ma7khq0tdbjxzvc5r39pn4vm
+hold: null
+hold_until: null
 created_at: 2026-12-19T17:21:13.135Z
-updated_at: 2026-12-19T17:21:13.135Z
+updated_at: 2026-12-19T20:01:57.255Z
+started_at: 2026-12-19T20:01:48.211Z
+closed_at: 2026-12-19T20:01:57.255Z
+close_reason: "Fixed in PR #17 (commits 251bd00, b8491a9, ec48dde; head df4b92e, CI 11/11 green); strif-q0di item 8 deferred to strif-4nn1. Dispositions: https://github.com/jlevy/strif/pull/17#issuecomment-7873780596"
+resolution: null
+duplicate_of: null
 ---
 strif PR #17 at 43fa7b4. Found while checking tbd#387, whose guideline (L287-289) requires timeout errors to name "the inspect/clear command to run after confirming the holder is dead—never a bare instruction to delete the lock directory". strif's own message is the pattern that sentence forbids, so tbd cannot cite strif as the reference without one of the two changing.
 

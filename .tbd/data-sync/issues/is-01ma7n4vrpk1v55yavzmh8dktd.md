@@ -3,14 +3,22 @@ type: is
 id: is-01ma7n4vrpk1v55yavzmh8dktd
 title: "strif#17: spec clarifications for other-language implementers, plus doc and export nits"
 kind: task
-status: open
+status: closed
 priority: 2
-version: 2
+version: 4
+delegate: claude-code@vm
 labels: []
 dependencies: []
 parent_id: is-01ma7khq0tdbjxzvc5r39pn4vm
+hold: null
+hold_until: null
 created_at: 2026-12-19T17:21:14.006Z
-updated_at: 2026-12-19T17:23:22.705Z
+updated_at: 2026-12-19T20:01:57.258Z
+started_at: 2026-12-19T20:01:48.213Z
+closed_at: 2026-12-19T20:01:57.258Z
+close_reason: "Fixed in PR #17 (commits 251bd00, b8491a9, ec48dde; head df4b92e, CI 11/11 green); strif-q0di item 8 deferred to strif-4nn1. Dispositions: https://github.com/jlevy/strif/pull/17#issuecomment-7873780596"
+resolution: null
+duplicate_of: null
 ---
 strif PR #17 at 43fa7b4: items that matter once tbd's guideline points other-language implementers at the spec. None blocks the release; all are cheaper before `mkdir_lock/v1.0` is frozen by the v4.0.0 tag.
 

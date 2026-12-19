@@ -3,14 +3,22 @@ type: is
 id: is-01ma7n9rwbsdk5v6z412f2q98c
 title: "strif PR #17: decide before v4.0.0 whether strif.mkdir_lock should resolve to the function or the submodule (__init__.py:11 shadows it)"
 kind: task
-status: open
+status: closed
 priority: 1
-version: 1
+version: 3
+delegate: claude-code@vm
 labels: []
 dependencies: []
 parent_id: is-01ma7khpac69b9eewd6he1rek7
+hold: null
+hold_until: null
 created_at: 2026-12-19T17:23:54.891Z
-updated_at: 2026-12-19T17:23:54.891Z
+updated_at: 2026-12-19T20:01:57.260Z
+started_at: 2026-12-19T20:01:48.216Z
+closed_at: 2026-12-19T20:01:57.260Z
+close_reason: "Fixed in PR #17 (commits 251bd00, b8491a9, ec48dde; head df4b92e, CI 11/11 green); strif-q0di item 8 deferred to strif-4nn1. Dispositions: https://github.com/jlevy/strif/pull/17#issuecomment-7873780596"
+resolution: null
+duplicate_of: null
 ---
 Target: jlevy/strif PR #17, before v4.0.0 is tagged (release bead strif-2ydv). Line references are at 43fa7b4.
 
