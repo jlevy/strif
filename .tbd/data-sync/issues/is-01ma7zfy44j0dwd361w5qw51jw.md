@@ -5,7 +5,7 @@ title: "metaproc Stack #139: address review D on #137 and review C on #138, prop
 kind: task
 status: in_progress
 priority: 1
-version: 21
+version: 23
 delegate: claude-code@vm
 labels: []
 dependencies: []
@@ -30,9 +30,11 @@ child_order_hints:
   - is-01ma7ztsm7qfvv8w72j8m3txge
   - is-01ma7zttd4xgg2032sjt6gb2cy
   - is-01ma7ztv5z2nvb7ap8yvzgwmhn
+  - is-01ma833b63bvdcmy6cnqdpkpyd
+  - is-01ma833bvxnjjcs0r69xn9retj
 hold: null
 hold_until: null
 created_at: 2026-12-19T20:22:02.628Z
-updated_at: 2026-12-19T20:28:00.063Z
+updated_at: 2026-12-19T21:25:05.021Z
 started_at: 2026-12-19T20:27:22.042Z
 ---
