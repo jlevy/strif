@@ -37,7 +37,6 @@ EXPECTED_PUBLIC_EXPORTS = frozenset(
         "AtomicVar",
         "DEFAULT_LOCK_TIMEOUT_S",
         "DEFAULT_LOCK_POLL_INTERVAL_S",
-        "LOCK_QUARANTINE_RETENTION_S",
         "LOCK_INFO_FILE_NAME",
         "LOCK_FORMAT_VERSION",
         "LockLostError",

@@ -6,7 +6,6 @@ from strif.dir_lock import (
     DEFAULT_LOCK_TIMEOUT_S,
     LOCK_FORMAT_VERSION,
     LOCK_INFO_FILE_NAME,
-    LOCK_QUARANTINE_RETENTION_S,
     LockLostError,
     LockTimeoutError,
     MkdirLock,
@@ -61,7 +60,6 @@ __all__ = (
     # dir_lock.py
     "DEFAULT_LOCK_TIMEOUT_S",
     "DEFAULT_LOCK_POLL_INTERVAL_S",
-    "LOCK_QUARANTINE_RETENTION_S",
     "LOCK_INFO_FILE_NAME",
     "LOCK_FORMAT_VERSION",
     "LockLostError",

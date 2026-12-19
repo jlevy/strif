@@ -7,14 +7,18 @@ behaves the same on local filesystems and is designed for NFSv3/v4 and SMB mount
 those locks can degrade to host-local or wedge. Acquirers stage
 `.<name>.locktmp/stage-<id>/lock_info.json` and publish it to `lock_path` with one
 atomic `os.rename()`; releases and dead-owner reclaims move the lock aside into a
-`stale-<token>` tombstone first. Locks held by a process proven dead on this host, boot,
-and PID namespace are reclaimed (`reclaim_dead=True`); anything live, remote, or
-ambiguous fails closed.
+`stale-<token>` tombstone first. Locks held by a process proven dead on this machine
+(host name and machine id) and in this PID namespace, in this boot or an earlier one, are
+reclaimed (`reclaim_dead=True`); anything live, remote, or ambiguous fails closed, given
+that machine ids are unique among the machines sharing the directory.
 
 Contract in brief (details in the reference below):
 
 - Every process sharing a lock runs as the same user, or shares a group with umask `002`
   on a setgid, non-sticky parent directory.
+- Machines sharing a lock directory have unique machine ids (`/etc/machine-id`, the macOS
+  hardware UUID, or the Windows `MachineGuid`; only a keyed hash is recorded), or pass
+  `reclaim_dead=False`, which acts on no liveness inference.
 - The lock belongs to the acquiring process: it is not reentrant, and a forked child
   neither holds nor releases it.
 - The parent directory must exist unless `make_parents=True`.
@@ -34,6 +38,8 @@ from __future__ import annotations
 import contextlib
 import errno
 import functools
+import hashlib
+import hmac
 import json
 import logging
 import math
@@ -48,7 +54,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
@@ -56,7 +62,6 @@ from typing import Any, Literal, TypeVar, cast
 __all__ = (
     "DEFAULT_LOCK_TIMEOUT_S",
     "DEFAULT_LOCK_POLL_INTERVAL_S",
-    "LOCK_QUARANTINE_RETENTION_S",
     "LOCK_INFO_FILE_NAME",
     "LOCK_FORMAT_VERSION",
     "LockLostError",
@@ -75,7 +80,7 @@ DEFAULT_LOCK_TIMEOUT_S = 30.0
 DEFAULT_LOCK_POLL_INTERVAL_S = 0.05
 """Default seconds to sleep between contention retries."""
 
-LOCK_QUARANTINE_RETENTION_S = 300.0
+_QUARANTINE_RETENTION_S = 300.0
 """Minimum seconds to retain quarantined `stale-<token>` tombstones before pruning."""
 
 LOCK_INFO_FILE_NAME = "lock_info.json"
@@ -86,13 +91,20 @@ LOCK_FORMAT_VERSION = "mkdir_lock/v1.0"
 
 _LOCK_FORMAT_MAJOR = 1
 _LOCK_FORMAT_RE = re.compile(r"^mkdir_lock/v([1-9][0-9]{0,8})\.([0-9]{1,9})$")
-_ACQUIRED_AT_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$")
 _MAX_TEXT_FIELD_CHARS = 255
-_OWNER_KEYS = frozenset({"pid", "host", "boot_id", "pidns", "timens", "create_time", "start_ticks"})
+# Code points that text fields and lock names may not contain, fixed so that the answer
+# never depends on the interpreter's Unicode database: C0 controls, DEL and C1 controls,
+# surrogates, the line and paragraph separators, and the bidirectional formatting controls.
+_FORBIDDEN_TEXT_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+_OWNER_KEYS = frozenset(
+    {"pid", "host", "machine_id", "boot_id", "pidns", "timens", "create_time", "start_ticks"}
+)
 _LOCKTMP_SUFFIX = ".locktmp"
 _LOCKTMP_RACE_RETRIES = 64
 _LOCKTMP_RACE_ERRNOS = frozenset({errno.ENOENT, errno.EINVAL, errno.ESTALE})
-_STAGE_REFRESH_INTERVAL_S = LOCK_QUARANTINE_RETENTION_S / 4.0
+_STAGE_REFRESH_INTERVAL_S = _QUARANTINE_RETENTION_S / 4.0
 _CONTENTION_PRUNE_INTERVAL_S = 1.0
 _WIN_RETRY_S = 1.0
 _WIN_RETRY_POLL_S = 0.01
@@ -157,6 +169,15 @@ _GENERIC_HOST_NAMES = frozenset(
 )
 _MAX_POSIX_PID = 0x7FFF_FFFF
 _MAX_WIN_PID = 0xFFFF_FFFF
+
+# Machine identity: the recorded `machine_id` is an application-specific keyed hash of the
+# platform's machine identifier, never the identifier itself, which machine-id(5) asks to
+# keep confidential (the same construction as systemd's sd_id128_get_machine_app_specific).
+_MACHINE_ID_HMAC_MESSAGE = b"strif.mkdir_lock/v1.0 machine_id"
+_MACHINE_ID_HEX_CHARS = 32
+_LINUX_MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
+_LINUX_MACHINE_ID_RE = re.compile(rb"^[0-9a-f]{32}$")
+_WIN_MACHINE_GUID_KEY = r"SOFTWARE\Microsoft\Cryptography"
 
 # macOS proc_pidinfo(PROC_PIDTBSDINFO=3) fills a 136-byte struct proc_bsdinfo
 # on both arm64 and x86_64: pbi_status @ 4 (uint32, SZOMB=5),
@@ -327,6 +348,62 @@ def _local_boot_id() -> str | None:
     return None
 
 
+def _platform_machine_id() -> bytes | None:
+    """
+    Return this machine's platform identifier as read, with surrounding whitespace
+    stripped, or `None` if it cannot be read: `/etc/machine-id` (else
+    `/var/lib/dbus/machine-id`) on Linux, the hardware UUID (`IOPlatformUUID`, from
+    `gethostuuid()`) as an uppercase hyphenated UUID on macOS, and the `MachineGuid`
+    registry value on Windows. These bytes are only ever used as an HMAC key.
+    """
+    if sys.platform.startswith("linux"):
+        for raw_path in _LINUX_MACHINE_ID_PATHS:
+            with contextlib.suppress(OSError):
+                value = Path(raw_path).read_bytes().strip()
+                # Skip an uninitialized ("uninitialized", empty, or all-zero) machine id.
+                if _LINUX_MACHINE_ID_RE.fullmatch(value) and value.strip(b"0"):
+                    return value
+        return None
+    if sys.platform == "darwin":
+        ct = _import_ctypes()
+        libc = _macos_libc()
+        if ct is None or libc is None:
+            return None
+        uuid_buf = ct.create_string_buffer(16)
+        wait = (ct.c_long * 2)(1, 0)  # struct timespec: wait at most one second
+        with contextlib.suppress(AttributeError, OSError):
+            if libc.gethostuuid(uuid_buf, wait) == 0 and any(uuid_buf.raw):
+                h = uuid_buf.raw.hex().upper()
+                return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}".encode("ascii")
+        return None
+    if sys.platform == "win32":
+        with contextlib.suppress(ImportError, OSError):
+            import winreg
+
+            access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _WIN_MACHINE_GUID_KEY, 0, access) as key:
+                value, _kind = winreg.QueryValueEx(key, "MachineGuid")
+            if isinstance(value, str) and (stripped := value.strip()):
+                return stripped.encode("utf-8")
+    return None
+
+
+def _hash_machine_id(platform_id: bytes) -> str:
+    """
+    The recorded `machine_id`: the first 32 hex digits of HMAC-SHA256 keyed by the
+    platform identifier over `strif.mkdir_lock/v1.0 machine_id`.
+    """
+    digest = hmac.digest(platform_id, _MACHINE_ID_HMAC_MESSAGE, hashlib.sha256)
+    return digest.hex()[:_MACHINE_ID_HEX_CHARS]
+
+
+@functools.lru_cache(maxsize=1)
+def _local_machine_id() -> str | None:
+    """Return this machine's recorded `machine_id`, or `None` if it cannot be read."""
+    platform_id = _platform_machine_id()
+    return _hash_machine_id(platform_id) if platform_id else None
+
+
 def _boot_ids_match(recorded: str | None, current: str | None) -> bool:
     """Compare two boot identifiers, tolerating ±5s jitter on `boot:<int>` fallbacks."""
     if recorded is None or current is None:
@@ -340,16 +417,19 @@ def _boot_ids_match(recorded: str | None, current: str | None) -> bool:
     return False
 
 
-def _is_earlier_boot_of_this_host(host: str, recorded: str, current: str) -> bool:
+def _is_earlier_boot_of_this_machine(
+    host: str, machine_id: str | None, recorded: str, current: str
+) -> bool:
     """
-    Return `True` if a record with this host's name and PID namespace was written in an
-    earlier boot of this host, so its owner cannot still be running.
+    Return `True` if a record with this host's name, machine id, and PID namespace was
+    written in an earlier boot of this machine, so its owner cannot still be running.
 
-    Both boot ids must be exact kernel boot ids, not `boot:<seconds>` fallbacks, which a
-    clock step can change without a reboot. Generic host names (`localhost` and its
-    variants) never qualify: unrelated machines share them.
+    The machine id must be known: a host name alone does not identify a machine. Both boot
+    ids must be exact kernel boot ids, not `boot:<seconds>` fallbacks, which a clock step
+    can change without a reboot. Generic host names (`localhost` and its variants) never
+    qualify, as images cloned with a baked machine id often keep them too.
     """
-    if host.lower() in _GENERIC_HOST_NAMES:
+    if machine_id is None or host.lower() in _GENERIC_HOST_NAMES:
         return False
     if recorded.startswith(_BOOT_PREFIX) or current.startswith(_BOOT_PREFIX):
         return False
@@ -617,6 +697,7 @@ def _build_owner_identity() -> dict[str, object]:
     owner: dict[str, object] = {
         "pid": pid,
         "host": host if _is_text_field(host, allow_empty=True) else "",
+        "machine_id": _optional_text_or_none(_local_machine_id()),
         "boot_id": _optional_text_or_none(_local_boot_id()),
         "pidns": _optional_text_or_none(pidns),
         "timens": _optional_text_or_none(_local_timens()),
@@ -635,12 +716,15 @@ def _is_int(raw: object) -> bool:
 
 
 def _is_text_field(raw: object, *, allow_empty: bool) -> bool:
-    """Bounded, printable text: no control, format, or surrogate characters."""
+    """
+    Bounded text: at most 255 code points, none of them in `_FORBIDDEN_TEXT_RE` (C0 and
+    C1 controls, DEL, surrogates, U+2028, U+2029, and the bidirectional controls).
+    """
     return (
         isinstance(raw, str)
         and (allow_empty or bool(raw))
         and len(raw) <= _MAX_TEXT_FIELD_CHARS
-        and raw.isprintable()
+        and _FORBIDDEN_TEXT_RE.search(raw) is None
     )
 
 
@@ -671,8 +755,8 @@ def _validate_owner(raw_owner: object) -> dict[str, object] | None:
     """
     Return the `"owner"` identity object if it matches the v1 schema exactly, else `None`.
 
-    Required keys: `pid` (int in `[1, 2**32 - 1]`), `host` (printable str, may be
-    empty), `boot_id`, `pidns`, and `timens` (non-empty printable str or `null`),
+    Required keys: `pid` (int in `[1, 2**32 - 1]`), `host` (text, may be empty),
+    `machine_id`, `boot_id`, `pidns`, and `timens` (non-empty text or `null`),
     `create_time` (finite number `> 0` or `null`), and `start_ticks` (int `>= 0` or
     `null`). Unknown keys are ignored for `mkdir_lock/v1.x` forward compatibility.
     """
@@ -686,7 +770,9 @@ def _validate_owner(raw_owner: object) -> dict[str, object] | None:
         return None
     if not _is_text_field(owner["host"], allow_empty=True):
         return None
-    if not all(_is_optional_text_field(owner[key]) for key in ("boot_id", "pidns", "timens")):
+    if not all(
+        _is_optional_text_field(owner[key]) for key in ("machine_id", "boot_id", "pidns", "timens")
+    ):
         return None
     create_time = owner["create_time"]
     if create_time is not None and not _is_valid_create_time(create_time):
@@ -703,9 +789,6 @@ def _lock_info_schema_error(info: dict[str, object]) -> str:
         return f"invalid lock_name in {LOCK_INFO_FILE_NAME}"
     if not _is_valid_token(info.get("token")):
         return f"invalid token in {LOCK_INFO_FILE_NAME}"
-    acquired_at = info.get("acquired_at")
-    if not isinstance(acquired_at, str) or _ACQUIRED_AT_RE.fullmatch(acquired_at) is None:
-        return f"invalid acquired_at in {LOCK_INFO_FILE_NAME}"
     if _validate_owner(info.get("owner")) is None:
         return f"invalid owner in {LOCK_INFO_FILE_NAME}"
     return ""
@@ -727,12 +810,18 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
     Check whether a validated `"owner"` identity object belongs to a live local process.
 
     Returns `False` only when the owner is strictly proven dead: either within the current
-    `(host, boot_id, pidns, timens, pid, start_ticks/create_time)` scope, or because the
-    record names this host and PID namespace in an earlier boot (every process of an
-    earlier boot has exited). Any missing, remote, or mismatched scope fails closed (`None`).
+    `(host, machine_id, boot_id, pidns, timens, pid, start_ticks/create_time)` scope, or
+    because the record names this machine (a known machine id) and PID namespace in an
+    earlier boot, every process of which has exited. On Windows, which has no exact boot
+    id but records absolute process creation times, a known machine id scopes
+    `(pid, create_time)` without a boot comparison. Any missing, remote, or mismatched
+    scope fails closed (`None`).
     """
     host = owner.get("host")
     if not isinstance(host, str) or not host or host != platform.node():
+        return None
+    machine_id = _local_machine_id()
+    if owner.get("machine_id") != machine_id:
         return None
     linux = sys.platform.startswith("linux")
     cur_pidns, raw_pidns = _local_pidns(), owner.get("pidns")
@@ -742,15 +831,22 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
             return None
     elif rec_pidns != cur_pidns:
         return None
-    cur_boot, raw_boot = _local_boot_id(), owner.get("boot_id")
-    rec_boot = raw_boot if isinstance(raw_boot, str) else None
-    if cur_boot is None or rec_boot is None:
-        return None
-    if not _boot_ids_match(rec_boot, cur_boot):
-        return False if _is_earlier_boot_of_this_host(host, rec_boot, cur_boot) else None
-    if linux and owner.get("timens") != _local_timens():
-        # `start_ticks` is shown relative to the reader's time namespace.
-        return None
+    if sys.platform == "win32":
+        # Creation times are absolute, so a pid reused after a reboot or a clock step shows
+        # a later one; the machine id (not a boot comparison) keeps the probe on this machine.
+        if machine_id is None:
+            return None
+    else:
+        cur_boot, raw_boot = _local_boot_id(), owner.get("boot_id")
+        rec_boot = raw_boot if isinstance(raw_boot, str) else None
+        if cur_boot is None or rec_boot is None:
+            return None
+        if not _boot_ids_match(rec_boot, cur_boot):
+            earlier = _is_earlier_boot_of_this_machine(host, machine_id, rec_boot, cur_boot)
+            return False if earlier else None
+        if linux and owner.get("timens") != _local_timens():
+            # `start_ticks` is shown relative to the reader's time namespace.
+            return None
     raw_ticks = owner.get("start_ticks")
     raw_ct = owner.get("create_time")
     return _probe_local_pid(
@@ -842,14 +938,24 @@ class MkdirLock:
     dev: int
     ino: int
     pid: int
+    _released: bool = field(default=False, init=False, repr=False, compare=False)
+
+    @property
+    def released(self) -> bool:
+        """`True` once `release()` has released this acquisition."""
+        return self._released
 
     def release(self) -> bool:
         """
         Release this acquisition if `lock_path` still holds it.
 
+        Inside `with mkdir_lock(...)`, an early `release()` ends the critical section
+        there, and the `with` block then skips its own release.
+
         Returns:
             `True` if this call released the lock; `False` if the lock was no longer
-            held by this acquisition (it was released or reclaimed by someone else).
+            held by this acquisition (already released by this handle, or released or
+            reclaimed by someone else).
 
         Raises:
             RuntimeError: If called from a process other than the one that acquired
@@ -864,9 +970,14 @@ class MkdirLock:
                 f"lock (use release_mkdir_lock(lock_path, token=...) for a deliberate "
                 f"cross-process release)"
             )
-        return release_mkdir_lock(
+        if self._released:
+            return False
+        released = _release_checked(
             self.lock_path, token=self.token, expected_dev=self.dev, expected_ino=self.ino
         )
+        if released:
+            object.__setattr__(self, "_released", True)
+        return released
 
 
 @dataclass(frozen=True)
@@ -1224,8 +1335,8 @@ def _remove_flat_dir(detached: Path) -> None:
 
 def _is_valid_lock_name(raw: object) -> bool:
     """
-    Lock basename grammar shared by writers and readers: a printable, non-empty name of
-    at most 255 characters, not `.` or `..`, with no `/` or `\\`, and not shaped like an
+    Lock basename grammar shared by writers and readers: a non-empty text field (see
+    `_is_text_field`), not `.` or `..`, with no `/` or `\\`, and not shaped like an
     administration directory (`.<name>.locktmp`), which would alias another lock's one.
     """
     if not _is_text_field(raw, allow_empty=False):
@@ -1284,9 +1395,9 @@ def _is_matching_sidecar_info(
 _SidecarVerdict = Literal["empty", "abandoned", "valid", "skip"]
 """
 How a sidecar directory may be pruned: `"empty"` (no entries), `"abandoned"` (a
-`stage-<id>/` or `clean-<id>/` whose only entry is a zero-length regular
-`lock_info.json`, left by a writer that died between creating and writing it),
-`"valid"` (a matching record), or `"skip"` (anything else is left alone).
+directory whose only entry is a zero-length regular `lock_info.json`: a stage whose
+writer died between creating and writing it, or a record whose data an unclean shutdown
+lost), `"valid"` (a matching record), or `"skip"` (anything else is left alone).
 """
 
 
@@ -1303,10 +1414,9 @@ def _verify_sidecar_dir_fd(
         return "empty" if kind in {"stage", "clean"} else "skip"
     if entries != [LOCK_INFO_FILE_NAME]:
         return "skip"
-    if kind in {"stage", "clean"}:
-        rst = os.stat(LOCK_INFO_FILE_NAME, dir_fd=dir_fd, follow_symlinks=False)
-        if stat.S_ISREG(rst.st_mode) and rst.st_size == 0:
-            return "abandoned"
+    rst = os.stat(LOCK_INFO_FILE_NAME, dir_fd=dir_fd, follow_symlinks=False)
+    if stat.S_ISREG(rst.st_mode) and rst.st_size == 0:
+        return "abandoned"
     status, info, _detail = _read_lock_info_fd(dir_fd)
     if status != "ok" or info is None:
         return "skip"
@@ -1348,7 +1458,7 @@ def _verify_sidecar_dir_win(
             or rst.st_size > _MAX_OWNER_BYTES
         ):
             return "skip"
-        if rst.st_size == 0 and kind in {"stage", "clean"}:
+        if rst.st_size == 0:
             return "abandoned"
         with rec_path.open("rb") as fh:
             raw = fh.read(_MAX_OWNER_BYTES + 1)
@@ -1668,7 +1778,7 @@ def _scan_reclaim_guards(
     lock_path: Path,
     *,
     exclude_names: frozenset[str] = _EMPTY_NAMES,
-    prune_dead: bool = True,
+    trust_dead: bool,
     invalid_cutoff_s: float | None = None,
 ) -> tuple[bool, set[str]]:
     """
@@ -1683,9 +1793,12 @@ def _scan_reclaim_guards(
     schema-valid record) also fails closed, unless `invalid_cutoff_s` is given and its
     mtime is older than that cutoff: no `strif` writer ever publishes an invalid
     guard, so one that outlives the retention period cannot protect a live operation
-    and must not wedge tombstone pruning forever. Invalid guards are never deleted.
-    Only verified guards whose owning process is strictly proven dead (`False`) are
-    unlinked.
+    and must not wedge tombstone pruning forever. Invalid guards are never deleted here.
+
+    With `trust_dead=True`, a verified guard whose owning process is strictly proven dead
+    (`False`) is unlinked and blocks nothing. With `trust_dead=False` (a caller that passed
+    `reclaim_dead=False`, and every release), no liveness inference is acted on: every
+    verified guard blocks its token and none is deleted.
     """
     locktmp = _locktmp_dir(lock_path)
     block_all_stale = False
@@ -1712,12 +1825,9 @@ def _scan_reclaim_guards(
         if status != "ok" or guard is None or guard_owner is None:
             block_all_stale = True
             continue
-        alive = _probe_owner_liveness(guard_owner)
-        if alive is False:
-            if (
-                prune_dead
-                and _GUARD_ENTRY_RE.fullmatch(name) is not None
-                and _owner_lock_name_matches(lock_path, locktmp, guard.get("lock_name"))
+        if trust_dead and _probe_owner_liveness(guard_owner) is False:
+            if _GUARD_ENTRY_RE.fullmatch(name) is not None and _owner_lock_name_matches(
+                lock_path, locktmp, guard.get("lock_name")
             ):
                 _unlink_reclaim_guard(guard_path)
             continue
@@ -1731,7 +1841,14 @@ def _prune_expired_sidecars(
     *,
     now_s: float | None = None,
     exclude_names: frozenset[str] = _EMPTY_NAMES,
+    trust_dead: bool,
 ) -> bool:
+    """
+    Prune `.<name>.locktmp/` entries older than `retention_s`: verified stage, clean, and
+    tombstone directories, abandoned (zero-length) crash leftovers, and, with
+    `trust_dead=True`, guards whose owners are strictly proven dead. Returns `True` if
+    anything was pruned.
+    """
     locktmp = _locktmp_dir(lock_path)
     list_status, names = _list_locktmp_entries(locktmp)
     if list_status == "absent":
@@ -1751,6 +1868,13 @@ def _prune_expired_sidecars(
             continue
         if name.startswith("guard-"):
             saw_guard = True
+            if _GUARD_ENTRY_RE.fullmatch(name) is not None:
+                # A zero-length guard is an unclean shutdown's leftover (no writer publishes
+                # one): prune it after the retention period like other abandoned entries.
+                with contextlib.suppress(OSError):
+                    gst = os.lstat(locktmp / name)
+                    if stat.S_ISREG(gst.st_mode) and gst.st_size == 0:
+                        clean_files.append((locktmp / name, gst))
             continue
         m_stage = _STAGE_ENTRY_RE.fullmatch(name)
         m_stale = None if m_stage else _STALE_ENTRY_RE.fullmatch(name)
@@ -1801,9 +1925,10 @@ def _prune_expired_sidecars(
         if (resolved_now - est.st_mtime) > retention_s:
             with contextlib.suppress(OSError):
                 if est.st_size == 0:
-                    # An abandoned write (a guard being staged, or a clock probe): its
-                    # writer died between creating and writing it. The age rule protects a
-                    # writer that is still between the two calls.
+                    # An abandoned write (a guard being staged, or a clock probe) whose
+                    # writer died between creating and writing it, or a guard whose data an
+                    # unclean shutdown lost. The age rule protects a writer that is still
+                    # between the two calls.
                     cur = os.lstat(file_path)
                     if (
                         stat.S_ISREG(cur.st_mode)
@@ -1814,10 +1939,13 @@ def _prune_expired_sidecars(
                         _retry_win_permission(functools.partial(os.unlink, file_path))
                         pruned_any = True
                     continue
+                if not file_path.name.startswith("clean-"):
+                    continue
                 status, guard = _read_reclaim_guard_file(file_path)
                 guard_owner = _validate_owner(guard.get("owner")) if guard is not None else None
                 if (
-                    status == "ok"
+                    trust_dead
+                    and status == "ok"
                     and guard is not None
                     and guard_owner is not None
                     and _owner_lock_name_matches(lock_path, locktmp, guard.get("lock_name"))
@@ -1835,7 +1963,7 @@ def _prune_expired_sidecars(
         # Initial scan cleans up dead guards and fast-skips blocked tokens before publishing a guard.
         invalid_cutoff_s = resolved_now - retention_s if resolved_now is not None else None
         block_all, blocked_tokens = _scan_reclaim_guards(
-            lock_path, prune_dead=True, invalid_cutoff_s=invalid_cutoff_s
+            lock_path, trust_dead=trust_dead, invalid_cutoff_s=invalid_cutoff_s
         )
         for stale_path, tok in expired_stale:
             if block_all or tok in blocked_tokens:
@@ -1849,7 +1977,7 @@ def _prune_expired_sidecars(
                 g_block_all, g_blocked = _scan_reclaim_guards(
                     lock_path,
                     exclude_names=frozenset({guard_path.name}),
-                    prune_dead=True,
+                    trust_dead=trust_dead,
                     invalid_cutoff_s=invalid_cutoff_s,
                 )
                 if g_block_all or tok in g_blocked:
@@ -1876,13 +2004,40 @@ def _prune_expired_sidecars(
 # ---- 1-Syscall Directory Lock Protocol ----
 
 
+_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
+    {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, getattr(errno, "ENOSYS", errno.EINVAL)}
+)
+
+
+def _fsync_if_supported(fd: int) -> None:
+    """`fsync()` a descriptor, ignoring only filesystems that do not support it."""
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+            raise
+
+
+def _fsync_dir_if_supported(path: Path) -> None:
+    """Make a directory's entries durable where the platform supports it (not Windows)."""
+    if not _O_DIRECTORY:
+        return
+    try:
+        dir_fd = os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        _fsync_if_supported(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_result]:
     encoded = json.dumps(
         {
             "format": LOCK_FORMAT_VERSION,
             "lock_name": lock_path.name,
             "token": token,
-            "acquired_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             "owner": _build_owner_identity(),
         },
         sort_keys=True,
@@ -1923,11 +2078,16 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
             if n <= 0:
                 raise OSError("short write while staging lock owner record")
             written += n
+        # Make the record durable before the commit rename can be: otherwise an unclean
+        # shutdown can keep the rename and lose the data, leaving an empty record at
+        # lock_path that no rule may reclaim.
+        _fsync_if_supported(fd)
         # Detach fd before closing so an NFS flush error on close() never triggers a
         # second os.close() (which would mask the original error with EBADF or close a reused fd).
         fd_to_close = fd
         fd = -1
         os.close(fd_to_close)
+        _fsync_dir_if_supported(stage_dir)
         return stage_dir, os.lstat(stage_dir)
     except BaseException:
         if fd >= 0:
@@ -2252,10 +2412,13 @@ def _locktmp_shuts_out_holder(lock_path: Path, insp: _LockInspection) -> bool:
     `.<name>.locktmp/`, so that a waiter keeping its stage there would block the holder's
     release (which publishes a guard and its tombstone inside `.<name>.locktmp/`).
 
-    The holder can write when it owns `.<name>.locktmp/`, when the directory is group-
-    writable with the lock's group (the documented shared-group setup: umask `002` on a
-    setgid parent), or when it is writable by everyone.
+    The holder can write when it is root (uid 0 on disk, so not squashed), when it owns
+    `.<name>.locktmp/`, when the directory is group-writable with the lock's group (the
+    documented shared-group setup: umask `002` on a setgid parent), or when it is
+    writable by everyone.
     """
+    if insp.uid == 0:
+        return False
     try:
         st = os.lstat(_locktmp_dir(lock_path))
     except OSError:
@@ -2361,9 +2524,9 @@ def acquire_mkdir_lock(
     """
     Acquire an exclusive directory lock at `lock_path` and return a bound `MkdirLock`.
 
-    Stages `.<name>.locktmp/stage-<id>/lock_info.json` (with `acquired_at` stamped at
-    staging time), publishes it to `lock_path` in one atomic `os.rename()` syscall,
-    refreshes `lock_path`'s mtime on commit, and removes `.<name>.locktmp/` when
+    Stages `.<name>.locktmp/stage-<id>/lock_info.json`, makes it durable, publishes it
+    to `lock_path` in one atomic `os.rename()` syscall, refreshes `lock_path`'s mtime on
+    commit (so that mtime is the acquisition time), and removes `.<name>.locktmp/` when
     empty. The lock is not reentrant: a second acquire of the same path, even from the
     same thread, waits like any other contender.
 
@@ -2388,9 +2551,10 @@ def acquire_mkdir_lock(
             jittered to between 0.5x and 1.5x so waiters do not poll in phase). Must be
             finite and non-negative.
         reclaim_dead: When `True` (default), automatically reclaim a lock whose owner
-            is strictly proven dead on this host and in this PID namespace (in this
-            boot, or in an earlier boot of this host). Pass `False` for operator-only
-            mode (see Operator Recovery in the reference).
+            is strictly proven dead on this machine and in this PID namespace (in this
+            boot, or in an earlier boot), and prune guards of dead owners. Pass `False`
+            for operator-only mode, which acts on no liveness inference (see Operator
+            Recovery in the reference).
         make_parents: When `True`, create missing parent directories. Defaults to
             `False`, like the other `strif` file APIs, so a mistyped path or an
             unmounted share fails instead of silently yielding a private lock.
@@ -2432,7 +2596,7 @@ def acquire_mkdir_lock(
                 str(path.parent),
             )
         path.parent.mkdir(parents=True, exist_ok=True)
-    retention_s = timeout + LOCK_QUARANTINE_RETENTION_S
+    retention_s = timeout + _QUARANTINE_RETENTION_S
     deadline = time.monotonic() + timeout
 
     def _stage() -> tuple[str, Path, os.stat_result] | None:
@@ -2485,7 +2649,7 @@ def acquire_mkdir_lock(
         lease = MkdirLock(lock_path=path, token=token, dev=dev, ino=ino, pid=os.getpid())
         try:
             _touch_dir_nofollow(path)
-            _prune_expired_sidecars(path, retention_s)
+            _prune_expired_sidecars(path, retention_s, trust_dead=reclaim_dead)
             _try_remove_empty_locktmp(path)
         except BaseException:
             rename_attempted = False
@@ -2534,6 +2698,8 @@ def acquire_mkdir_lock(
                     raise _timeout_err(None) from None
                 continue
             except NotADirectoryError:
+                # A rename onto a non-directory cannot have committed: skip the cleanup.
+                rename_attempted = False
                 raise
             except OSError as exc:
                 if isinstance(exc, FileExistsError) or exc.errno in {
@@ -2544,6 +2710,7 @@ def acquire_mkdir_lock(
                 elif isinstance(exc, PermissionError) and sys.platform == "win32":
                     win_insp = _inspect_lock_path(path)
                     if win_insp.kind == "not_a_dir":
+                        rename_attempted = False
                         raise NotADirectoryError(f"{win_insp.detail}: {path}") from exc
                     msg = (
                         f"could not acquire lock {path} within {timeout:g}s "
@@ -2643,6 +2810,7 @@ def acquire_mkdir_lock(
                             path,
                             retention_s,
                             exclude_names=frozenset({stage_dir.name}),
+                            trust_dead=True,
                         )
                         last_prune_mono = now
                         if pruned_any:
@@ -2669,22 +2837,33 @@ def acquire_mkdir_lock(
             remaining = deadline - time.monotonic()
             if remaining > 0 and poll_interval > 0:
                 time.sleep(min(poll_interval * random.uniform(0.5, 1.5), remaining))
-    except BaseException:
+    except BaseException as exc:
         if rename_attempted and stage_stat is not None:
             # The rename may have committed. Release exactly our (token, dev, ino), retrying a
             # bounded number of times so that one inconclusive read cannot strand the lock.
+            cleanup_error: OSError | None = None
             for attempt in range(_RECONCILE_ATTEMPTS):
                 try:
-                    release_mkdir_lock(
+                    _release_checked(
                         path,
                         token=token,
                         expected_dev=stage_stat.st_dev if stage_stat.st_ino != 0 else None,
                         expected_ino=stage_stat.st_ino if stage_stat.st_ino != 0 else None,
                     )
+                    cleanup_error = None
                     break
-                except OSError:
+                except OSError as release_exc:
+                    cleanup_error = release_exc
                     if attempt + 1 < _RECONCILE_ATTEMPTS:
                         time.sleep(_RECONCILE_POLL_S)
+            if cleanup_error is not None:
+                note = (
+                    f"lock {path} may still hold this process's record (token={token}): "
+                    f"other processes wait until this process exits, or until "
+                    f"release_mkdir_lock({str(path)!r}, token={token!r}) releases it"
+                )
+                log.warning("Could not undo a failed acquisition: %s (%s)", note, cleanup_error)
+                exc.add_note(note)
         raise
     finally:
         if not stage_consumed and stage_dir is not None:
@@ -2723,19 +2902,13 @@ def _check_release_inspection(
     return insp.token == token
 
 
-def release_mkdir_lock(
-    lock_path: str | os.PathLike[str],
-    *,
-    token: str,
-    expected_dev: int | None = None,
-    expected_ino: int | None = None,
-) -> bool:
+def release_mkdir_lock(lock_path: str | os.PathLike[str], *, token: str) -> bool:
     """
     Release the acquisition of `lock_path` identified by `token`, via a guarded,
-    token- and inode-verified atomic rename and cleanup.
+    token-verified atomic rename and cleanup.
 
-    `MkdirLock.release()` calls this with its bound `(token, dev, ino)`. Call it
-    directly only for a deliberate cross-process release, such as operator recovery:
+    `MkdirLock.release()` does the same, also bound to the lock directory's inode. Call
+    this directly only for a deliberate cross-process release, such as operator recovery:
     read `token` from `<lock_path>/lock_info.json` (or from
     `LockTimeoutError.holder_token`), confirm that the holder process is no longer
     running, then release it. A token that no longer matches the lock at `lock_path`
@@ -2753,12 +2926,10 @@ def release_mkdir_lock(
     Args:
         lock_path: Directory lock path to release.
         token: The acquisition token to release (required).
-        expected_dev: Optional device ID captured at acquisition time.
-        expected_ino: Optional inode number captured at acquisition time.
 
     Returns:
         `True` if this call released the acquisition; `False` if `lock_path` no longer
-        holds it (it is absent, or holds a different token or inode).
+        holds it (it is absent, or holds a different token).
 
     Raises:
         ValueError: If `lock_path` has an invalid name or `token` is not a valid
@@ -2780,6 +2951,13 @@ def release_mkdir_lock(
     path = _validate_lock_path(lock_path)
     if not _is_valid_token(token):
         raise ValueError(f"invalid lock token: {token!r}")
+    return _release_checked(path, token=token, expected_dev=None, expected_ino=None)
+
+
+def _release_checked(
+    path: Path, *, token: str, expected_dev: int | None, expected_ino: int | None
+) -> bool:
+    """`_release_mkdir_lock()` with the cross-user hint added to a POSIX `PermissionError`."""
     try:
         return _release_mkdir_lock(
             path, token=token, expected_dev=expected_dev, expected_ino=expected_ino
@@ -2904,17 +3082,19 @@ def _release_mkdir_lock(
             # invalid guard older than the retention period cannot block this cleanup.
             try:
                 invalid_cutoff_s: float | None = (
-                    os.lstat(tombstone).st_mtime - LOCK_QUARANTINE_RETENTION_S
+                    os.lstat(tombstone).st_mtime - _QUARANTINE_RETENTION_S
                 )
             except OSError:
                 invalid_cutoff_s = None
             # While still holding our guard, remove the tombstone immediately if no other
-            # active or unreadable guard protects this token; otherwise retain it so delayed
-            # concurrent releasers or reclaimers collide atomically on stale-<token>.
+            # guard protects this token; otherwise retain it so delayed concurrent releasers
+            # or reclaimers collide atomically on stale-<token>. A release acts on no
+            # liveness inference: even a guard whose owner looks dead keeps the tombstone,
+            # which retention pruning removes later.
             block_all, blocked_tokens = _scan_reclaim_guards(
                 path,
                 exclude_names=frozenset({guard_path.name}),
-                prune_dead=False,
+                trust_dead=False,
                 invalid_cutoff_s=invalid_cutoff_s,
             )
             if not block_all and token not in blocked_tokens:
@@ -2961,17 +3141,18 @@ def mkdir_lock(
     ```
 
     Yields the bound `MkdirLock` (for its `token` or `lock_path`); the `with` block
-    releases it, so do not call its `release()` inside the block. The lock belongs to
-    the acquiring process: if a forked child unwinds the block, the child skips the
-    release and the parent's lock stays held.
+    releases it. Calling its `release()` inside the block ends the critical section
+    early, and the block then skips its own release. The lock belongs to the acquiring
+    process: if a forked child unwinds the block, the child skips the release and the
+    parent's lock stays held.
 
     Args:
         lock_path: Target directory path representing the mutex.
         timeout: Maximum seconds to wait before raising `LockTimeoutError`.
         poll_interval: Mean seconds to sleep between contention retries.
         reclaim_dead: Whether to automatically reclaim locks of owners strictly proven
-            dead on this host (default `True`). Pass `False` to fail closed without
-            reclaiming crashed locks.
+            dead on this machine (default `True`). Pass `False` to fail closed without
+            acting on any liveness inference.
         make_parents: Whether to create missing parent directories (default `False`).
 
     Raises:
@@ -3009,7 +3190,7 @@ def mkdir_lock(
     try:
         yield lease
     except BaseException:
-        if os.getpid() == lease.pid:
+        if os.getpid() == lease.pid and not lease.released:
             try:
                 released = lease.release()
             except OSError as exc:
@@ -3023,7 +3204,7 @@ def mkdir_lock(
                 if not released:
                     log.warning("%s", lost_message)
         raise
-    if os.getpid() != lease.pid:
+    if os.getpid() != lease.pid or lease.released:
         return
     if not lease.release():
         raise LockLostError(lost_message, lock_path=lease.lock_path, token=lease.token)
