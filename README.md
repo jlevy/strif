@@ -188,9 +188,10 @@ pip install strif
 > [!TIP]
 >
 > It’s generally good practice when creating files to write to a file with a temporary
-> name, and move it to a final location once the file is complete. This way, you never
-> leave partial, incorrect versions of files in a directory due to interruptions or
-> failures.
+> name in the same directory (so it’s on the same filesystem), and atomically rename it to
+> its final location once the file is complete. This way, you never leave partial,
+> incorrect versions of files at the final path due to interruptions or failures (at
+> worst, a leftover temporary file).
 
 - **`atomic_output_file(dest_path: str | Path, make_parents: bool = False, backup_suffix: str | None = None, tmp_suffix: str = '.partial', force: bool = False)`**
 
@@ -301,7 +302,8 @@ from strif import atomic_write_text
 atomic_write_text("some-dir/my-final-output.txt", "some contents", make_parents=True)
 ```
 
-And this can (and in most cases should) be used in place of `shutil.copyfile`:
+And this can (and in most cases should) be used in place of `shutil.copyfile` when you
+want to replace the destination atomically:
 
 ```python
 from pathlib import Path
@@ -313,6 +315,12 @@ source_path.write_text("some contents")
 dest_path = Path("some-dir/copied-output.txt")
 copyfile_atomic(source_path, dest_path, make_parents=True)
 ```
+
+Note that unlike `shutil.copyfile`, which writes into an existing destination file,
+`copyfile_atomic()` replaces it with a new file. So the copy takes the source’s mode
+(masked by the umask), a symlink at the destination is replaced rather than followed, and
+other hard links to the old file keep the old contents. If you rely on the destination’s
+existing mode, inode, or link target, account for that difference.
 
 Now if there is some issue during write, the output will instead be at a temporary
 location in the same directory (with a name like
@@ -425,7 +433,7 @@ def load_items() -> list[str]:
 # locked one-time initialization:
 lazy_var: AtomicVar[list[str] | None] = AtomicVar(None)
 with lazy_var.lock:
-    if not lazy_var:
+    if lazy_var.value is None:
         lazy_var.set(load_items())
 ```
 
