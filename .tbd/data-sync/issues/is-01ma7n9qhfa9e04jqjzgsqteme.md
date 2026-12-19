@@ -3,14 +3,18 @@ type: is
 id: is-01ma7n9qhfa9e04jqjzgsqteme
 title: "metaproc: correct stale strif references in the PR #138 body and bead mp-mkdt (file-locking.md, LOCK_OWNER_FILE_NAME, '1:1 drop-in')"
 kind: task
-status: open
+status: closed
 priority: 2
-version: 1
+version: 2
 labels: []
 dependencies: []
 parent_id: is-01ma7khpac69b9eewd6he1rek7
 created_at: 2026-12-19T17:23:53.519Z
-updated_at: 2026-12-19T17:23:53.519Z
+updated_at: 2026-12-19T21:33:14.532Z
+closed_at: 2026-12-19T21:33:14.532Z
+close_reason: "PR-body part done: #137 and #138 bodies updated 2026-12-19 (docs/mkdir-lock-reference.md, LOCK_INFO_FILE_NAME, no '1:1 drop-in', strif.dir_lock module with unchanged function names and required release token, strif Reviews F/G and round 7, mkdir_lock.py growth 872 -> 2,158 lines). metaproc bead mp-mkdt was not edited."
+resolution: null
+duplicate_of: null
 ---
 Text written before strif#17 changed its format now points at names that no longer exist at strif@43fa7b4.
 

@@ -5,7 +5,7 @@ title: "Check metaproc #137 (b32aae00) + #138 (42b507d8), Stack #139: state and 
 kind: task
 status: in_progress
 priority: 1
-version: 14
+version: 15
 delegate: claude-code@vm
 labels: []
 dependencies: []
@@ -23,9 +23,10 @@ child_order_hints:
   - is-01ma7n9t73k33ejc548f3v31yw
   - is-01ma7vnf6c35mesbd2q1akdvgh
   - is-01ma7zfy44j0dwd361w5qw51jw
+  - is-01ma83m0dv6mxq1dqex94rmny7
 hold: null
 hold_until: null
 created_at: 2026-12-19T16:53:17.259Z
-updated_at: 2026-12-19T20:22:02.628Z
+updated_at: 2026-12-19T21:34:10.363Z
 started_at: 2026-12-19T16:53:23.740Z
 ---

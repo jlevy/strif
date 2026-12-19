@@ -3,14 +3,18 @@ type: is
 id: is-01ma7n9ngj0ybgbn5rb8jw0ksa
 title: "metaproc: follow-up PR adopting strif>=4.0.0, replacing io/mkdir_lock.py with a strif.mkdir_lock shim (metaproc bead mp-mkdt)"
 kind: task
-status: open
+status: in_progress
 priority: 1
-version: 3
+version: 4
+delegate: claude-code@vm
 labels: []
 dependencies: []
 parent_id: is-01ma7khpac69b9eewd6he1rek7
+hold: null
+hold_until: null
 created_at: 2026-12-19T17:23:51.442Z
-updated_at: 2026-12-19T19:27:40.230Z
+updated_at: 2026-12-19T21:34:11.117Z
+started_at: 2026-12-19T21:34:11.116Z
 ---
 Follow-up PR on jlevy/metaproc (its bead: mp-mkdt), opened after Stack #139 merges and strif v4.0.0 is on PyPI. Do not fold it into the stack.
 
