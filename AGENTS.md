@@ -70,12 +70,13 @@ The `Makefile` wraps the common commands:
 
 ```bash
 make install         # uv sync --all-extras --all-groups (install all deps into .venv)
+make install-locked  # uv sync --locked --all-extras --all-groups
 make lint            # auto-format and lint: codespell, ruff check --fix, ruff format, basedpyright
 make lint-check      # check-only variant, matching CI (fails instead of fixing)
 make test            # uv run --locked pytest
 make check           # verify-only handoff gate: uv lock --check, locked lint-check, and pytest
 make build           # locked, non-isolated, offline uv build (wheel and sdist)
-make verify-package  # build + verify sdist hygiene, wheel contents, and clean-venv smoke test
+make verify-package  # build + verify sdist hygiene, sdist pytest, wheel contents, and clean-venv smoke test
 ```
 
 Or call uv directly with the checked-in configuration:
