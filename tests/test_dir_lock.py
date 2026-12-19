@@ -890,13 +890,16 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
     if sys.platform in {"darwin", "linux"}:
         assert ml._probe_local_pid(1) is True
 
-    # 7. Mismatched host, pidns, or time namespace, or a boot that is not provably an
-    # earlier boot of this host (a `boot:<seconds>` fallback) -> unknown (fail closed).
+    # 7. Mismatched host, machine id, pidns, or time namespace, or a boot that is not
+    # provably an earlier boot of this machine (a `boot:<seconds>` fallback) -> unknown
+    # (fail closed). Windows compares no boot id (its machine id scopes the probe).
     scope_cases: list[tuple[str, dict[str, object]]] = [
         ("remote-host", {"host": "other-host.example"}),
-        ("fallback-boot", {"boot_id": "boot:1"}),
+        ("other-machine", {"machine_id": "f" * 32}),
         ("other-pidns", {"pidns": "pid:[9999999999]"}),
     ]
+    if sys.platform != "win32":
+        scope_cases.append(("fallback-boot", {"boot_id": "boot:1"}))
     if sys.platform.startswith("linux"):
         scope_cases.append(("other-timens", {"timens": "time:[9999999999]"}))
     for label, overrides in scope_cases:
@@ -1010,9 +1013,14 @@ def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(
             },
         },
     )
-    with pytest.raises(LockTimeoutError):
-        acquire_mkdir_lock(lock_path, timeout=0.0)
-    assert _operator_release(lock_path) is True
+    if sys.platform == "win32":
+        # Windows compares no boot id: the known machine id scopes the dead PID's probe.
+        lease = acquire_mkdir_lock(lock_path, timeout=0.0)
+        assert lease.release() is True
+    else:
+        with pytest.raises(LockTimeoutError):
+            acquire_mkdir_lock(lock_path, timeout=0.0)
+        assert _operator_release(lock_path) is True
 
 
 def test_quarantine_retention_and_scaled_flat_sidecar_pruning(tmp_path: Path) -> None:
