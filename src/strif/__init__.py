@@ -2,11 +2,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 from strif.atomic_var import AtomicVar
 from strif.mkdir_locking import (
-    DEFAULT_LOCK_POLL_INTERVAL_S,
-    DEFAULT_LOCK_TIMEOUT_S,
-    LOCK_FORMAT_VERSION,
-    LOCK_INFO_FILE_NAME,
-    LOCK_INSTANCE_ID_ENV,
+    LockHolderState,
     LockLostError,
     LockTimeoutError,
     MkdirLock,
@@ -59,11 +55,7 @@ __all__ = (
     # atomic_var.py
     "AtomicVar",
     # mkdir_locking.py
-    "DEFAULT_LOCK_TIMEOUT_S",
-    "DEFAULT_LOCK_POLL_INTERVAL_S",
-    "LOCK_INFO_FILE_NAME",
-    "LOCK_FORMAT_VERSION",
-    "LOCK_INSTANCE_ID_ENV",
+    "LockHolderState",
     "LockLostError",
     "LockTimeoutError",
     "MkdirLock",
