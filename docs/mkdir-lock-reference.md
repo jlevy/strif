@@ -472,8 +472,9 @@ with 96 bits of cryptographic entropy:
 
 - **Normative regex:** `^[0-9]{8}T[0-9]{6}Z-[0-9]{6}-[0-9a-z]{1,24}$` (fixed UTC
   timestamp with 6-digit microseconds plus 1–19 generated lowercase base36 chars;
-  lowercase alphanumeric outside `T` and `Z`, safe on case-insensitive APFS/NTFS,
-  `<= 47` bytes so every internal filename stays `<= 60` bytes).
+  lowercase alphanumeric outside `T` and `Z`, safe on case-insensitive APFS/NTFS;
+  matches up to `48` bytes while generated 96-bit tokens are `<= 43` bytes, so every
+  internal filename `retire-<id>.json` stays `<= 60` bytes).
 - **Recognized filenames:** `^owner-(<TOKEN>)\.json$` inside `<lock>/` or
   `stage-<token>/`; `^stage-(<TOKEN>)$`, `^retire-(<TOKEN>)\.json$`, and
   `^clean-(<TOKEN>)$` inside `.<name>.locktmp/`. Any other entry in `.<name>.locktmp/`
@@ -486,8 +487,9 @@ U+007F–U+009F, U+D800–U+DFFF, U+061C, U+200E, U+200F, U+2028, U+2029, U+202A
 U+2066–U+2069 (controls, surrogates, line/paragraph separators, and bidirectional
 controls).
 
-Acquisition and release MUST reject invalid paths with `ValueError` before any
-filesystem call:
+Acquisition and release MUST reject syntactically invalid paths with `ValueError` before
+any filesystem call, while names exceeding the filesystem’s `NAME_MAX - 9` limit MUST
+fail with `ENAMETOOLONG` (`OSError`):
 
 1. Reject empty paths and raw trailing `.` or `..` components before normalization.
 2. Anchor relative paths against `os.getcwd()` at call time without resolving a final
@@ -498,13 +500,14 @@ filesystem call:
    - **No trailing `.` or `' '` (ASCII space):** Rejected cross-platform to prevent
      POSIX/Win32/SMB alias divergence.
    - **No Windows DOS reserved device names:** Reject `CON`, `PRN`, `AUX`, `NUL`,
-     `COM1`–`COM9`, and `LPT1`–`LPT9` (case-insensitive), bare or before the first `.`
-     (such as `nul.lock`), enforced cross-platform.
+     `COM1`–`COM9`, and `LPT1`–`LPT9` (case-insensitive), bare or followed by optional
+     ASCII spaces before the first `.` (such as `nul.lock` or `CON .lock`), enforced
+     cross-platform.
    - **No reserved admin-directory names:** Reject names starting with `.` and ending
      with `.locktmp` under ASCII case folding plus U+212A KELVIN SIGN (`\u212a` → `k`).
-   - **Length limit:** UTF-8 byte length MUST fit `NAME_MAX - 9` (246 bytes on
-     `NAME_MAX = 255`; 134 bytes on eCryptfs `143`), failing with `ENAMETOOLONG`
-     otherwise.
+   - **Length limit (filesystem check):** UTF-8 byte length MUST fit the target
+     filesystem’s `NAME_MAX - 9` (246 bytes on `NAME_MAX = 255`; 134 bytes on eCryptfs
+     `143`), failing with `ENAMETOOLONG` (`OSError`) otherwise.
 
 ## Owner Record JSON Schema (`owner-<token>.json`)
 
@@ -741,8 +744,9 @@ and dead-owner reclaim, serialized per path in-process by a reentrant `threading
 ### 5. Sidecar Pruning
 
 Pruning inspects only `.<name>.locktmp/` (no symlink/reparse following), measures age
-against the caller’s freshly touched `stage_dir` `mtime` with `retention_s >= 300.0`,
-ignores all non-matching names (including NFS `.nfs*`), and never infers liveness:
+against the caller’s freshly touched committed `lock_path` `mtime` (falling back to a
+`.locktmp` probe if needed) with `retention_s >= 300.0`, ignores all non-matching names
+(including NFS `.nfs*`), and never infers liveness:
 
 1. **`stage-<token>/`:** Age from directory `mtime` (refreshed every 75 s by active
    waiters). If `> retention_s`, verify empty or holding only matching/zero-length
@@ -896,6 +900,8 @@ class MkdirLock:
     dev: int
     ino: int
     pid: int
+    @property
+    def released(self) -> bool: ...
     def release(self) -> bool: ...
 
 class LockTimeoutError(RuntimeError):
