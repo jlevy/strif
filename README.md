@@ -471,16 +471,17 @@ conditional writes.
   contender is killed between creating its own `.<name>.locktmp/` and removing it, the
   holder’s release raises `PermissionError` until that directory is removed.
 
-- **Recovery is local.** Only a holder proven dead on this machine (the same host name
-  and machine ID) and in the same PID namespace is reclaimed, in this boot or in an
-  earlier boot. The machine ID is a keyed hash of `/etc/machine-id`, the macOS hardware
+- **Recovery is local.** Without an instance ID (below), only a holder proven dead on
+  this machine (the same host name and machine ID) and in the same PID namespace is
+  reclaimed, in this boot or in an earlier boot. The machine ID is a keyed hash of
+  `/etc/machine-id`, the macOS hardware
   UUID, or the Windows `MachineGuid`; the raw ID is never written. A container reads its
   image’s machine ID and often has a fixed host name, so on Linux an earlier boot is
   proven only in the initial PID namespace: a container or WSL2 distribution never
   reclaims a lock across a reboot. After a container restart or a reboot under a
   container, a crash on another host, or a reboot of a machine without a readable
-  machine ID, the lock stays held until an operator releases it, unless an instance ID
-  is set (below). Under WSL2 the reboot is of the WSL utility VM, which shuts down after
+  machine ID, the lock stays held until an operator releases it. Under WSL2 the reboot
+  is of the WSL utility VM, which shuts down after
   a minute idle, and an idle distribution restarts in a new PID namespace, so a lock
   left by a crash there is reclaimed only while the distribution keeps running.
   Processes that share a PID namespace but read different machine IDs (a pod that shares
@@ -492,8 +493,10 @@ conditional writes.
   place or role a process runs as, so that its own dead holders from another boot or PID
   namespace are reclaimed, across container restarts, reboots, and nodes. It asserts that
   something other than this lock guarantees at most one live run per ID; if not, a live
-  lock can be taken. Deployments that keep lock directories across restarts should set
-  one, and libraries should pass one through or expose a setting rather than invent one.
+  lock can be taken. A blank ID, or one with an unexpanded `$(NAME)` or `${NAME}`
+  reference, raises `ValueError`. Deployments that keep lock directories across restarts
+  should set one from a safe source, and libraries should pass one through or expose a
+  setting rather than invent one.
   Read the [contract and examples](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#instance-ids)
   first.
 
@@ -519,9 +522,13 @@ conditional writes.
 - **Timeouts.** `timeout=0` makes a single attempt, and there is no infinite wait
   (non-finite timeouts are rejected). Waiters sleep `poll_interval` with ±50% jitter
   between attempts. A timeout bounds one caller’s wait and never expires a lock, so size
-  it to the longest legitimate critical section, and escalate a `LockTimeoutError` to an
-  operator rather than retrying in a loop (see
-  [choosing timeouts](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#choosing-timeouts)).
+  it to the longest legitimate critical section times the number of processes that may
+  wait at once (waiters are not queued). A `LockTimeoutError`’s `holder_state` says what
+  to do: retry later when the holder is `"running"` or the lock was `"contended"`; when
+  the holder could not be proven dead (`"unknown"`), retry within your budget for a busy
+  lock and then escalate to an operator rather than retrying in a loop (see
+  [choosing timeouts](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#choosing-timeouts)
+  for `"dead"` and `"invalid"`).
 
 - **Cost.** On a local disk, an uncontended acquire and release together take about a
   millisecond (median), plus the record’s flush, which costs a journal commit and a disk

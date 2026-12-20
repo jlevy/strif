@@ -3381,7 +3381,8 @@ def release_mkdir_lock(
         lock_path: Directory lock path to release.
         token: The acquisition token to release (required).
         instance_id: The instance id recorded in the release's guard, as for
-            `acquire_mkdir_lock()`; `None` (default) reads `STRIF_LOCK_INSTANCE_ID`.
+            `acquire_mkdir_lock()`; `None` (default) reads `STRIF_LOCK_INSTANCE_ID`. It
+            is only recorded in that guard: a release judges no holder's liveness.
 
     Returns:
         `True` if this call released the acquisition; `False` if `lock_path` no longer

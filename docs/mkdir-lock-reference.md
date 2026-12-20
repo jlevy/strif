@@ -336,15 +336,15 @@ practical problems by construction:
 
 ## Semantics and Limits
 
-- **Recovery is local-scope.** `reclaim_dead=True` reclaims only a holder proven dead on
+- **Recovery is local-scope.** Without an instance ID shared by the holder and the
+  contender (see Instance IDs), `reclaim_dead=True` reclaims only a holder proven dead on
   this machine (the same host name and machine ID) and in the same PID namespace, either
   in this boot or in an earlier boot; on Linux an earlier boot is proven only in the
   initial PID namespace (see the liveness rules in Part 2). After a container restart (a
   new PID namespace), a reboot of the host under a container or WSL2 distribution, a
   reboot of a machine whose machine ID cannot be read, or a crash on another host
-  sharing the mount, the lock stays held until an operator releases it, unless the
-  holder and the contender share an instance ID (see Instance IDs). That is the same end
-  state as an NLM dead-client wedge, but the lock is a visible directory naming its
+  sharing the mount, the lock stays held until an operator releases it. That is the same
+  end state as an NLM dead-client wedge, but the lock is a visible directory naming its
   holder, and one token-bound call releases it (see Operator Recovery).
 - **Machine IDs must be unique.** The liveness scope assumes that a host name and a
   machine ID (a keyed hash of `/etc/machine-id`, the macOS hardware UUID, or the Windows
@@ -400,7 +400,7 @@ practical problems by construction:
   reclaimable. A deliberate cross-process release goes through
   `release_mkdir_lock(lock_path, token=...)`.
 - **Not reentrant.** A nested acquire of the same path, even from the same thread, waits
-  like any other contender and times out naming its own PID.
+  like any other contender and times out saying that this process holds the lock.
 - **Lost locks are reported.** `MkdirLock.release()` returns `False` only when the lock at
   `lock_path` is no longer this acquisition (released by an operator, reclaimed, or
   removed by hand). A release rename whose reply was lost (NFSv3 or NFSv4.0) is
@@ -450,13 +450,18 @@ practical problems by construction:
 ## Instance IDs
 
 By default a lock is recovered only on the machine and in the PID namespace that took it
-(see Semantics and Limits). A deployment can lift that limit with an instance ID: any text
-of 1 to 255 code points (the text rule), passed as `instance_id=` to `mkdir_lock()`,
-`acquire_mkdir_lock()`, or `release_mkdir_lock()`, or else read from the
-`STRIF_LOCK_INSTANCE_ID` environment variable (empty means none). It is recorded as given
-in `owner.instance_id`, and rule 6 treats a holder recorded under the reader's own ID in
-another boot or PID namespace as dead. Windows records have no exact boot ID or PID
-namespace, so there the ID only stands in for the machine ID in the PID probe's scope.
+(see Semantics and Limits). A deployment can lift that limit with an instance ID: any
+text of 1 to 255 code points (the text rule) that is not blank (empty after removing
+leading and trailing Unicode whitespace) and holds no unexpanded `$(NAME)` or `${NAME}`
+reference (`NAME` a letter or `_`, then letters, digits, or `_`). It is passed as
+`instance_id=` to `mkdir_lock()`, `acquire_mkdir_lock()`, or `release_mkdir_lock()`
+(where it is only recorded in the release's guard: a release judges no holder's
+liveness), or else read from the `STRIF_LOCK_INSTANCE_ID` environment variable (empty
+means none); any other value raises `ValueError` before anything is written. It is
+recorded as given in `owner.instance_id`, and rule 6 treats a holder recorded under the
+reader's own ID in another boot or PID namespace as dead. Windows records have no exact
+boot ID or PID namespace, so there the ID only stands in for the machine ID in the PID
+probe's scope.
 
 > [!IMPORTANT]
 > **Instance ID contract.** Setting an instance ID asserts:
@@ -475,7 +480,11 @@ namespace, so there the ID only stands in for the machine ID in the PID probe's 
   processes in the host's initial PID namespace. Containers of one pod that do not share a
   PID namespace (the default) need one ID each, such as `<pod>/<container>`.
 - **Unsafe sources:** a Deployment's shared name, anything baked into an image or copied
-  to every replica, and an ID that old and new pods share during a rolling update.
+  to every replica, an ID that old and new pods share during a rolling update, and an
+  unexpanded reference, such as a Kubernetes `$(POD_NAME)` whose variable is defined
+  later in the `env` list or not at all: Kubernetes leaves it literal, so every replica
+  shares it. Define the variable first, or set the ID from `valueFrom.fieldRef` directly.
+  This library rejects such a reference, and a blank value, rather than record it.
 - **A daily pipeline.** `nightly-pipeline-2026-12-20` is unsafe if a scheduler retry, a
   cron on two machines, or a manual rerun can start a second run while the first is still
   working: the second run takes the live lock. It is safe only when something outside this
@@ -489,9 +498,9 @@ namespace, so there the ID only stands in for the machine ID in the PID probe's 
   renewed on a timer, with fencing (see Timed leases are not mutexes). This lock has none,
   by design.
 - **Recommendation.** Deployments that keep lock directories across restarts (on a volume
-  or a shared mount) should set an instance ID. Libraries and applications should pass one
-  through or expose a setting, never invent one: only the deployment knows what guarantees
-  one live run.
+  or a shared mount) should set an instance ID from a safe source (above). Libraries and
+  applications should pass one through or expose a setting, never invent one: only the
+  deployment knows what guarantees one live run.
 
 ## Choosing Timeouts
 
@@ -500,8 +509,10 @@ namespace, so there the ID only stands in for the machine ID in the PID probe's 
   holder that is dead but cannot be proven dead keeps the lock until an operator releases
   it or a contender with its instance ID reclaims it. Until then every waiter fails with
   `LockTimeoutError` after its own timeout; a longer timeout only delays that error.
-- **Size `timeout` to the longest legitimate critical section plus a margin**, not to how
-  long you would wait for a dead holder:
+- **Size `timeout` to the longest legitimate critical section times the number of
+  processes that may wait for the lock at once, plus a margin**, not to how long you would
+  wait for a dead holder. There is no queue and no fairness: waiters poll independently,
+  so one waiter can lose several rounds in a row, and nothing bounds an unlucky one.
   - `timeout=0`: a try-lock.
   - A few seconds: interactive command-line tools, which should fail fast with a clear
     message.
@@ -509,21 +520,37 @@ namespace, so there the ID only stands in for the machine ID in the PID probe's 
   - Minutes: batch steps that hold the lock across long work.
 - **`poll_interval`.** The default 50 ms suits local disks. On NFS or SMB, 0.25 to 1
   second cuts metadata traffic (each poll costs server round trips; see Cost).
-- **On `LockTimeoutError`**, show its message: it names the holder's host, PID, and token,
-  and says whether the holder is running on this machine, was proven dead but not
-  reclaimed, or could not be proven dead (the case for an operator, with the release
-  call). Do not retry silently in a loop; escalate to an operator or an alert. The only
-  automatic routes are an instance ID whose contract holds, or a lease, which is a
-  separate design.
+- **On `LockTimeoutError`**, show its message (it names the holder's host, PID, and
+  token, and in every case but a running holder the release call), and branch on its
+  `holder_state` rather than retrying silently in a loop:
+  - `"running"` (the holder is running on this machine, possibly this very process, since
+    the lock is not reentrant) or `"contended"` (the lock was changing hands): the lock is
+    busy. Retry later with backoff, or pass a longer timeout.
+  - `"unknown"`: the holder could not be proven dead. It may be busy on another host or in
+    another container, or dead where only an operator (or a contender with its instance
+    ID) can release it. Retry within the budget for a busy lock, then escalate to an
+    operator or an alert.
+  - `"dead"`: the holder was proven dead but its lock was not reclaimed. With
+    `reclaim_dead=True` a retry reclaims it, unless permission was denied (the message
+    says so); otherwise escalate.
+  - `"invalid"`: the lock path is not a valid lock. Escalate (Operator Recovery, step 2).
+
+  The only automatic routes past a dead holder that cannot be proven dead are an instance
+  ID whose contract holds, or a lease, which is a separate design.
 
 ## Operator Recovery
 
-When a holder cannot be proven dead automatically (another host, or without a shared
-instance ID a container restart or a reboot under a container, a machine whose machine ID
-cannot be read, or `reclaim_dead=False`), acquisition fails with `LockTimeoutError`.
-Its message, its `holder_token` attribute, and `<lock_path>/lock_info.json` name the
-holder and its token, and the message says whether the holder is running on this machine
-(no release is needed), was proven dead but not reclaimed, or could not be proven dead.
+When a dead holder cannot be reclaimed automatically (`reclaim_dead=False`; or, unless
+the holder shares the contender's instance ID, another host, a container restart, a reboot
+under a container, or a machine whose machine ID cannot be read), acquisition fails with
+`LockTimeoutError`. Its message, its `holder_token` attribute, and
+`<lock_path>/lock_info.json` name the holder and its token. The message and the
+`holder_state` attribute say whether the holder is running on this machine (`"running"`:
+a live process has its PID and recorded start time, possibly this very process; no
+release is needed), was proven dead but not reclaimed (`"dead"`, with the reason), or
+could not be proven dead (`"unknown"`, which includes a live process with its PID that
+could not be verified as the holder). Every case but a running holder names the release
+call.
 
 1. **Valid record, holder gone.** Confirm out of band that the holder process is no
    longer running (the record names its `host` and `pid`), then call
@@ -762,10 +789,10 @@ above.
 | `pid` | `int` in `[1, 2**32 - 1]` | The owning process's ID (`getpid()`). |
 | `host` | text (may be empty) | The machine's network node name: `uname().nodename` on POSIX, the computer name on Windows (what Python's `platform.node()` returns). An empty host is valid but never in local scope. |
 | `machine_id` | non-empty text or `null` | A keyed hash of the machine's identifier (derivation below); `null` if no identifier can be read. |
-| `boot_id` | non-empty text or `null` | Identifies the current OS boot. Linux: the contents of `/proc/sys/kernel/random/boot_id`, stripped: a UUID in lower-case hexadecimal, hyphenated 8-4-4-4-12 (36 characters). macOS: `sysctl kern.bootsessionuuid`, the same layout in upper case, or else `boot:<kern.boottime seconds>`. Windows: `boot:<int(now - GetTickCount64() / 1000)>` (Unix seconds), recorded for diagnosis only (rule 6 does not compare it on Windows). `null` if unavailable. A writer records the kernel's text exactly: one that gets the boot UUID another way (`sd_id128_get_boot()` formats it as 32 hex digits, and a UUID library can change its case) writes it in this form, or records `null`. Rule 6.2 takes no other form as an exact boot ID. |
+| `boot_id` | non-empty text or `null` | Identifies the current OS boot. Linux: the contents of `/proc/sys/kernel/random/boot_id`, stripped: a UUID in lower-case hexadecimal, hyphenated 8-4-4-4-12 (36 characters). macOS: `sysctl kern.bootsessionuuid`, the same layout in upper case, or else `boot:<kern.boottime seconds>`. Windows: `boot:<int(now - GetTickCount64() / 1000)>` (Unix seconds), recorded for diagnosis only (rule 6 does not compare it on Windows). `null` if unavailable. A writer records the kernel's text exactly: one that gets the boot UUID another way writes it in this form, or records `null` (`sd_id128_get_boot()` returns 16 bytes, which `sd_id128_to_uuid_string()`, in systemd 251 and later, formats in this form, while `sd_id128_to_string()` gives 32 hex digits without hyphens; a UUID library can change the case). Rule 6.2 takes no other form as an exact boot ID. |
 | `pidns` | non-empty text or `null` | Linux: the target of `readlink("/proc/self/ns/pid")` (such as `pid:[4026531836]`), recorded only when `/proc` belongs to the process's own PID namespace (see below). `null` on other platforms or if unavailable. |
 | `timens` | non-empty text or `null` | Linux: the target of `readlink("/proc/self/ns/time")` (such as `time:[4026531834]`). `null` on other platforms and on kernels without time namespaces. |
-| `instance_id` | non-empty text or `null` | The instance ID the writer was given (`instance_id=`, or else the `STRIF_LOCK_INSTANCE_ID` environment variable), exactly as given; `null` when none is set. See Instance IDs in Part 1. |
+| `instance_id` | non-empty text or `null` | The writer's instance ID: the name a deployment assigns to the place or role the writer runs as, under the contract of Instance IDs in Part 1, recorded exactly as given; `null` when none is set. IDs compare exactly, code point by code point, with no trimming, case folding, or Unicode normalization. Writers never record a blank ID or one with an unexpanded `$(NAME)` or `${NAME}` reference (Instance IDs); readers accept any text here. strif takes the ID from its `instance_id=` argument, or else from the `STRIF_LOCK_INSTANCE_ID` environment variable (empty means none): that variable is strif's API convention, and other implementations that share lock directories with strif should read the same variable the same way, so that one deployment setting reaches every process. |
 | `create_time` | finite number `> 0`, or `null` | The process's start time in Unix seconds. Linux: `btime` from `/proc/stat` plus `start_ticks / sysconf(_SC_CLK_TCK)`. macOS: `pbi_start_tvsec + pbi_start_tvusec / 1e6` from `proc_pidinfo(PROC_PIDTBSDINFO)`. Windows: the creation time from `GetProcessTimes`, converted from FILETIME. |
 | `start_ticks` | `int >= 0`, or `null` | Linux only: field 22 (`starttime`) of `/proc/<pid>/stat`, in clock ticks since boot as seen from the writer's time namespace. `null` elsewhere. |
 
@@ -1084,8 +1111,9 @@ A reader decides whether a valid owner is **alive**, **dead** (strictly proven),
 **unknown**; only dead permits reclaiming. The rules, in order:
 
 1. **Scope.** The owner is in local scope only if it shares the reader's place: both
-   `instance_id` values are non-null and equal, or `host` is non-empty and equals the
-   local node name and the `machine_id` values are equal (two `null` values are equal).
+   `instance_id` values are non-null and exactly equal (owner schema), or `host` is
+   non-empty and equals the local node name and the `machine_id` values are equal (two
+   `null` values are equal).
    It must also share the reader's PID namespace and boot: the `pidns` values match, both
    `boot_id` values are non-null and equal (two `boot:<seconds>` values also match within
    ±5 seconds), and on Linux the `timens` values are equal (`start_ticks` is reported
@@ -1096,9 +1124,9 @@ A reader decides whether a valid owner is **alive**, **dead** (strictly proven),
    `machine_id` values non-null: process creation times there are absolute, so a PID
    reused after a reboot or a clock step shows a later start (rule 4). An owner out of
    scope is unknown, unless rule 2 proves it dead.
-2. **Earlier run or boot.** If both `instance_id` values are non-null and equal, and
-   either both `boot_id` values are exact boot IDs (defined below) that differ or both
-   `pidns` values are non-null and differ, the owner belongs to an earlier run of the
+2. **Earlier run or boot.** If both `instance_id` values are non-null and exactly
+   equal, and either both `boot_id` values are exact boot IDs (defined below) that
+   differ or both `pidns` values are non-null and differ, the owner belongs to an earlier run of the
    reader's instance and is dead: by the instance ID contract (Instance IDs, in Part 1),
    processes that hold one ID at the same time share a boot and a PID namespace. Neither
    `host` nor `machine_id` is compared, since a pod can come back on another node.
