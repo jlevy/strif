@@ -30,7 +30,7 @@ from strif import strif as strif_mod
 
 _BASE36 = re.compile(r"^[0-9a-z]+$")
 
-# Independent baseline: the 42 v3.2.0 public exports plus the 11 dir_lock exports (53 total).
+# Independent baseline: the 42 v3.2.0 public exports plus the 11 mkdir_locking exports (53 total).
 EXPECTED_PUBLIC_EXPORTS = frozenset(
     {
         "__version__",

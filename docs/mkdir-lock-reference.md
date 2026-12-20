@@ -1,7 +1,7 @@
 # Cross-Platform File Locking and Filesystem Concurrency
 
 This document is the design rationale and wire-format specification backing
-[`strif.dir_lock`](../src/strif/dir_lock.py). It is organized into two parts:
+[`strif.mkdir_locking`](../src/strif/mkdir_locking.py). It is organized into two parts:
 
 - **Part 1: Rationale**—primary-source evidence on why `flock`-free filesystem locks
   are often preferable, how `strif.mkdir_lock` compares with Git’s lockfiles, how to
@@ -617,7 +617,7 @@ Claims in this document fall into two evidence categories:
 - **Live-executed in CI and local test runs:** Linux (ext4, Python 3.11–3.15), macOS
   (APFS, Python 3.11 and 3.14, including `clang` ABI verification of
   `struct proc_bsdinfo` size and field offsets), and Windows (NTFS, Python 3.11 and
-  3.14). The suite in [`tests/test_dir_lock.py`](../tests/test_dir_lock.py) runs
+  3.14). The suite in [`tests/test_mkdir_locking.py`](../tests/test_mkdir_locking.py) runs
   multi-thread and multi-process counter oracles, real dead-owner reclaim, fork
   behavior, and deterministic fault injection for every error path described in Part 2.
 - **Designed for, but not live-executed against, network mounts:** NFSv3, NFSv4, SMB,

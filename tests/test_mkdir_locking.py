@@ -41,11 +41,11 @@ from strif import (
     mkdir_lock,
     release_mkdir_lock,
 )
-from strif.dir_lock import (
+from strif.mkdir_locking import (
     _LockInspection,  # pyright: ignore[reportPrivateUsage]
 )
 
-ml: Any = importlib.import_module("strif.dir_lock")
+ml: Any = importlib.import_module("strif.mkdir_locking")
 
 
 def _locktmp(lock_path: Path) -> Path:
@@ -151,8 +151,8 @@ def fresh_platform_caches() -> Iterator[None]:
             clear()
 
 
-def test_dir_lock_is_zero_dependency_stdlib_only() -> None:
-    """dir_lock.py is self-contained, imports only Python stdlib, and has no _liveness.py."""
+def test_mkdir_locking_is_zero_dependency_stdlib_only() -> None:
+    """mkdir_locking.py is self-contained, imports only Python stdlib, and has no _liveness.py."""
     assert strif.__file__ is not None
     assert not (Path(strif.__file__).parent / "_liveness.py").exists()
     assert ml.__file__ is not None
@@ -198,11 +198,11 @@ def test_dir_lock_is_zero_dependency_stdlib_only() -> None:
         assert hasattr(strif, name)
         assert getattr(strif, name) is getattr(ml, name)
 
-    # The submodule name differs from every export, so `import strif.dir_lock` binds the
+    # The submodule name differs from every export, so `import strif.mkdir_locking` binds the
     # module and `strif.mkdir_lock` is unambiguously the context manager function.
-    import strif.dir_lock as dir_lock_module
+    import strif.mkdir_locking as mkdir_locking_module
 
-    assert dir_lock_module is ml
+    assert mkdir_locking_module is ml
     assert callable(strif.mkdir_lock)
     assert strif.mkdir_lock is ml.mkdir_lock
     assert LOCK_FORMAT_VERSION == "mkdir_lock/v1.0"
@@ -3102,7 +3102,7 @@ def test_delayed_self_release_with_subprocess_cannot_delete_successor(
         sub_script = (
             "import sys\n"
             "from pathlib import Path\n"
-            "from strif.dir_lock import _release_checked\n"
+            "from strif.mkdir_locking import _release_checked\n"
             "ok = _release_checked(\n"
             "    Path(sys.argv[1]),\n"
             "    token=sys.argv[2],\n"
@@ -4522,7 +4522,7 @@ def test_lost_rename_owner_file_io_errors_reconcile_and_preserve_other_holder(
 def test_mkdir_lock_context_propagates_release_oserror_and_preserves_body_exception(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Mkdir_lock() propagates release OSError on normal exit, preserves body exceptions."""
+    """Mkmkdir_locking() propagates release OSError on normal exit, preserves body exceptions."""
     lock_path = tmp_path / "g2.lock"
     locktmp = _locktmp(lock_path)
     real_open = os.open
@@ -4587,7 +4587,7 @@ def test_mkdir_lock_context_propagates_release_oserror_and_preserves_body_except
     enospc_once[0] = False
     monkeypatch.setattr("os.open", fail_guard_enospc)
     with (
-        caplog.at_level(logging.WARNING, logger="strif.dir_lock"),
+        caplog.at_level(logging.WARNING, logger="strif.mkdir_locking"),
         pytest.raises(RuntimeError, match="boom"),
         mkdir_lock(lock_path, timeout=0.5),
     ):
@@ -4888,7 +4888,7 @@ def test_forked_child_never_releases_parents_lock(tmp_path: Path, mode: str) -> 
 _FORK_DURING_RELEASE_SCRIPT = (
     "import faulthandler, os, sys, threading, time\n"
     "from pathlib import Path\n"
-    "import strif.dir_lock as ml\n"
+    "import strif.mkdir_locking as ml\n"
     "lock = Path(sys.argv[1])\n"
     "in_release, resume = threading.Event(), threading.Event()\n"
     "real_touch = ml._touch_dir_nofollow\n"
@@ -4977,7 +4977,7 @@ def test_lost_lock_raises_on_normal_exit_and_warns_after_body_exception(
     assert successors[0].release() is True
 
     with (
-        caplog.at_level(logging.WARNING, logger="strif.dir_lock"),
+        caplog.at_level(logging.WARNING, logger="strif.mkdir_locking"),
         pytest.raises(ValueError, match="body failed"),
     ):
         with mkdir_lock(lock_path):
@@ -5521,7 +5521,7 @@ def test_release_reentered_from_a_signal_handler_does_not_deadlock(tmp_path: Pat
     """A signal handler that releases while its thread is inside `release()` proceeds."""
     script = (
         "import os, signal, sys\n"
-        "import strif.dir_lock as ml\n"
+        "import strif.mkdir_locking as ml\n"
         "from strif import acquire_mkdir_lock\n"
         "lease = acquire_mkdir_lock(sys.argv[1])\n"
         "results = []\n"
@@ -6292,7 +6292,7 @@ _NS_CONTENDER_SCRIPT = (
     "        except (OSError, subprocess.CalledProcessError) as exc:\n"
     "            print(repr(exc), file=sys.stderr)\n"
     "            sys.exit(77)\n"
-    "import strif.dir_lock as ml\n"
+    "import strif.mkdir_locking as ml\n"
     "from strif import LockTimeoutError, acquire_mkdir_lock\n"
     "try:\n"
     "    acquire_mkdir_lock(lock, timeout=1.0, poll_interval=0.02,\n"
@@ -6330,7 +6330,7 @@ _NS_DRIVER_SCRIPT = (
     "                   capture_output=True)\n"
     "except (OSError, subprocess.CalledProcessError) as exc:\n"
     "    setup_failed(repr(exc))\n"
-    "import strif.dir_lock as ml\n"
+    "import strif.mkdir_locking as ml\n"
     "from strif import release_mkdir_lock\n"
     "out = {'pidns': ml._local_pidns(), 'boot_id': ml._local_boot_id()}\n"
     "for name in sys.argv[4:]:\n"
@@ -6709,7 +6709,7 @@ def test_windows_reclaims_a_dead_owner_recorded_under_another_boot_estimate(
 
 def _independent_platform_machine_id() -> bytes | None:
     """
-    The platform identifier read the way an administrator would, without `dir_lock`, to
+    The platform identifier read the way an administrator would, without `mkdir_locking`, to
     pin the exact form a second implementation must reproduce.
     """
     if sys.platform == "darwin":
@@ -6972,7 +6972,7 @@ def test_failed_acquisition_that_may_hold_the_lock_says_so(
     monkeypatch.setattr(ml, "_release_mkdir_lock", failing_release)
     monkeypatch.setattr(ml, "_RECONCILE_POLL_S", 0.0)
     with (
-        caplog.at_level(logging.WARNING, logger="strif.dir_lock"),
+        caplog.at_level(logging.WARNING, logger="strif.mkdir_locking"),
         pytest.raises(OSError) as exc_info,
     ):
         acquire_mkdir_lock(lock_path, timeout=0.0)
@@ -7020,7 +7020,7 @@ def test_early_release_inside_the_with_block_ends_it_cleanly(
     assert list(tmp_path.iterdir()) == []
 
     with (
-        caplog.at_level(logging.WARNING, logger="strif.dir_lock"),
+        caplog.at_level(logging.WARNING, logger="strif.mkdir_locking"),
         pytest.raises(ValueError, match="body"),
         mkdir_lock(lock_path) as lease,
     ):

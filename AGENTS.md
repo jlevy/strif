@@ -92,7 +92,7 @@ Or call uv directly with the checked-in configuration:
 - `src/strif/strif.py`: Timestamps, base36 UIDs, hashing (`Hash`), formatting/quoting,
   `is_truthy`, and atomic file/backup/temp utilities.
 - `src/strif/atomic_var.py`: Thread-safe `AtomicVar` wrapper around `threading.RLock`.
-- `src/strif/dir_lock.py`: `mkdir_lock()` cross-process directory lock (`mkdir_lock/v1.0`
+- `src/strif/mkdir_locking.py`: `mkdir_lock()` cross-process directory lock (`mkdir_lock/v1.0`
   format and protocol, specified in `docs/mkdir-lock-reference.md`).
 - `src/strif/string_replace.py`: Simultaneous multi-offset `insert_multiple` and
   `replace_multiple`.
