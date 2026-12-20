@@ -478,11 +478,14 @@ conditional writes.
   proven only in the initial PID namespace: a container or WSL2 distribution never
   reclaims a lock across a reboot. After a container restart or a reboot under a
   container, a crash on another host, or a reboot of a machine without a readable machine
-  ID, the lock stays held until an operator releases it. Processes that share a PID
-  namespace but read different machine IDs (a pod that shares its PID namespace) never
-  reclaim each other’s locks. Reclaiming assumes machine IDs are unique among the
-  machines that share the directory: regenerate a machine ID baked into a cloned image,
-  or use `reclaim_dead=False` for fleets of snapshot-cloned VMs.
+  ID, the lock stays held until an operator releases it. Under WSL2 the reboot is of the
+  WSL utility VM, which shuts down after a minute idle, and an idle distribution restarts
+  in a new PID namespace, so a lock left by a crash there is reclaimed only while the
+  distribution keeps running. Processes that share a PID namespace but read different
+  machine IDs (a pod that shares its PID namespace) never reclaim each other’s locks.
+  Reclaiming assumes machine IDs are unique among the machines that share the directory:
+  regenerate a machine ID baked into a cloned image, or use `reclaim_dead=False` for
+  fleets of snapshot-cloned VMs.
 
 - **Durability.** The record is flushed to disk before the lock is published, so on
   filesystems and drives that honor the flush, a power loss leaves the lock path holding

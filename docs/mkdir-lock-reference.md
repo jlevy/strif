@@ -359,8 +359,9 @@ practical problems by construction:
   `reclaim_dead=False`. A process that runs in the initial PID namespace but reads an
   image's machine ID (a container started with the host's PID namespace, as with
   `--pid=host`) is such a clone too. Snapshot-cloned VMs (microVM snapshots, instant
-  clones, CRIU restores) can share a boot ID as well. `localhost` and its variants never
-  qualify for the earlier-boot rule.
+  clones, CRIU restores) can share a boot ID as well. `localhost` and its variants, and
+  `(none)` (the Linux kernel's node name until something sets one), never qualify for
+  the earlier-boot rule.
 - **Containers never reclaim across a reboot.** A container reads its image's machine
   ID, not its host's, and an image that installed `systemd` or `dbus` ships one, so every
   container from that image has the same machine ID on every host; its host name is often
@@ -370,14 +371,19 @@ practical problems by construction:
   numbers the kernel recycles, so an equal number on another boot or host proves nothing.
   A container, an LXC or `systemd-nspawn` system container, or a WSL2 distribution never
   reclaims a lock across a reboot of its host: an operator releases it (see Operator
-  Recovery). Within one boot, a container's dead holders are reclaimed as usual, because
-  the boot ID differs on every other host. Processes that share a PID namespace but read
-  different machine IDs (containers in a pod with `shareProcessNamespace`, a `--pid=host`
-  tool and its host) are outside each other's scope, so neither reclaims the other's dead
-  locks, which fails closed. Windows records have no PID-namespace field, so none of this
-  covers Windows containers, which have not been tested: containers that share one
-  `MachineGuid` must be able to see each other's processes, or pass
-  `reclaim_dead=False`.
+  Recovery). For WSL2 the host is the WSL utility VM, not Windows: the VM shuts down once
+  it has been idle for a minute (`vmIdleTimeout` in `.wslconfig`) and on `wsl --shutdown`,
+  and an idle distribution is stopped after 15 seconds (`instanceIdleTimeout`) and starts
+  again in a new PID namespace, which is a container restart. On WSL2 a lock stranded by
+  a crash is therefore reclaimed only while the distribution keeps running. Within one
+  boot and one PID namespace (until the container restarts), a container's dead holders
+  are reclaimed as usual, because the boot ID differs on every other host. Processes
+  that share a PID namespace but read different machine IDs (containers in a pod with
+  `shareProcessNamespace`, a `--pid=host` tool and its host) are outside each other's
+  scope, so neither reclaims the other's dead locks, which fails closed. Windows records
+  have no PID-namespace field, so none of this covers Windows containers, which have not
+  been tested: containers that share one `MachineGuid` must be able to see each other's
+  processes, or pass `reclaim_dead=False`.
 - **`reclaim_dead=False` acts on no liveness inference.** It reclaims no lock and deletes
   no guard, and every guard blocks the tombstone it protects. Leftovers of crashed
   processes then stay until a `reclaim_dead=True` caller or an operator removes them.
@@ -521,8 +527,10 @@ Claims in this document fall into two evidence categories:
   process may create namespaces (`unshare`, as root or through an unprivileged user
   namespace; the tests skip elsewhere), a holder and a contender also run in a real fresh
   PID namespace and in the initial one, with a bind-mounted machine ID and boot ID, so
-  the contender looks like a second host built from the same image. CI does not run on
-  cloned machines. CI reads the real machine identifier on all three platforms and
+  the contender looks like a second host built from the same image. CI's Linux jobs lift
+  Ubuntu's AppArmor restriction on unprivileged user namespaces and set
+  `STRIF_REQUIRE_NAMESPACE_TESTS=1`, which turns these skips into failures. CI does not
+  run on cloned machines. CI reads the real machine identifier on all three platforms and
   compares it with an independent reader (`/etc/machine-id`, `ioreg`, `reg query`).
   Cross-user behavior (sticky, world-writable, and shared-group setgid directories with
   two user IDs) was run locally in a private mount namespace; CI runs as one user.
@@ -675,7 +683,7 @@ above.
 | `pid` | `int` in `[1, 2**32 - 1]` | The owning process's ID (`getpid()`). |
 | `host` | text (may be empty) | The machine's network node name: `uname().nodename` on POSIX, the computer name on Windows (what Python's `platform.node()` returns). An empty host is valid but never in local scope. |
 | `machine_id` | non-empty text or `null` | A keyed hash of the machine's identifier (derivation below); `null` if no identifier can be read. |
-| `boot_id` | non-empty text or `null` | Identifies the current OS boot. Linux: the contents of `/proc/sys/kernel/random/boot_id`, stripped. macOS: `sysctl kern.bootsessionuuid`, or else `boot:<kern.boottime seconds>`. Windows: `boot:<int(now - GetTickCount64() / 1000)>` (Unix seconds), recorded for diagnosis only (rule 6 does not compare it on Windows). `null` if unavailable. |
+| `boot_id` | non-empty text or `null` | Identifies the current OS boot. Linux: the contents of `/proc/sys/kernel/random/boot_id`, stripped: a UUID in lower-case hexadecimal, hyphenated 8-4-4-4-12 (36 characters). macOS: `sysctl kern.bootsessionuuid`, the same layout in upper case, or else `boot:<kern.boottime seconds>`. Windows: `boot:<int(now - GetTickCount64() / 1000)>` (Unix seconds), recorded for diagnosis only (rule 6 does not compare it on Windows). `null` if unavailable. A writer records the kernel's text exactly: one that gets the boot UUID another way (`sd_id128_get_boot()` formats it as 32 hex digits, and a UUID library can change its case) writes it in this form, or records `null`. Rule 6.2 takes no other form as an exact boot ID. |
 | `pidns` | non-empty text or `null` | Linux: the target of `readlink("/proc/self/ns/pid")` (such as `pid:[4026531836]`), recorded only when `/proc` belongs to the process's own PID namespace (see below). `null` on other platforms or if unavailable. |
 | `timens` | non-empty text or `null` | Linux: the target of `readlink("/proc/self/ns/time")` (such as `time:[4026531834]`). `null` on other platforms and on kernels without time namespaces. |
 | `create_time` | finite number `> 0`, or `null` | The process's start time in Unix seconds. Linux: `btime` from `/proc/stat` plus `start_ticks / sysconf(_SC_CLK_TCK)`. macOS: `pbi_start_tvsec + pbi_start_tvusec / 1e6` from `proc_pidinfo(PROC_PIDTBSDINFO)`. Windows: the creation time from `GetProcessTimes`, converted from FILETIME. |
@@ -819,10 +827,14 @@ A guard is created with `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` a
    NFS flush error on `close()` is reported once and never masked by a second `close()`.
    Record the stage directory's `(dev, ino)` with `lstat`. On POSIX, a `PermissionError`
    here is raised with the same-user precondition in its message. If the stage vanishes
-   while it is being built (`ENOENT`: pruned during a pause longer than the retention
-   period), or its `mkdir` reports `EEXIST` (a retransmitted NFS `MKDIR` whose first
+   while it is being built (`ENOENT` from creating the stage directory or its record, or
+   from the `lstat`: pruned during a pause longer than the retention period), or creating
+   either reports `EEXIST` (a retransmitted NFS `MKDIR` or exclusive create whose first
    reply was lost; the empty directory is removed), stage again under a fresh token
    while the parent exists, or raise `LockTimeoutError` once the deadline has passed.
+   Only those steps can report a vanished stage: an error from a flush or from `close()`
+   fails the acquisition whatever its code (on Windows, CPython reports some Win32 flush
+   errors, such as `ERROR_BAD_NETPATH`, as `FileNotFoundError`).
 3. Publish with `rename(stage_dir, lock_path)` (on Windows, retrying a transient
    `PermissionError` until the deadline):
    - **Success:** refresh `lock_path`'s `mtime`, prune expired sidecars (rule 5) with
@@ -999,19 +1011,25 @@ A reader decides whether a valid owner is **alive**, **dead** (strictly proven),
    instead be non-null (and equal), and `boot_id` is not compared: process creation times
    there are absolute, so a PID reused after a reboot or a clock step shows a later start
    (rule 4). An owner out of scope is unknown, unless rule 2 proves it dead.
-2. **Earlier boot.** If `host` equals the local node name, both `machine_id` values are
-   non-null and equal, the `pidns` values match as above and, on Linux, name the initial
-   PID namespace, and both `boot_id` values are exact kernel boot IDs (not
-   `boot:<seconds>`, which a clock step can move) that differ, the owner ran in an
-   earlier boot of this machine and is dead. The initial PID namespace is the one that
+2. **Earlier boot.** If `host` is non-empty and equals the local node name, both
+   `machine_id` values are non-null and equal, the `pidns` values match as above and, on
+   Linux, name the initial PID namespace, and both `boot_id` values are exact kernel boot
+   IDs that differ, the owner ran in an earlier boot of this machine and is dead. A boot
+   ID is exact only in the form the platform's kernel reports it (the `boot_id` row of
+   the owner schema): on Linux a lower-case hyphenated UUID, on macOS an upper-case one,
+   36 characters in the 8-4-4-4-12 layout. A `boot:<seconds>` value (which a clock step
+   can move) is never exact, and neither is a boot ID in any other form (another letter
+   case, no hyphens, braces, another prefix), which may name this very boot: such a
+   mismatch is unknown. The initial PID namespace is the one that
    `readlink("/proc/self/ns/pid")` names `pid:[4026531836]`: the kernel fixes its inode
    number as `PROC_PID_INIT_INO` (`include/linux/proc_ns.h`), 0xEFFFFFFC, which current
    kernels also export to user space as `PID_NS_INIT_INO` in `linux/nsfs.h`. Any other PID
    namespace is numbered when it is created, from numbers the kernel recycles, so an
    equal number on another boot or another host is a coincidence and proves nothing (see
    Containers never reclaim across a reboot, in Part 1). A generic host name
-   (`localhost`, `localhost.localdomain`, `localhost6`, `localhost6.localdomain6`, in any
-   case) never qualifies. Any other boot mismatch is unknown.
+   (`localhost`, `localhost.localdomain`, `localhost6`, `localhost6.localdomain6`, or
+   `(none)`, the Linux kernel's node name until something sets one, in any case) never
+   qualifies. Any other boot mismatch is unknown.
 3. **Process probe.** A PID that does not exist (`ESRCH`), or is a zombie or dead
    (Linux state `X` or `x`, or state `Z` with `num_threads`, field 20, at most 1: a
    thread-group leader that exited while other threads run belongs to a live process;
