@@ -7358,12 +7358,23 @@ def test_a_duplicated_instance_id_takes_a_live_lock(
     Without the id, the second waits.
     """
     lock_path = tmp_path / "duplicated.lock"
+
+    def in_pidns(value: str) -> Callable[..., str]:
+        def pidns(**_kwargs: bool) -> str:
+            return value
+
+        return pidns
+
+    # Explicit namespaces, so the two runs differ on every platform (macOS and Windows
+    # record no PID namespace of their own).
+    monkeypatch.setattr(ml, "_local_pidns", in_pidns(_CONTAINER_PIDNS))
     holder = acquire_mkdir_lock(lock_path, instance_id="replica")
-    _restarted_container(monkeypatch)
+    monkeypatch.setattr(ml, "_local_pidns", in_pidns(_PIDNS_NOW))
     with pytest.raises(LockTimeoutError):
         acquire_mkdir_lock(lock_path, timeout=0.0)
     second = acquire_mkdir_lock(lock_path, timeout=0.0, instance_id="replica")
-    monkeypatch.undo()
+    monkeypatch.setattr(ml, "_local_pidns", in_pidns(_CONTAINER_PIDNS))
     assert holder.release() is False
+    monkeypatch.setattr(ml, "_local_pidns", in_pidns(_PIDNS_NOW))
     assert second.release() is True
     assert not lock_path.exists()
