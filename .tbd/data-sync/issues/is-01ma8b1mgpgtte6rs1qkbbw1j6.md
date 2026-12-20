@@ -1,0 +1,23 @@
+---
+type: is
+id: is-01ma8b1mgpgtte6rs1qkbbw1j6
+title: "PR #17 M5: 'printable' survives in three places after L4"
+kind: task
+status: closed
+priority: 3
+version: 3
+delegate: claude-code@vm
+labels: []
+dependencies: []
+parent_id: is-01ma8aq0k58vjqh167enj6q83q
+hold: null
+hold_until: null
+created_at: 2026-12-19T23:43:56.950Z
+updated_at: 2026-12-20T00:05:01.055Z
+started_at: 2026-12-19T23:44:03.859Z
+closed_at: 2026-12-20T00:05:01.055Z
+close_reason: Fixed in d4dd247 and 45d9e49 (head 45d9e49962e0a7f39d0ad92bc5e44c4191ce61b1); dispositions https://github.com/jlevy/strif/pull/17#issuecomment-7877127987; CI run 50556707984 11/11 green
+resolution: null
+duplicate_of: null
+---
+Low suggestion. src/strif/dir_lock.py:1022, :2453, :2545. Review: https://github.com/jlevy/strif/pull/17#pullrequestreview-6427036297.
