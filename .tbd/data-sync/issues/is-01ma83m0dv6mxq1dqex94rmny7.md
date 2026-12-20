@@ -3,9 +3,9 @@ type: is
 id: is-01ma83m0dv6mxq1dqex94rmny7
 title: "metaproc Stack #139 round: Fable follow-up reviews (#137 E, #138 D) of the review-D/C fix commits"
 kind: task
-status: open
+status: closed
 priority: 1
-version: 19
+version: 23
 labels: []
 dependencies: []
 parent_id: is-01ma7khpac69b9eewd6he1rek7
@@ -28,6 +28,13 @@ child_order_hints:
   - is-01ma86rqbj97cqfgk89rynyrrx
   - is-01ma86rr0gsat9tq2ndh6630yt
   - is-01ma86rrnwzm8n2cz7hbm69bt3
+  - is-01ma8dv822ym36vrbvmr1pf0z1
+  - is-01ma8dv8n30wq9n5tytewykgky
+  - is-01ma8dvewacq3q1cndxkrjey2z
 created_at: 2026-12-19T21:34:10.363Z
-updated_at: 2026-12-19T22:29:11.996Z
+updated_at: 2026-12-20T00:34:07.441Z
+closed_at: 2026-12-20T00:34:07.441Z
+close_reason: "Reviews #137 E and #138 D published and addressed (#137 d1a76a05, #138 8bcf4ee9)"
+resolution: null
+duplicate_of: null
 ---

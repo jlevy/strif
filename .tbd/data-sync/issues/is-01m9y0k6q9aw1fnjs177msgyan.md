@@ -5,11 +5,13 @@ title: Release strif v4.0.0 (tag & publish mkdir_lock + docs/mkdir-lock-referenc
 kind: task
 status: open
 priority: 1
-version: 2
+version: 3
 labels: []
-dependencies: []
+dependencies:
+  - type: blocks
+    target: is-01ma8d0s7ekde2jh8g0kgxjqag
 created_at: 2026-12-15T23:28:53.992Z
-updated_at: 2026-12-19T16:34:04.622Z
+updated_at: 2026-12-20T00:18:29.186Z
 ---
 After jlevy/strif#17 merges to master:
 1. Verify master CI is green and run local rehearsal (make check && make verify-package).
