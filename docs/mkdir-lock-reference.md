@@ -530,9 +530,12 @@ probe's scope.
     another container, or dead where only an operator (or a contender with its instance
     ID) can release it. Retry within the budget for a busy lock, then escalate to an
     operator or an alert.
-  - `"dead"`: the holder was proven dead but its lock was not reclaimed. With
-    `reclaim_dead=True` a retry reclaims it, unless permission was denied (the message
-    says so); otherwise escalate.
+  - `"dead"`: the holder was proven dead but its lock was not reclaimed; the message says
+    why. If this caller already passed `reclaim_dead=True` and the timeout came first, a
+    retry reclaims it. Otherwise (`reclaim_dead=False`, or permission denied) escalate to
+    an operator. Never switch `reclaim_dead` on to get past it: a deployment turns
+    reclaim off when the proof is not trustworthy there (for example, machines cloned
+    with one machine ID), and the proof would then take a live lock.
   - `"invalid"`: the lock path is not a valid lock. Escalate (Operator Recovery, step 2).
 
   The only automatic routes past a dead holder that cannot be proven dead are an instance

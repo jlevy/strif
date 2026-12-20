@@ -1044,8 +1044,9 @@ class LockTimeoutError(RuntimeError):
               an operator releases it.
             - `"dead"`: the holder was proven dead but its lock was not reclaimed
               (`reclaim_dead=False`, permission denied, or not before the timeout). A
-              retry with `reclaim_dead=True` reclaims it unless permission was denied;
-              otherwise escalate.
+              retry reclaims it only if this caller already passed `reclaim_dead=True`
+              and the timeout came first; otherwise escalate. Never switch
+              `reclaim_dead` on to get past it.
             - `"invalid"`: the lock path is not a valid lock. Escalate.
     """
 
