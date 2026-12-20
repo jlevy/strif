@@ -7406,7 +7406,20 @@ def test_instance_id_comes_from_the_argument_or_the_environment(
 
 @pytest.mark.parametrize(
     "bad",
-    ["", "x" * 256, "line\nbreak", "bell\x07", "bidi\u202eoverride", "sep\u2028x", 42],
+    [
+        "",
+        "x" * 256,
+        "line\nbreak",
+        "bell\x07",
+        "bidi\u202eoverride",
+        "sep\u2028x",
+        42,
+        " ",
+        "\u3000",
+        " \u00a0 ",
+        "$(POD_NAME)/worker",
+        "web-${HOSTNAME}",
+    ],
 )
 def test_invalid_instance_id_raises_before_anything_is_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: object
@@ -7428,6 +7441,33 @@ def test_invalid_instance_id_raises_before_anything_is_written(
         with pytest.raises(ValueError, match=re.escape(f"invalid ${LOCK_INSTANCE_ID_ENV}")):
             acquire_mkdir_lock(lock_path)
         assert list(tmp_path.iterdir()) == []
+
+
+def test_instance_id_rejects_only_blank_values_and_unexpanded_references(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A value that rendered blank, or that kept a Kubernetes `$(NAME)` or shell `${NAME}`
+    reference unexpanded, would be shared by every replica: it raises, naming the reason
+    and the source. Other dollar signs and inner spaces are ordinary text, recorded as given.
+    """
+    lock_path = tmp_path / "rendered.lock"
+    for bad, reason in [
+        ("\u3000", "must not be blank"),
+        ("$(POD_NAME)/worker", "unexpanded reference $(POD_NAME)"),
+        ("pipeline-${RUN_DATE}", "unexpanded reference ${RUN_DATE}"),
+    ]:
+        with pytest.raises(ValueError, match=re.escape(reason)):
+            acquire_mkdir_lock(lock_path, instance_id=bad)
+        monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, bad)
+        with pytest.raises(ValueError, match=re.escape(f"invalid ${LOCK_INSTANCE_ID_ENV}")):
+            acquire_mkdir_lock(lock_path)
+        monkeypatch.delenv(LOCK_INSTANCE_ID_ENV)
+    for good in ["$", "$5", "cost$(", "${}", "$(1st)", "$POD_NAME", "web 0", " web-0 ", "Ünïcode"]:
+        with mkdir_lock(lock_path, instance_id=good) as held:
+            assert held.instance_id == good
+            assert _recorded_instance_id(lock_path) == good
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_instance_id_round_trips_through_the_records(tmp_path: Path) -> None:

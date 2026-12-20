@@ -1219,13 +1219,19 @@ def _validate_lock_path(lock_path: str | os.PathLike[str]) -> Path:
     return path
 
 
+_UNEXPANDED_REFERENCE_RE = re.compile(r"\$\([A-Za-z_][A-Za-z0-9_]*\)|\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+"""A Kubernetes `$(NAME)` or shell `${NAME}` reference left unexpanded in an instance id."""
+
+
 def _resolve_instance_id(instance_id: object) -> str | None:
     """
     Return the instance id a lock call records and judges owners by: `instance_id` if
     given, else `$STRIF_LOCK_INSTANCE_ID` (unset or empty: `None`). Raise `ValueError`
     for a value that fails the text rule (empty, over 255 characters, or containing a
-    control, line or paragraph separator, or bidirectional formatting character), so an
-    invalid id is never silently recorded as none.
+    control, line or paragraph separator, or bidirectional formatting character), is
+    blank (empty after `str.strip()`), or contains an unexpanded `$(NAME)` or `${NAME}`
+    reference, so an invalid id is never silently recorded as none, and a template that
+    rendered blank or unexpanded never becomes an id that every replica shares.
     """
     source = "instance_id"
     if instance_id is None:
@@ -1233,18 +1239,26 @@ def _resolve_instance_id(instance_id: object) -> str | None:
         if instance_id is None:
             return None
         source = f"${LOCK_INSTANCE_ID_ENV}"
-    if isinstance(instance_id, str) and _is_text_field(instance_id, allow_empty=False):
+    if not isinstance(instance_id, str):
+        raise ValueError(
+            f"invalid {source}: a {type(instance_id).__name__} (an instance id is a string)"
+        )
+    shown = repr(instance_id[:64]) + ("..." if len(instance_id) > 64 else "")
+    if not _is_text_field(instance_id, allow_empty=False):
+        why = (
+            f"an instance id is a string of 1 to {_MAX_TEXT_FIELD_CHARS} characters with no "
+            f"control, line or paragraph separator, or bidirectional formatting characters"
+        )
+    elif not instance_id.strip():
+        why = "an instance id must not be blank"
+    elif ref := _UNEXPANDED_REFERENCE_RE.search(instance_id):
+        why = (
+            f"it contains the unexpanded reference {ref.group()}, which every replica would "
+            f"share: define that variable first, or set the id another way"
+        )
+    else:
         return instance_id
-    shown = (
-        repr(instance_id[:64]) + ("..." if len(instance_id) > 64 else "")
-        if isinstance(instance_id, str)
-        else f"a {type(instance_id).__name__}"
-    )
-    raise ValueError(
-        f"invalid {source}: {shown} (an instance id is a string of 1 to "
-        f"{_MAX_TEXT_FIELD_CHARS} characters with no control, line or paragraph separator, "
-        f"or bidirectional formatting characters)"
-    )
+    raise ValueError(f"invalid {source}: {shown} ({why})")
 
 
 def _validate_timing(timeout: float, poll_interval: float) -> None:
@@ -2946,7 +2960,9 @@ def acquire_mkdir_lock(
             under the same id in another boot or PID namespace count as dead and are
             reclaimed, so set one only when something other than this lock guarantees at
             most one live run per id. `None` (default) reads `STRIF_LOCK_INSTANCE_ID`
-            (`LOCK_INSTANCE_ID_ENV`); unset or empty means no instance id. The contract:
+            (`LOCK_INSTANCE_ID_ENV`); unset or empty means no instance id. A blank id, or
+            one holding an unexpanded `$(NAME)` or `${NAME}` reference, is rejected. The
+            contract:
             https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#instance-ids
 
     Returns:
@@ -2956,7 +2972,8 @@ def acquire_mkdir_lock(
     Raises:
         ValueError: If `lock_path` has an invalid name, `timeout` / `poll_interval`
             is non-finite or negative, or the instance id (argument or environment)
-            is not 1 to 255 characters of text.
+            is not 1 to 255 characters of text, is blank, or holds an unexpanded
+            `$(NAME)` or `${NAME}` reference.
         FileNotFoundError: If the parent directory is missing and `make_parents` is
             `False`.
         NotADirectoryError: If `lock_path` or `.<name>.locktmp` is an existing
