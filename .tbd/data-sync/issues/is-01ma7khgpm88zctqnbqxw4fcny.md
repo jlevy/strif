@@ -5,7 +5,7 @@ title: "Cross-repo: adopt strif v4.0.0 mkdir_lock in metaproc and tbd"
 kind: epic
 status: open
 priority: 1
-version: 11
+version: 14
 labels: []
 dependencies: []
 child_order_hints:
@@ -19,6 +19,9 @@ child_order_hints:
   - is-01ma8etc271h7crbhbzrfwd9q1
   - is-01ma9cn36v424kd982y9q0rp7c
   - is-01ma9cn46s5083exnt0fjs7cc9
+  - is-01ma9dtyxe9a7bxsz2mctnq0qr
+  - is-01ma9e7rv3k17s1vyx8yd6hxrh
+  - is-01ma9e7sr0ttx08z2k14b19ew9
 created_at: 2026-12-19T16:53:11.508Z
-updated_at: 2026-12-20T09:31:18.617Z
+updated_at: 2026-12-20T09:58:59.072Z
 ---
