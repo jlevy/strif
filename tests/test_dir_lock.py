@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast, final
+from typing import Any, NoReturn, cast, final
 
 import pytest
 
@@ -5306,6 +5306,64 @@ def test_stage_lost_while_being_built_is_staged_again(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("error_class", [FileNotFoundError, FileExistsError])
+@pytest.mark.parametrize("failing_step", ["flush-file", "flush-dir", "close"])
+def test_flush_error_is_never_taken_for_a_vanished_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_class: type[OSError],
+    failing_step: str,
+) -> None:
+    """
+    Review N4: a failed flush (of the record, of the stage directory, or on `close()`)
+    fails the acquisition with its own error, whatever its class. On Windows CPython builds
+    `FileNotFoundError` or `FileExistsError` from some Win32 codes (53, 67, 183), which must
+    not read as a vanished stage and restage until the deadline.
+    """
+    if failing_step == "flush-dir" and not ml._O_DIRECTORY:
+        pytest.skip("directories are not flushed on this platform")
+    lock_path = tmp_path / "flush.lock"
+    code = errno.ENOENT if error_class is FileNotFoundError else errno.EEXIST
+    attempts: list[str] = []
+    real_flush = ml._fsync_if_supported
+    real_open = os.open
+    real_close = os.close
+    record_fds: set[int] = set()
+
+    def failing_flush(fd: int) -> None:
+        step = "flush-dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "flush-file"
+        if step == failing_step:
+            attempts.append(step)
+            raise error_class(code, "simulated flush failure")
+        real_flush(fd)
+
+    def track_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if Path(path).name == LOCK_INFO_FILE_NAME and flags & os.O_CREAT:
+            record_fds.add(fd)
+        return fd
+
+    def failing_close(fd: int) -> None:
+        real_close(fd)
+        if fd in record_fds:
+            record_fds.discard(fd)
+            attempts.append("close")
+            raise error_class(code, "simulated flush failure on close")
+
+    monkeypatch.setattr(ml, "_fsync_if_supported", failing_flush)
+    if failing_step == "close":
+        monkeypatch.setattr("os.open", track_open)
+        monkeypatch.setattr("os.close", failing_close)
+    start = time.monotonic()
+    with pytest.raises(error_class, match="simulated flush failure"):
+        acquire_mkdir_lock(lock_path, timeout=5.0, poll_interval=0.01)
+    elapsed = time.monotonic() - start
+    monkeypatch.undo()
+    assert attempts == [failing_step]
+    assert elapsed < 2.5
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_zero_length_crash_leftovers_are_pruned_after_retention(tmp_path: Path) -> None:
     """
     Zero-length `clean-<id>` and `guard-<id>` files, and stage, clean, and tombstone dirs
@@ -5694,6 +5752,174 @@ def test_earlier_boot_rule_decision_table(
     assert ml._probe_owner_liveness(owner) is expected
 
 
+_LINUX_BOOT_ID = "0f1e2d3c-4b5a-4697-8a8b-9c0d1e2f3a4b"
+_MACOS_BOOT_ID = _LINUX_BOOT_ID.upper()
+
+
+@pytest.mark.parametrize(
+    ("label", "platform_name", "local_boot_id", "recorded_boot_id", "expected"),
+    [
+        # Another boot in the kernel's own form proves the owner dead.
+        ("linux-other-boot", "linux", _LINUX_BOOT_ID, _EARLIER_BOOT_ID, False),
+        (
+            "macos-other-boot",
+            "darwin",
+            _MACOS_BOOT_ID,
+            "A1B2C3D4-0000-4000-8000-00000000000F",
+            False,
+        ),
+        # This boot written another way is not an exact boot id: unknown, never dead.
+        ("linux-upper-case", "linux", _LINUX_BOOT_ID, _LINUX_BOOT_ID.upper(), None),
+        ("linux-no-hyphens", "linux", _LINUX_BOOT_ID, _LINUX_BOOT_ID.replace("-", ""), None),
+        ("linux-braces", "linux", _LINUX_BOOT_ID, f"{{{_LINUX_BOOT_ID}}}", None),
+        ("linux-other-prefix", "linux", _LINUX_BOOT_ID, "btime:1766150796", None),
+        ("linux-boot-fallback", "linux", _LINUX_BOOT_ID, "boot:1766150796", None),
+        ("macos-lower-case", "darwin", _MACOS_BOOT_ID, _LINUX_BOOT_ID, None),
+        ("macos-no-hyphens", "darwin", _MACOS_BOOT_ID, _MACOS_BOOT_ID.replace("-", ""), None),
+        # A reader whose own boot id is not in the canonical form proves nothing either.
+        ("linux-reader-upper-case", "linux", _LINUX_BOOT_ID.upper(), _EARLIER_BOOT_ID, None),
+        ("macos-reader-lower-case", "darwin", _LINUX_BOOT_ID, _EARLIER_BOOT_ID, None),
+    ],
+)
+def test_earlier_boot_rule_takes_only_canonical_kernel_boot_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    platform_name: str,
+    local_boot_id: str,
+    recorded_boot_id: str,
+    expected: bool | None,
+) -> None:
+    """
+    Review N1: rule 6.2 takes a boot id as exact only in its platform's canonical form, so
+    the same boot written another way (upper case, no hyphens, another prefix) is unknown.
+    """
+    del label
+
+    def probe_must_not_run(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("a boot mismatch is decided without probing the PID")
+
+    linux = platform_name == "linux"
+
+    def pidns(**_kwargs: bool) -> str | None:
+        return ml._INITIAL_PIDNS if linux else None
+
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(platform, "node", lambda: "worker-01.example")
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: local_boot_id)
+    monkeypatch.setattr(ml, "_local_pidns", pidns)
+    monkeypatch.setattr(ml, "_probe_local_pid", probe_must_not_run)
+    owner: dict[str, object] = {
+        "pid": 4242,
+        "host": "worker-01.example",
+        "machine_id": "a" * 32,
+        "boot_id": recorded_boot_id,
+        "pidns": ml._INITIAL_PIDNS if linux else None,
+        "timens": None,
+        "create_time": None,
+        "start_ticks": None,
+    }
+    assert ml._probe_owner_liveness(owner) is expected
+
+
+@pytest.mark.skipif(
+    (ml._local_boot_id() or "boot:").startswith("boot:"), reason="needs an exact kernel boot id"
+)
+def test_this_boot_written_another_way_never_proves_a_live_owner_dead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Review N1, the reviewer's reproduction: this process's own record, with only its
+    `boot_id` rewritten, is alive as written and unknown in any other form.
+    """
+    current = ml._local_boot_id()
+    assert isinstance(current, str)
+    assert ml._is_exact_boot_id(current), current
+    if sys.platform.startswith("linux"):
+
+        def initial_pidns(**_kwargs: bool) -> str:
+            return ml._INITIAL_PIDNS
+
+        monkeypatch.setattr(ml, "_local_pidns", initial_pidns)
+    # A known machine id and a specific host name, so that only the boot id decides.
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
+    monkeypatch.setattr(platform, "node", lambda: "worker-01.example")
+    owner = ml._build_owner_identity()
+    assert owner["boot_id"] == current
+    assert ml._probe_owner_liveness(owner) is True
+    rewrites = {
+        current.swapcase(),
+        current.replace("-", ""),
+        f"{{{current}}}",
+        "btime:1766150796",
+    } - {current}
+    for rewritten in sorted(rewrites):
+        assert ml._probe_owner_liveness({**owner, "boot_id": rewritten}) is None, rewritten
+    # Another boot in the canonical form is still proof that the owner exited.
+    other = "00000000-0000-4000-8000-000000000000"
+    assert ml._probe_owner_liveness({**owner, "boot_id": other}) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no exact boot id")
+def test_local_boot_id_is_in_the_canonical_form_rule_6_2_takes() -> None:
+    """The writer records this platform's boot id in the form the reader takes as exact."""
+    current = ml._local_boot_id()
+    if current is None or current.startswith("boot:"):
+        pytest.skip(f"no exact kernel boot id here: {current!r}")
+    assert ml._is_exact_boot_id(current), current
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("worker-01.example", True),
+        ("", False),
+        ("localhost", False),
+        ("LOCALHOST.localdomain", False),
+        ("localhost6.localdomain6", False),
+        ("(none)", False),
+        ("(NONE)", False),
+    ],
+)
+def test_earlier_boot_rule_needs_a_specific_host_name(
+    monkeypatch: pytest.MonkeyPatch, host: str, expected: bool
+) -> None:
+    """
+    Review N5: an empty host, and the generic names that unrelated machines share (among
+    them `(none)`, the kernel's default node name), never prove an earlier boot.
+    """
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert (
+        ml._is_earlier_boot_of_this_machine(
+            host, "a" * 32, ml._INITIAL_PIDNS, _EARLIER_BOOT_ID, _LINUX_BOOT_ID
+        )
+        is expected
+    )
+
+    def probe_must_not_run(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("a boot mismatch is decided without probing the PID")
+
+    def initial_pidns(**_kwargs: bool) -> str:
+        return ml._INITIAL_PIDNS
+
+    monkeypatch.setattr(platform, "node", lambda: host)
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: _LINUX_BOOT_ID)
+    monkeypatch.setattr(ml, "_local_pidns", initial_pidns)
+    monkeypatch.setattr(ml, "_probe_local_pid", probe_must_not_run)
+    owner: dict[str, object] = {
+        "pid": 4242,
+        "host": host,
+        "machine_id": "a" * 32,
+        "boot_id": _EARLIER_BOOT_ID,
+        "pidns": ml._INITIAL_PIDNS,
+        "timens": None,
+        "create_time": None,
+        "start_ticks": None,
+    }
+    assert ml._probe_owner_liveness(owner) is (False if expected else None)
+
+
 def test_container_still_reclaims_a_dead_owner_of_its_own_boot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5733,13 +5959,17 @@ def test_container_still_reclaims_a_dead_owner_of_its_own_boot(
 # namespace or in the initial one. Each contender runs in its own mount namespace, where a
 # bind mount over `boot_id` makes it look like a host that booted separately (or, with
 # `other-machine`, a container that reads another image's machine id).
+# The holder publishes its token under a temporary name and renames it onto `ready`, so the
+# driver, which waits only for `ready` to exist, never reads it half-written (review N2).
 _NS_HOLDER_SCRIPT = (
-    "import sys, time\n"
+    "import os, sys, time\n"
     "from pathlib import Path\n"
     "from strif import acquire_mkdir_lock\n"
     "lock, ready, go = (Path(arg) for arg in sys.argv[1:4])\n"
     "lease = acquire_mkdir_lock(lock, timeout=5.0)\n"
-    "ready.write_text(lease.token, encoding='utf-8')\n"
+    "partial = ready.with_name(ready.name + '.partial')\n"
+    "partial.write_text(lease.token, encoding='utf-8')\n"
+    "os.replace(partial, ready)\n"
     "deadline = time.monotonic() + 60.0\n"
     "while not go.exists() and time.monotonic() < deadline:\n"
     "    time.sleep(0.01)\n"
@@ -5819,12 +6049,25 @@ _NS_DRIVER_SCRIPT = (
 )
 
 
+_REQUIRE_NAMESPACES_ENV = "STRIF_REQUIRE_NAMESPACE_TESTS"
+
+
+def _skip_namespace_test(reason: str) -> NoReturn:
+    """
+    Skip a real-namespace test, or fail it where the environment asks for these tests to
+    run (CI sets `STRIF_REQUIRE_NAMESPACE_TESTS=1` on its Linux jobs, review N3).
+    """
+    if os.environ.get(_REQUIRE_NAMESPACES_ENV):
+        pytest.fail(f"{_REQUIRE_NAMESPACES_ENV} is set, but {reason}")
+    pytest.skip(reason)
+
+
 def _run_namespace_scenarios(
     work: Path, *, fresh_pidns: bool, scenarios: list[str]
 ) -> dict[str, Any]:
     """Run the namespace driver under `unshare`, skipping where namespaces are not permitted."""
     if shutil.which("unshare") is None or shutil.which("mount") is None:
-        pytest.skip("needs util-linux unshare and mount")
+        _skip_namespace_test("needs util-linux unshare and mount")
     cmd = ["unshare", "--mount", "--uts"]
     if os.geteuid() != 0:
         cmd.append("--map-root-user")
@@ -5832,7 +6075,7 @@ def _run_namespace_scenarios(
         cmd += ["--pid", "--fork", "--mount-proc"]
     probe = subprocess.run([*cmd, "true"], capture_output=True, text=True, timeout=60.0)
     if probe.returncode != 0:
-        pytest.skip(f"namespaces not permitted here: {probe.stderr.strip()}")
+        _skip_namespace_test(f"namespaces not permitted here: {probe.stderr.strip()}")
     work.mkdir()
     proc = subprocess.run(
         [
@@ -5851,7 +6094,7 @@ def _run_namespace_scenarios(
         timeout=240.0,
     )
     if proc.returncode == 77:
-        pytest.skip(f"namespace setup not permitted here: {proc.stderr.strip()[-300:]}")
+        _skip_namespace_test(f"namespace setup not permitted here: {proc.stderr.strip()[-300:]}")
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     return cast("dict[str, Any]", json.loads(proc.stdout))
 
@@ -5892,7 +6135,7 @@ def test_container_never_proves_an_earlier_boot_from_its_pid_namespace(tmp_path:
 def test_initial_pid_namespace_still_reclaims_an_earlier_boot_owner(tmp_path: Path) -> None:
     """In the initial PID namespace the same driver reclaims a dead owner of an earlier boot."""
     if ml._local_pidns() != ml._INITIAL_PIDNS:
-        pytest.skip("the test process does not run in the initial PID namespace")
+        _skip_namespace_test("the test process does not run in the initial PID namespace")
     out = _run_namespace_scenarios(
         tmp_path / "host", fresh_pidns=False, scenarios=["dead-reboot", "live-same-boot"]
     )

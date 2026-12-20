@@ -174,8 +174,15 @@ _PINNED_DIR_HANDLES = bool(
 _CREATE_TIME_TOLERANCE_S = 1.0
 _BOOT_FALLBACK_TOLERANCE_S = 5
 _BOOT_PREFIX = "boot:"
+# An exact boot id is the kernel's own text (rule 6.2): a UUID in the hyphenated 8-4-4-4-12
+# form, in lower case on Linux (`/proc/sys/kernel/random/boot_id`) and in upper case on macOS
+# (`kern.bootsessionuuid`). The same boot written any other way is not exact.
+_LINUX_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_MACOS_BOOT_ID_RE = re.compile(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}")
+# Node names that unrelated machines share: the localhost names, and `(none)`, the name the
+# Linux kernel reports until something sets one (`DEFAULT_HOSTNAME` in `init/Kconfig`).
 _GENERIC_HOST_NAMES = frozenset(
-    {"localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6"}
+    {"localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6", "(none)"}
 )
 _MAX_POSIX_PID = 0x7FFF_FFFF
 _MAX_WIN_PID = 0xFFFF_FFFF
@@ -438,6 +445,20 @@ def _boot_ids_match(recorded: str | None, current: str | None) -> bool:
     return False
 
 
+def _is_exact_boot_id(value: str) -> bool:
+    """
+    Return `True` if `value` is a boot id in the form this platform's kernel reports it:
+    a lower-case hyphenated UUID on Linux, an upper-case one on macOS. A `boot:<seconds>`
+    fallback, or the same UUID in another letter case, without hyphens, or with a prefix,
+    is not exact. Windows has no exact boot id.
+    """
+    if sys.platform.startswith("linux"):
+        return _LINUX_BOOT_ID_RE.fullmatch(value) is not None
+    if sys.platform == "darwin":
+        return _MACOS_BOOT_ID_RE.fullmatch(value) is not None
+    return False
+
+
 def _is_earlier_boot_of_this_machine(
     host: str, machine_id: str | None, pidns: str | None, recorded: str, current: str
 ) -> bool:
@@ -445,10 +466,13 @@ def _is_earlier_boot_of_this_machine(
     Return `True` if a record with this host's name, machine id, and PID namespace was
     written in an earlier boot of this machine, so its owner cannot still be running.
 
-    The machine id must be known: a host name alone does not identify a machine. Both boot
-    ids must be exact kernel boot ids, not `boot:<seconds>` fallbacks, which a clock step
-    can change without a reboot. Generic host names (`localhost` and its variants) never
-    qualify, as images cloned with a baked machine id often keep them too.
+    The host name must be non-empty and the machine id known: a host name alone does not
+    identify a machine. Both boot ids must be exact kernel boot ids in this platform's
+    canonical form (`_is_exact_boot_id`), not `boot:<seconds>` fallbacks, which a clock
+    step can change without a reboot, and not the same boot written another way, which
+    would make a live owner look dead. Generic host names (`localhost` and its variants,
+    and the kernel's default `(none)`) never qualify, as images cloned with a baked
+    machine id often keep them too.
 
     On Linux the PID namespace must be the initial one, which has the same fixed number in
     every boot. Any other namespace is numbered when it is created, from numbers the kernel
@@ -456,11 +480,11 @@ def _is_earlier_boot_of_this_machine(
     Containers built from one image share a machine id and often a host name, so this
     proof is never taken from a container's namespace.
     """
-    if machine_id is None or host.lower() in _GENERIC_HOST_NAMES:
+    if not host or machine_id is None or host.lower() in _GENERIC_HOST_NAMES:
         return False
     if sys.platform.startswith("linux") and pidns != _INITIAL_PIDNS:
         return False
-    if recorded.startswith(_BOOT_PREFIX) or current.startswith(_BOOT_PREFIX):
+    if not (_is_exact_boot_id(recorded) and _is_exact_boot_id(current)):
         return False
     return recorded != current
 
@@ -2097,6 +2121,20 @@ def _fsync_dir_if_supported(path: Path) -> None:
         os.close(dir_fd)
 
 
+class _StageVanishedError(Exception):
+    """
+    Raised by `_prepare_stage_dir()` when a step that can see a vanished stage did:
+    creating the stage directory (`ENOENT`, or `EEXIST` from a retransmitted `MKDIR`),
+    creating its record (`ENOENT` or `EEXIST`), or the final `lstat` (`ENOENT`). `error`
+    is that step's error. A flush or `close()` failure is never one of these, whatever its
+    class: it fails the acquisition.
+    """
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(str(error))
+        self.error: OSError = error
+
+
 def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_result]:
     encoded = json.dumps(
         {
@@ -2118,13 +2156,13 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
                 _retry_win_permission(mkdir_op)
                 stage_dir = candidate
                 break
-            except FileExistsError:
+            except FileExistsError as exc:
                 # Only this call could have created a name with a fresh 96-bit token, so this
                 # is a retransmitted MKDIR whose first reply was lost: remove the empty
                 # directory and let the caller stage again under a fresh token.
                 with contextlib.suppress(OSError):
                     os.rmdir(candidate)
-                raise
+                raise _StageVanishedError(exc) from exc
             except OSError as exc:
                 if (
                     _is_locktmp_race_error(exc)
@@ -2133,10 +2171,16 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
                 ):
                     _locktmp_retry_backoff(attempt)
                     continue
+                if isinstance(exc, FileNotFoundError):
+                    raise _StageVanishedError(exc) from exc
                 raise
         assert stage_dir is not None
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
-        fd = os.open(stage_dir / LOCK_INFO_FILE_NAME, flags, 0o644)
+        try:
+            fd = os.open(stage_dir / LOCK_INFO_FILE_NAME, flags, 0o644)
+        except (FileNotFoundError, FileExistsError) as exc:
+            # The stage was pruned during a pause, or a retransmitted exclusive create.
+            raise _StageVanishedError(exc) from exc
         written = 0
         while written < len(encoded):
             n = os.write(fd, encoded[written:])
@@ -2148,6 +2192,9 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
         # lock_path that no rule may reclaim. This holds only where the flush reaches
         # stable storage: macOS fsync() leaves the drive's cache unflushed, so a power
         # loss there can still leave an empty record (see Durability in the reference).
+        # A flush error, including one reported by close(), propagates as it is: on Windows
+        # CPython can build FileNotFoundError or FileExistsError from a Win32 code, which
+        # must not read as a vanished stage.
         _fsync_if_supported(fd)
         # Detach fd before closing so an NFS flush error on close() never triggers a
         # second os.close() (which would mask the original error with EBADF or close a reused fd).
@@ -2155,7 +2202,10 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
         fd = -1
         os.close(fd_to_close)
         _fsync_dir_if_supported(stage_dir)
-        return stage_dir, os.lstat(stage_dir)
+        try:
+            return stage_dir, os.lstat(stage_dir)
+        except FileNotFoundError as exc:
+            raise _StageVanishedError(exc) from exc
     except BaseException:
         if fd >= 0:
             with contextlib.suppress(OSError):
@@ -2676,14 +2726,16 @@ def acquire_mkdir_lock(
         Stage a record under a fresh token. Returns `None` if this call's own stage
         vanished while it was being built (pruned during a pause past the retention
         period) or its `mkdir()` reported `EEXIST` for a name only this call could
-        have created (a retransmitted NFS `MKDIR`); the caller stages again.
+        have created (a retransmitted NFS `MKDIR`); the caller stages again. Only the
+        steps that can see a vanished stage report one (`_StageVanishedError`); a
+        flush error fails the acquisition whatever its class.
         """
         stage_token = _new_lock_token()
         try:
             stage_dir, stage_stat = _prepare_stage_dir(path, stage_token)
-        except (FileNotFoundError, FileExistsError):
+        except _StageVanishedError as vanished:
             if not path.parent.is_dir():
-                raise
+                raise vanished.error from None
             return None
         except PermissionError as exc:
             if sys.platform == "win32":
