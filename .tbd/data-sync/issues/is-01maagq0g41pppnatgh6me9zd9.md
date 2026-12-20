@@ -5,7 +5,7 @@ title: Fix Windows PermissionError acquire loop, NFS operator-release tombstone 
 kind: bug
 status: in_progress
 priority: 1
-version: 3
+version: 4
 delegate: antigravity-72e84a5c@192.168.2.128
 labels: []
 dependencies:
@@ -15,7 +15,7 @@ parent_id: is-01maagpzcmz4nrdx84rhb7t8g1
 hold: null
 hold_until: null
 created_at: 2026-12-20T20:01:29.091Z
-updated_at: 2026-12-20T20:02:09.060Z
+updated_at: 2026-12-20T20:53:17.170Z
 started_at: 2026-12-20T20:02:09.060Z
 ---
-Fix concrete correctness bugs in src/strif/mkdir_locking.py @ 1e8555e3: (1) Windows PermissionError acquire loop (L3119-3162): do not trap os.rename(stage_dir, path) in _retry_win_permission(..., deadline=deadline); inspect lock_path immediately on Windows PermissionError so contended locks enter dead-owner reclaim and NotADirectoryError fires immediately, and reset rename_attempted=False before raising LockTimeoutError so no bogus add_note is attached. (2) NFS acdirmin dentry-cache ABA race (_release_mkdir_lock L3570-3588): retain stale-<token> on operator release_mkdir_lock() (expected_dev is None) just like _quarantine_dead_lock() so concurrent multi-host operators/reclaimers collide atomically for retention_s (300s >> acdirmax=60s), while keeping live self-release (MkdirLock.release()) immediate and zero-clutter. (3) POSIX/NFSv4 ACL false PermissionError (_locktmp_shuts_out_holder L2715-2738): do not reject .locktmp/ from Unix st_mode bits when POSIX/NFSv4 ACL xattrs are present. (4) Stop _timeout_err() (L3062) from calling _probe_fs_now() (disk write on timeout=0 try-lock); set argtypes/restype on macOS libc.gethostuuid (L298-325); fix Mkmkdir_locking() typo at tests/test_mkdir_locking.py:4525; align MkdirLock.release() docstring with _released behavior on False.
+Layer 3: Fix all orthogonal correctness findings from Astra Review P (P1, P3, P4, P6, P8, P9) and Audit A: (P1) rotate module-level _fork_generation token in os.register_at_fork(after_in_child=...) and check it on MkdirLock so PID-1 children in nested PID namespaces cannot release live parent's lock; (P3) reject trailing '.'/' ' and Windows DOS reserved names (CON/PRN/AUX/NUL/COM1-9/LPT1-9) cross-platform in _is_valid_lock_name(); (P4) remove _finish()'s duplicate swallow-and-disarm try/except so rename_attempted=True stays armed through return into the single bounded reconciliation + add_note() path; (P6) in _fsync_dir_if_supported() (when fsync=True), propagate EIO/ESTALE/EACCES/EMFILE and suppress only unsupported-op errnos (EINVAL, ENOTSUP, EOPNOTSUPP, ENOSYS, EISDIR); (P8) add per-handle threading.RLock + _released/_released_by_handle + _release_for_context_exit() so early or signal-handler release never triggers spurious LockLostError on with-block exit; (P9) remove source-word bans ('metaproc'/'psutil' & _liveness.py checks) in tests/test_mkdir_locking.py:155-180 and clarify contention-loop vs blocked-syscall timeout in README.md; (Audit A) direct Windows os.rename() + immediate inspection/reclaim, POSIX/NFSv4 ACL xattr check with follow_symlinks=False, time.time() in _timeout_err() (no disk probe on timeout=0), explicit argtypes/restype on macOS libc.gethostuuid, and fix Mkmkdir_locking() typo.
