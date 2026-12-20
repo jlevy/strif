@@ -3,9 +3,9 @@ type: is
 id: is-01ma84svbvvvs2ng7hc5vsr3fr
 title: "tbd#387: address review C (C1-C11) after strif #17 round 8 settles; keep PR draft until strif v4.0.0 final is on PyPI"
 kind: task
-status: in_progress
+status: closed
 priority: 1
-version: 14
+version: 15
 delegate: claude-code@vm
 labels: []
 dependencies: []
@@ -26,6 +26,10 @@ child_order_hints:
 hold: null
 hold_until: null
 created_at: 2026-12-19T21:54:50.362Z
-updated_at: 2026-12-20T00:18:26.158Z
+updated_at: 2026-12-20T00:41:07.928Z
 started_at: 2026-12-20T00:07:28.048Z
+closed_at: 2026-12-20T00:41:07.928Z
+close_reason: "Review C on jlevy/tbd#387 addressed: C1-C11 fixed at a370ed333c16b81c2733d49a4aada5e73a4c2972 (CI run 50559292725 green), reply https://github.com/jlevy/tbd/pull/387#issuecomment-7877644129, PR body updated, PR still a draft. The draft hold and the re-check at strif v4.0.0 final continue in open child strif-ly2c (blocked by strif-2ydv)."
+resolution: null
+duplicate_of: null
 ---
