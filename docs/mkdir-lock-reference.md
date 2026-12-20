@@ -492,6 +492,11 @@ probe's scope.
   whose Job sets `podReplacementPolicy: Failed` (a retry waits until the failed pod has
   stopped), and no manual runs. The date is fine: runs for different dates have different
   IDs, so each applies the default rules to the other's locks.
+- **The variable is inherited.** Child processes inherit `STRIF_LOCK_INSTANCE_ID`. A
+  child launched into another PID namespace (a sandbox, a nested container, `unshare`)
+  that keeps it breaks the contract: it judges its own parent's live lock to be from an
+  earlier run and takes it. Unset the variable, or give such a child its own ID, before
+  launching it.
 - **Stable, or it recovers nothing.** The next run of the same place must use the same ID.
   A new random ID per start is safe but never recovers a lock.
 - **Not a lease.** Taking over a stuck or crashed worker after a time limit needs a lease

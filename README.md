@@ -493,10 +493,11 @@ conditional writes.
   place or role a process runs as, so that its own dead holders from another boot or PID
   namespace are reclaimed, across container restarts, reboots, and nodes. It asserts that
   something other than this lock guarantees at most one live run per ID; if not, a live
-  lock can be taken. A blank ID, or one with an unexpanded `$(NAME)` or `${NAME}`
-  reference, raises `ValueError`. Deployments that keep lock directories across restarts
-  should set one from a safe source, and libraries should pass one through or expose a
-  setting rather than invent one.
+  lock can be taken. Child processes inherit the variable: unset it for anything you
+  launch into another PID namespace, such as a sandbox. A blank ID, or one with an
+  unexpanded `$(NAME)` or `${NAME}` reference, raises `ValueError`. Deployments that keep
+  lock directories across restarts should set one from a safe source, and libraries
+  should pass one through or expose a setting rather than invent one.
   Read the [contract and examples](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#instance-ids)
   first.
 
