@@ -12,7 +12,9 @@ atomic `os.rename()`; releases and dead-owner reclaims move the lock aside into 
 reclaimed (`reclaim_dead=True`); anything live, remote, or ambiguous fails closed, given
 that machine ids are unique among the machines sharing the directory. On Linux an earlier
 boot is proven only in the initial PID namespace: containers often share their image's
-machine id and host name, so a container never reclaims a lock across a reboot.
+machine id and host name, so by default a container never reclaims a lock across a reboot
+or a restart. An optional instance id (`instance_id=` or `STRIF_LOCK_INSTANCE_ID`) lifts
+that limit for its own holders, within the contract below.
 
 Contract in brief (details in the reference below):
 
@@ -22,6 +24,10 @@ Contract in brief (details in the reference below):
   hardware UUID, or the Windows `MachineGuid`; only a keyed hash is recorded), or pass
   `reclaim_dead=False`, which acts on no liveness inference. Processes that share a PID
   namespace but read different machine ids never reclaim each other's locks.
+- An instance id asserts that any holder recorded under it outside this process's boot and
+  PID namespace has exited, so something other than this lock must guarantee at most one
+  live run per id; otherwise a live lock can be taken. The contract:
+  https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#instance-ids
 - The lock belongs to the acquiring process: it is not reentrant, and a forked child
   neither holds nor releases it.
 - The parent directory must exist unless `make_parents=True`.
@@ -67,6 +73,7 @@ __all__ = (
     "DEFAULT_LOCK_POLL_INTERVAL_S",
     "LOCK_INFO_FILE_NAME",
     "LOCK_FORMAT_VERSION",
+    "LOCK_INSTANCE_ID_ENV",
     "LockLostError",
     "LockTimeoutError",
     "MkdirLock",
@@ -92,6 +99,13 @@ LOCK_INFO_FILE_NAME = "lock_info.json"
 LOCK_FORMAT_VERSION = "mkdir_lock/v1.0"
 """Self-identifying wire format version for `lock_info.json` and `guard-*` records (Spec v1.0)."""
 
+LOCK_INSTANCE_ID_ENV = "STRIF_LOCK_INSTANCE_ID"
+"""
+Environment variable read for the instance id when a lock call passes `instance_id=None`
+(unset or empty: no instance id). Read the contract before setting it:
+https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#instance-ids
+"""
+
 _LOCK_FORMAT_MAJOR = 1
 _LOCK_FORMAT_RE = re.compile(r"^mkdir_lock/v([1-9][0-9]{0,8})\.([0-9]{1,9})$")
 _MAX_TEXT_FIELD_CHARS = 255
@@ -102,7 +116,17 @@ _FORBIDDEN_TEXT_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
 )
 _OWNER_KEYS = frozenset(
-    {"pid", "host", "machine_id", "boot_id", "pidns", "timens", "create_time", "start_ticks"}
+    {
+        "pid",
+        "host",
+        "machine_id",
+        "boot_id",
+        "pidns",
+        "timens",
+        "instance_id",
+        "create_time",
+        "start_ticks",
+    }
 )
 _LOCKTMP_SUFFIX = ".locktmp"
 # Case-insensitive volumes treat `.x.LOCKTMP` as `.x.locktmp`, so the reserved suffix is
@@ -729,10 +753,11 @@ def _probe_local_pid(
     return True
 
 
-def _build_owner_identity() -> dict[str, object]:
+def _build_owner_identity(*, instance_id: str | None) -> dict[str, object]:
     """
     Return the current process's scoped owner-identity sub-object, normalized so that it
-    always passes the reader's validation (`_validate_owner`).
+    always passes the reader's validation (`_validate_owner`). `instance_id` is the
+    caller's resolved instance id (`_resolve_instance_id`), recorded as given.
 
     A value the reader would reject is recorded as unknown instead: an unusual node name
     becomes `""` (never in local scope) and any other field becomes `null`. The lock then
@@ -754,6 +779,7 @@ def _build_owner_identity() -> dict[str, object]:
         "boot_id": _optional_text_or_none(_local_boot_id()),
         "pidns": _optional_text_or_none(pidns),
         "timens": _optional_text_or_none(_local_timens()),
+        "instance_id": _optional_text_or_none(instance_id),
         "create_time": create_time if _is_valid_create_time(create_time) else None,
         "start_ticks": start_ticks if start_ticks is not None and start_ticks >= 0 else None,
     }
@@ -809,7 +835,7 @@ def _validate_owner(raw_owner: object) -> dict[str, object] | None:
     Return the `"owner"` identity object if it matches the v1 schema exactly, else `None`.
 
     Required keys: `pid` (int in `[1, 2**32 - 1]`), `host` (text, may be empty),
-    `machine_id`, `boot_id`, `pidns`, and `timens` (non-empty text or `null`),
+    `machine_id`, `boot_id`, `pidns`, `timens`, and `instance_id` (non-empty text or `null`),
     `create_time` (finite number `> 0` or `null`), and `start_ticks` (int `>= 0` or
     `null`). Unknown keys are ignored for `mkdir_lock/v1.x` forward compatibility.
     """
@@ -824,7 +850,8 @@ def _validate_owner(raw_owner: object) -> dict[str, object] | None:
     if not _is_text_field(owner["host"], allow_empty=True):
         return None
     if not all(
-        _is_optional_text_field(owner[key]) for key in ("machine_id", "boot_id", "pidns", "timens")
+        _is_optional_text_field(owner[key])
+        for key in ("machine_id", "boot_id", "pidns", "timens", "instance_id")
     ):
         return None
     create_time = owner["create_time"]
@@ -858,27 +885,73 @@ def _is_valid_reclaim_guard(guard: dict[str, object]) -> bool:
     )
 
 
-def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
+def _is_earlier_run_of_this_instance(
+    recorded_boot: str | None,
+    current_boot: str | None,
+    recorded_pidns: str | None,
+    current_pidns: str | None,
+) -> bool:
+    """
+    Return `True` if a record that carries this process's own instance id was written in
+    another boot or another PID namespace, so its owner cannot still be running.
+
+    The instance-id contract (Instance IDs in the reference) promises that processes
+    holding one instance id at the same time share one boot and one PID namespace, so a
+    holder outside ours belongs to a run that is over. Host name and machine id are not
+    compared: a pod can come back on another node. Boot ids count only in this platform's
+    exact kernel form (`_is_exact_boot_id`), and PID namespaces only when both are known.
+    """
+    if (
+        recorded_boot is not None
+        and current_boot is not None
+        and _is_exact_boot_id(recorded_boot)
+        and _is_exact_boot_id(current_boot)
+        and recorded_boot != current_boot
+    ):
+        return True
+    return (
+        recorded_pidns is not None and current_pidns is not None and recorded_pidns != current_pidns
+    )
+
+
+def _probe_owner_liveness(owner: dict[str, object], *, instance_id: str | None) -> bool | None:
     """
     Check whether a validated `"owner"` identity object belongs to a live local process.
 
-    Returns `False` only when the owner is strictly proven dead: either within the current
-    `(host, machine_id, boot_id, pidns, timens, pid, start_ticks/create_time)` scope, or
-    because the record names this machine (a known machine id) and PID namespace (on
-    Linux, the initial one) in an earlier boot, every process of which has exited. On
-    Windows, which has no exact boot id but records absolute process creation times, a
-    known machine id scopes `(pid, create_time)` without a boot comparison. Any missing,
-    remote, or mismatched scope fails closed (`None`).
+    `instance_id` is the reader's own resolved instance id. Returns `False` only when the
+    owner is strictly proven dead (rule 6 of the reference):
+
+    - It carries the reader's instance id and was recorded in another boot or PID
+      namespace (`_is_earlier_run_of_this_instance`).
+    - It is in scope (the reader's instance id, or this host name and machine id; and this
+      PID namespace, boot, and time namespace) and its process has exited or its PID was
+      reused. On Windows, which has no exact boot id but records absolute process creation
+      times, the instance id or a known machine id scopes `(pid, create_time)` without a
+      boot comparison.
+    - It names this machine (a known machine id) and PID namespace (on Linux, the initial
+      one) in an earlier boot, every process of which has exited.
+
+    Any missing, remote, or mismatched scope fails closed (`None`). Without an instance id
+    on both sides, the instance id plays no part.
     """
+    same_instance = instance_id is not None and owner.get("instance_id") == instance_id
     host = owner.get("host")
-    if not isinstance(host, str) or not host or host != platform.node():
-        return None
     machine_id = _local_machine_id()
-    if owner.get("machine_id") != machine_id:
+    same_machine = (
+        isinstance(host, str)
+        and bool(host)
+        and host == platform.node()
+        and owner.get("machine_id") == machine_id
+    )
+    if not (same_instance or same_machine):
         return None
     linux = sys.platform.startswith("linux")
     cur_pidns, raw_pidns = _local_pidns(), owner.get("pidns")
     rec_pidns = raw_pidns if isinstance(raw_pidns, str) else None
+    cur_boot, raw_boot = _local_boot_id(), owner.get("boot_id")
+    rec_boot = raw_boot if isinstance(raw_boot, str) else None
+    if same_instance and _is_earlier_run_of_this_instance(rec_boot, cur_boot, rec_pidns, cur_pidns):
+        return False
     if linux:
         if rec_pidns is None or cur_pidns is None or rec_pidns != cur_pidns:
             return None
@@ -886,17 +959,16 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
         return None
     if sys.platform == "win32":
         # Creation times are absolute, so a pid reused after a reboot or a clock step shows
-        # a later one; the machine id (not a boot comparison) keeps the probe on this machine.
-        if machine_id is None:
+        # a later one; the instance id or the machine id (not a boot comparison) keeps the
+        # probe on the holder's machine.
+        if not same_instance and machine_id is None:
             return None
     else:
-        cur_boot, raw_boot = _local_boot_id(), owner.get("boot_id")
-        rec_boot = raw_boot if isinstance(raw_boot, str) else None
         if cur_boot is None or rec_boot is None:
             return None
         if not _boot_ids_match(rec_boot, cur_boot):
-            earlier = _is_earlier_boot_of_this_machine(
-                host, machine_id, cur_pidns, rec_boot, cur_boot
+            earlier = same_machine and _is_earlier_boot_of_this_machine(
+                cast(str, host), machine_id, cur_pidns, rec_boot, cur_boot
             )
             return False if earlier else None
         if linux and owner.get("timens") != _local_timens():
@@ -976,7 +1048,8 @@ class MkdirLock:
     """
     Handle returned by `acquire_mkdir_lock()` for split acquire/release lock flows,
     bound to the acquisition's `token`, the lock directory's `(dev, ino)`, and the
-    acquiring process's `pid`.
+    acquiring process's `pid`. `instance_id` is the instance id the acquisition recorded
+    (`None` if none), which `release()` records too.
 
     The lock belongs to the acquiring process: its owner record names that `pid`, and
     other processes may reclaim the lock once that process exits. A forked child neither
@@ -993,6 +1066,7 @@ class MkdirLock:
     dev: int
     ino: int
     pid: int
+    instance_id: str | None = None
     _released: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
@@ -1028,7 +1102,11 @@ class MkdirLock:
         if self._released:
             return False
         released = _release_checked(
-            self.lock_path, token=self.token, expected_dev=self.dev, expected_ino=self.ino
+            self.lock_path,
+            token=self.token,
+            expected_dev=self.dev,
+            expected_ino=self.ino,
+            instance_id=self.instance_id,
         )
         if released:
             object.__setattr__(self, "_released", True)
@@ -1084,6 +1162,34 @@ def _validate_lock_path(lock_path: str | os.PathLike[str]) -> Path:
         anchored = Path(os.getcwd()) / path
         path = anchored if anchored.is_absolute() else Path(os.path.abspath(raw))
     return path
+
+
+def _resolve_instance_id(instance_id: object) -> str | None:
+    """
+    Return the instance id a lock call records and judges owners by: `instance_id` if
+    given, else `$STRIF_LOCK_INSTANCE_ID` (unset or empty: `None`). Raise `ValueError`
+    for a value that fails the text rule (empty, over 255 characters, or containing a
+    control, line or paragraph separator, or bidirectional formatting character), so an
+    invalid id is never silently recorded as none.
+    """
+    source = "instance_id"
+    if instance_id is None:
+        instance_id = os.environ.get(LOCK_INSTANCE_ID_ENV) or None
+        if instance_id is None:
+            return None
+        source = f"${LOCK_INSTANCE_ID_ENV}"
+    if isinstance(instance_id, str) and _is_text_field(instance_id, allow_empty=False):
+        return instance_id
+    shown = (
+        repr(instance_id[:64]) + ("..." if len(instance_id) > 64 else "")
+        if isinstance(instance_id, str)
+        else f"a {type(instance_id).__name__}"
+    )
+    raise ValueError(
+        f"invalid {source}: {shown} (an instance id is a string of 1 to "
+        f"{_MAX_TEXT_FIELD_CHARS} characters with no control, line or paragraph separator, "
+        f"or bidirectional formatting characters)"
+    )
 
 
 def _validate_timing(timeout: float, poll_interval: float) -> None:
@@ -1650,7 +1756,7 @@ def _prune_verified_sidecar_dir(
 
 
 def _publish_reclaim_guard(
-    lock_path: Path, target_token: str, *, raise_on_error: bool = False
+    lock_path: Path, target_token: str, *, instance_id: str | None, raise_on_error: bool = False
 ) -> Path | None:
     """Atomically publish a regular-file hazard pointer inside `.<name>.locktmp/`."""
     encoded = json.dumps(
@@ -1659,7 +1765,7 @@ def _publish_reclaim_guard(
             "kind": "reclaim_guard",
             "lock_name": lock_path.name,
             "target_token": target_token,
-            "owner": _build_owner_identity(),
+            "owner": _build_owner_identity(instance_id=instance_id),
         },
         sort_keys=True,
     ).encode("utf-8")
@@ -1837,6 +1943,7 @@ def _scan_reclaim_guards(
     *,
     exclude_names: frozenset[str] = _EMPTY_NAMES,
     trust_dead: bool,
+    instance_id: str | None,
     invalid_cutoff_s: float | None = None,
 ) -> tuple[bool, set[str]]:
     """
@@ -1854,9 +1961,10 @@ def _scan_reclaim_guards(
     and must not wedge tombstone pruning forever. Invalid guards are never deleted here.
 
     With `trust_dead=True`, a verified guard whose owning process is strictly proven dead
-    (`False`) is unlinked and blocks nothing. With `trust_dead=False` (a caller that passed
-    `reclaim_dead=False`, and every release), no liveness inference is acted on: every
-    verified guard blocks its token and none is deleted.
+    (`False`, judged with the caller's `instance_id`) is unlinked and blocks nothing. With
+    `trust_dead=False` (a caller that passed `reclaim_dead=False`, and every release), no
+    liveness inference is acted on: every verified guard blocks its token and none is
+    deleted.
     """
     locktmp = _locktmp_dir(lock_path)
     block_all_stale = False
@@ -1883,7 +1991,7 @@ def _scan_reclaim_guards(
         if status != "ok" or guard is None or guard_owner is None:
             block_all_stale = True
             continue
-        if trust_dead and _probe_owner_liveness(guard_owner) is False:
+        if trust_dead and _probe_owner_liveness(guard_owner, instance_id=instance_id) is False:
             if _GUARD_ENTRY_RE.fullmatch(name) is not None and _owner_lock_name_matches(
                 lock_path, locktmp, guard.get("lock_name")
             ):
@@ -1900,11 +2008,13 @@ def _prune_expired_sidecars(
     now_s: float | None = None,
     exclude_names: frozenset[str] = _EMPTY_NAMES,
     trust_dead: bool,
+    instance_id: str | None,
 ) -> bool:
     """
     Prune `.<name>.locktmp/` entries older than `retention_s`: verified stage, clean, and
     tombstone directories, abandoned (zero-length) crash leftovers, and, with
-    `trust_dead=True`, guards whose owners are strictly proven dead. Returns `True` if
+    `trust_dead=True`, guards whose owners are strictly proven dead (judged with the
+    caller's `instance_id`, which the pruner's own guards also record). Returns `True` if
     anything was pruned.
     """
     locktmp = _locktmp_dir(lock_path)
@@ -2007,7 +2117,7 @@ def _prune_expired_sidecars(
                     and guard is not None
                     and guard_owner is not None
                     and _owner_lock_name_matches(lock_path, locktmp, guard.get("lock_name"))
-                    and _probe_owner_liveness(guard_owner) is False
+                    and _probe_owner_liveness(guard_owner, instance_id=instance_id) is False
                 ):
                     _unlink_reclaim_guard(file_path)
                     pruned_any = True
@@ -2021,14 +2131,17 @@ def _prune_expired_sidecars(
         # Initial scan cleans up dead guards and fast-skips blocked tokens before publishing a guard.
         invalid_cutoff_s = resolved_now - retention_s if resolved_now is not None else None
         block_all, blocked_tokens = _scan_reclaim_guards(
-            lock_path, trust_dead=trust_dead, invalid_cutoff_s=invalid_cutoff_s
+            lock_path,
+            trust_dead=trust_dead,
+            instance_id=instance_id,
+            invalid_cutoff_s=invalid_cutoff_s,
         )
         for stale_path, tok in expired_stale:
             if block_all or tok in blocked_tokens:
                 continue
             # Serialize stale-<tok> pruning with a hazard guard so a paused concurrent pruner
             # can never detach a freshly recreated stale-<tok> while a reclaimer holds a guard.
-            guard_path = _publish_reclaim_guard(lock_path, tok)
+            guard_path = _publish_reclaim_guard(lock_path, tok, instance_id=instance_id)
             if guard_path is None:
                 continue
             try:
@@ -2036,6 +2149,7 @@ def _prune_expired_sidecars(
                     lock_path,
                     exclude_names=frozenset({guard_path.name}),
                     trust_dead=trust_dead,
+                    instance_id=instance_id,
                     invalid_cutoff_s=invalid_cutoff_s,
                 )
                 if g_block_all or tok in g_blocked:
@@ -2135,13 +2249,15 @@ class _StageVanishedError(Exception):
         self.error: OSError = error
 
 
-def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_result]:
+def _prepare_stage_dir(
+    lock_path: Path, token: str, *, instance_id: str | None
+) -> tuple[Path, os.stat_result]:
     encoded = json.dumps(
         {
             "format": LOCK_FORMAT_VERSION,
             "lock_name": lock_path.name,
             "token": token,
-            "owner": _build_owner_identity(),
+            "owner": _build_owner_identity(instance_id=instance_id),
         },
         sort_keys=True,
     ).encode("utf-8")
@@ -2419,6 +2535,7 @@ def _quarantine_dead_lock(
     lock_path: Path,
     inspection: _LockInspection,
     *,
+    instance_id: str | None,
     deadline: float | None = None,
     own_uid: int | None = None,
 ) -> Literal["quarantined", "failed", "denied"]:
@@ -2439,7 +2556,9 @@ def _quarantine_dead_lock(
         return "failed"
 
     try:
-        guard_path = _publish_reclaim_guard(lock_path, token, raise_on_error=True)
+        guard_path = _publish_reclaim_guard(
+            lock_path, token, instance_id=instance_id, raise_on_error=True
+        )
     except OSError as exc:
         log.debug("Could not publish reclaim guard for %s: %s", lock_path, exc)
         return _denied_or_failed() if _is_transient_denial(exc) else "failed"
@@ -2555,8 +2674,15 @@ def _format_timeout_message(
     insp: _LockInspection,
     now_s: float,
     *,
+    liveness: bool | None = None,
+    reclaim_dead: bool = True,
     last_denied: OSError | None = None,
 ) -> str:
+    """
+    Describe a timeout for the operator. For a valid holder, `liveness` is this
+    process's verdict on it (rule 6): alive here (`True`) needs no release, proven dead
+    (`False`) was not reclaimed, and unknown (`None`) is the case an operator decides.
+    """
     if insp.kind in {"unexpected", "not_a_dir"}:
         detail = insp.detail or "unexpected lock path state"
         action = (
@@ -2574,10 +2700,24 @@ def _format_timeout_message(
             f"held by pid={owner.get('pid', '?')} host={shown_host!r} token={insp.token} "
             f"age={max(0.0, now_s - insp.mtime):.1f}s"
         )
-        action = (
-            f"if that process is no longer running, release the lock with "
-            f"release_mkdir_lock({str(lock_path)!r}, token={insp.token!r})"
-        )
+        release = f"release_mkdir_lock({str(lock_path)!r}, token={insp.token!r})"
+        if liveness is True:
+            action = (
+                "the holder is running on this machine, so the lock is in use: wait for it, "
+                "or pass a longer timeout"
+            )
+        elif liveness is False:
+            why = "reclaim_dead=False" if not reclaim_dead else "not before the timeout"
+            action = (
+                f"the holder is not running, but its lock was not reclaimed ({why}): once "
+                f"you have confirmed that, release the lock with {release}"
+            )
+        else:
+            action = (
+                f"this process cannot prove that the holder has exited (it may run on "
+                f"another host, in another container or PID namespace, or in an earlier "
+                f"boot): if that process is no longer running, release the lock with {release}"
+            )
     else:
         detail = "contended by another process"
         action = "retry, or pass a longer timeout"
@@ -2638,6 +2778,7 @@ def acquire_mkdir_lock(
     poll_interval: float = DEFAULT_LOCK_POLL_INTERVAL_S,
     reclaim_dead: bool = True,
     make_parents: bool = False,
+    instance_id: str | None = None,
 ) -> MkdirLock:
     """
     Acquire an exclusive directory lock at `lock_path` and return a bound `MkdirLock`.
@@ -2680,14 +2821,21 @@ def acquire_mkdir_lock(
         make_parents: When `True`, create missing parent directories. Defaults to
             `False`, like the other `strif` file APIs, so a mistyped path or an
             unmounted share fails instead of silently yielding a private lock.
+        instance_id: An id for the place or role this process runs as. Holders recorded
+            under the same id in another boot or PID namespace count as dead and are
+            reclaimed, so set one only when something other than this lock guarantees at
+            most one live run per id. `None` (default) reads `STRIF_LOCK_INSTANCE_ID`
+            (`LOCK_INSTANCE_ID_ENV`); unset or empty means no instance id. The contract:
+            https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#instance-ids
 
     Returns:
         A `MkdirLock` handle bound to this acquisition's `(token, dev, ino)` and to the
         current process, whose `.release()` method releases only this acquisition.
 
     Raises:
-        ValueError: If `lock_path` has an invalid name or `timeout` /
-            `poll_interval` is non-finite or negative.
+        ValueError: If `lock_path` has an invalid name, `timeout` / `poll_interval`
+            is non-finite or negative, or the instance id (argument or environment)
+            is not 1 to 255 characters of text.
         FileNotFoundError: If the parent directory is missing and `make_parents` is
             `False`.
         NotADirectoryError: If `lock_path` or `.<name>.locktmp` is an existing
@@ -2710,6 +2858,7 @@ def acquire_mkdir_lock(
     """
     path = _validate_lock_path(lock_path)
     _validate_timing(timeout, poll_interval)
+    own_instance_id = _resolve_instance_id(instance_id)
     if not path.parent.is_dir():
         if not make_parents:
             raise FileNotFoundError(
@@ -2732,7 +2881,9 @@ def acquire_mkdir_lock(
         """
         stage_token = _new_lock_token()
         try:
-            stage_dir, stage_stat = _prepare_stage_dir(path, stage_token)
+            stage_dir, stage_stat = _prepare_stage_dir(
+                path, stage_token, instance_id=own_instance_id
+            )
         except _StageVanishedError as vanished:
             if not path.parent.is_dir():
                 raise vanished.error from None
@@ -2759,9 +2910,21 @@ def acquire_mkdir_lock(
     def _timeout_err(insp: _LockInspection | None) -> LockTimeoutError:
         if insp is None:
             insp = _inspect_lock_path(path)
+        # Diagnostic only: tell the operator whether the holder is alive here or could not
+        # be proven dead (the only case that may need an operator release).
+        owner = insp.owner if insp.kind == "valid" else None
+        liveness = (
+            _probe_owner_liveness(owner, instance_id=own_instance_id) if owner is not None else None
+        )
         return LockTimeoutError(
             _format_timeout_message(
-                path, timeout, insp, _probe_fs_now(path), last_denied=last_denied
+                path,
+                timeout,
+                insp,
+                _probe_fs_now(path),
+                liveness=liveness,
+                reclaim_dead=reclaim_dead,
+                last_denied=last_denied,
             ),
             lock_path=path,
             holder_token=insp.token if insp.kind == "valid" else None,
@@ -2770,10 +2933,19 @@ def acquire_mkdir_lock(
     def _finish(dev: int, ino: int) -> MkdirLock:
         nonlocal stage_consumed, rename_attempted
         stage_consumed = True
-        lease = MkdirLock(lock_path=path, token=token, dev=dev, ino=ino, pid=os.getpid())
+        lease = MkdirLock(
+            lock_path=path,
+            token=token,
+            dev=dev,
+            ino=ino,
+            pid=os.getpid(),
+            instance_id=own_instance_id,
+        )
         try:
             _touch_dir_nofollow(path)
-            _prune_expired_sidecars(path, retention_s, trust_dead=reclaim_dead)
+            _prune_expired_sidecars(
+                path, retention_s, trust_dead=reclaim_dead, instance_id=own_instance_id
+            )
             _try_remove_empty_locktmp(path)
         except BaseException:
             rename_attempted = False
@@ -2919,10 +3091,14 @@ def acquire_mkdir_lock(
             elif (
                 reclaim_dead
                 and insp.owner is not None
-                and _probe_owner_liveness(insp.owner) is False
+                and _probe_owner_liveness(insp.owner, instance_id=own_instance_id) is False
             ):
                 outcome = _quarantine_dead_lock(
-                    path, insp, deadline=deadline, own_uid=stage_stat.st_uid
+                    path,
+                    insp,
+                    instance_id=own_instance_id,
+                    deadline=deadline,
+                    own_uid=stage_stat.st_uid,
                 )
                 if outcome == "failed":
                     now = time.monotonic()
@@ -2935,11 +3111,16 @@ def acquire_mkdir_lock(
                             retention_s,
                             exclude_names=frozenset({stage_dir.name}),
                             trust_dead=True,
+                            instance_id=own_instance_id,
                         )
                         last_prune_mono = now
                         if pruned_any:
                             outcome = _quarantine_dead_lock(
-                                path, insp, deadline=deadline, own_uid=stage_stat.st_uid
+                                path,
+                                insp,
+                                instance_id=own_instance_id,
+                                deadline=deadline,
+                                own_uid=stage_stat.st_uid,
                             )
                 if outcome == "denied" and not reclaim_denied_logged:
                     reclaim_denied_logged = True
@@ -2973,6 +3154,7 @@ def acquire_mkdir_lock(
                         token=token,
                         expected_dev=stage_stat.st_dev if stage_stat.st_ino != 0 else None,
                         expected_ino=stage_stat.st_ino if stage_stat.st_ino != 0 else None,
+                        instance_id=own_instance_id,
                     )
                     cleanup_error = None
                     break
@@ -3026,7 +3208,9 @@ def _check_release_inspection(
     return insp.token == token
 
 
-def release_mkdir_lock(lock_path: str | os.PathLike[str], *, token: str) -> bool:
+def release_mkdir_lock(
+    lock_path: str | os.PathLike[str], *, token: str, instance_id: str | None = None
+) -> bool:
     """
     Release the acquisition of `lock_path` identified by `token`, via a guarded,
     token-verified atomic rename and cleanup.
@@ -3050,14 +3234,16 @@ def release_mkdir_lock(lock_path: str | os.PathLike[str], *, token: str) -> bool
     Args:
         lock_path: Directory lock path to release.
         token: The acquisition token to release (required).
+        instance_id: The instance id recorded in the release's guard, as for
+            `acquire_mkdir_lock()`; `None` (default) reads `STRIF_LOCK_INSTANCE_ID`.
 
     Returns:
         `True` if this call released the acquisition; `False` if `lock_path` no longer
         holds it (it is absent, or holds a different token).
 
     Raises:
-        ValueError: If `lock_path` has an invalid name or `token` is not a valid
-            lock token.
+        ValueError: If `lock_path` has an invalid name, `token` is not a valid
+            lock token, or the instance id is invalid.
         NotADirectoryError: If `lock_path` or `.<name>.locktmp` is a symlink,
             reparse point, or non-directory.
         PermissionError: On POSIX, if another user's lock or `.<name>.locktmp/` blocks
@@ -3075,16 +3261,31 @@ def release_mkdir_lock(lock_path: str | os.PathLike[str], *, token: str) -> bool
     path = _validate_lock_path(lock_path)
     if not _is_valid_token(token):
         raise ValueError(f"invalid lock token: {token!r}")
-    return _release_checked(path, token=token, expected_dev=None, expected_ino=None)
+    return _release_checked(
+        path,
+        token=token,
+        expected_dev=None,
+        expected_ino=None,
+        instance_id=_resolve_instance_id(instance_id),
+    )
 
 
 def _release_checked(
-    path: Path, *, token: str, expected_dev: int | None, expected_ino: int | None
+    path: Path,
+    *,
+    token: str,
+    expected_dev: int | None,
+    expected_ino: int | None,
+    instance_id: str | None,
 ) -> bool:
     """`_release_mkdir_lock()` with the cross-user hint added to a POSIX `PermissionError`."""
     try:
         return _release_mkdir_lock(
-            path, token=token, expected_dev=expected_dev, expected_ino=expected_ino
+            path,
+            token=token,
+            expected_dev=expected_dev,
+            expected_ino=expected_ino,
+            instance_id=instance_id,
         )
     except PermissionError as exc:
         if sys.platform == "win32":
@@ -3111,6 +3312,7 @@ def _release_mkdir_lock(
     token: str,
     expected_dev: int | None,
     expected_ino: int | None,
+    instance_id: str | None,
 ) -> bool:
     with _serialize_in_process_release(path):
         effective_deadline = time.monotonic() + _WIN_RETRY_S
@@ -3147,7 +3349,9 @@ def _release_mkdir_lock(
         guard_path: Path | None = None
         while guard_path is None:
             try:
-                guard_path = _publish_reclaim_guard(path, token, raise_on_error=True)
+                guard_path = _publish_reclaim_guard(
+                    path, token, instance_id=instance_id, raise_on_error=True
+                )
             except OSError as exc:
                 if not _is_transient_denial(exc) or time.monotonic() >= effective_deadline:
                     raise
@@ -3219,6 +3423,7 @@ def _release_mkdir_lock(
                 path,
                 exclude_names=frozenset({guard_path.name}),
                 trust_dead=False,
+                instance_id=instance_id,
                 invalid_cutoff_s=invalid_cutoff_s,
             )
             if not block_all and token not in blocked_tokens:
@@ -3246,6 +3451,7 @@ def mkdir_lock(
     poll_interval: float = DEFAULT_LOCK_POLL_INTERVAL_S,
     reclaim_dead: bool = True,
     make_parents: bool = False,
+    instance_id: str | None = None,
 ) -> Generator[MkdirLock, None, None]:
     """
     Hold an exclusive advisory directory lock at `lock_path` for the `with` block.
@@ -3278,9 +3484,13 @@ def mkdir_lock(
             dead on this machine (default `True`). Pass `False` to fail closed without
             acting on any liveness inference.
         make_parents: Whether to create missing parent directories (default `False`).
+        instance_id: An id whose holders in another boot or PID namespace are reclaimed,
+            for deployments where something other than this lock guarantees at most one
+            live run per id (see `acquire_mkdir_lock()`). `None` (default) reads
+            `STRIF_LOCK_INSTANCE_ID`.
 
     Raises:
-        ValueError: On invalid `lock_path`, `timeout`, or `poll_interval`.
+        ValueError: On invalid `lock_path`, `timeout`, `poll_interval`, or instance id.
         FileNotFoundError: If the parent directory is missing and `make_parents` is
             `False`.
         NotADirectoryError: If `lock_path` or `.<name>.locktmp` is an existing
@@ -3305,6 +3515,7 @@ def mkdir_lock(
         poll_interval=poll_interval,
         reclaim_dead=reclaim_dead,
         make_parents=make_parents,
+        instance_id=instance_id,
     )
     lost_message = (
         f"lock {lease.lock_path} was no longer held by this acquisition at release "

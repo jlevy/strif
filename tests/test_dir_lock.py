@@ -33,6 +33,7 @@ from strif import (
     DEFAULT_LOCK_TIMEOUT_S,
     LOCK_FORMAT_VERSION,
     LOCK_INFO_FILE_NAME,
+    LOCK_INSTANCE_ID_ENV,
     LockLostError,
     LockTimeoutError,
     MkdirLock,
@@ -77,6 +78,7 @@ def _dead_owner_identity(**overrides: object) -> dict[str, object]:
         "pidns": ml._local_pidns(),
         "timens": ml._local_timens(),
         "machine_id": ml._local_machine_id(),
+        "instance_id": None,
         "create_time": 1.0,
         "start_ticks": None,
     }
@@ -130,6 +132,12 @@ def _subproc_env() -> dict[str, str]:
 
 
 @pytest.fixture(autouse=True)
+def no_ambient_instance_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every test, and the subprocesses it starts, without an inherited instance id."""
+    monkeypatch.delenv(LOCK_INSTANCE_ID_ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def fresh_platform_caches() -> Iterator[None]:
     """
     Recompute the cached platform reads after each test. A test that impersonates another
@@ -176,6 +184,7 @@ def test_dir_lock_is_zero_dependency_stdlib_only() -> None:
         "DEFAULT_LOCK_POLL_INTERVAL_S",
         "LOCK_INFO_FILE_NAME",
         "LOCK_FORMAT_VERSION",
+        "LOCK_INSTANCE_ID_ENV",
         "LockLostError",
         "LockTimeoutError",
         "MkdirLock",
@@ -270,11 +279,38 @@ def test_split_lease_times_out_with_rich_holder_diagnostics(tmp_path: Path) -> N
     assert f"host={platform.node()!r}" in msg
     assert f"token={held.token}" in msg
     assert "age=" in msg
-    # The message names the token-bound operator recovery, never a bare "remove it".
-    assert f"release_mkdir_lock({str(lock_path)!r}, token={held.token!r})" in msg
+    # A holder alive on this machine needs no operator: the message says so and offers no
+    # release, so nobody is invited to release a lock in use.
+    assert "the holder is running on this machine" in msg
+    assert "release_mkdir_lock" not in msg
     assert "removing it" not in msg
     assert exc_info.value.lock_path == lock_path
     assert exc_info.value.holder_token == held.token
+
+    # A holder that cannot be proven dead (here, on another host) is the operator's case:
+    # the message says so and names the token-bound release, never a bare "remove it".
+    remote = _tok("diagnostics-remote")
+    _write_owner_record(
+        lock_path, _dead_owner_record(remote, owner_overrides={"host": "elsewhere.example"})
+    )
+    with pytest.raises(LockTimeoutError) as exc_info:
+        acquire_mkdir_lock(lock_path, timeout=0.0)
+    msg = str(exc_info.value)
+    assert "cannot prove that the holder has exited" in msg
+    assert f"release_mkdir_lock({str(lock_path)!r}, token={remote!r})" in msg
+    assert "removing it" not in msg
+    assert _operator_release(lock_path) is True
+
+    # A holder proven dead that `reclaim_dead=False` leaves in place is named as such.
+    dead = _tok("diagnostics-dead")
+    _write_owner_record(lock_path, _dead_owner_record(dead))
+    with pytest.raises(LockTimeoutError) as exc_info:
+        acquire_mkdir_lock(lock_path, timeout=0.0, reclaim_dead=False)
+    msg = str(exc_info.value)
+    assert "the holder is not running" in msg
+    assert "reclaim_dead=False" in msg
+    assert f"release_mkdir_lock({str(lock_path)!r}, token={dead!r})" in msg
+    assert _operator_release(lock_path) is True
 
 
 def test_two_waiters_dead_reclaim_aba_never_admits_two_holders(
@@ -297,6 +333,7 @@ def test_two_waiters_dead_reclaim_aba_never_admits_two_holders(
         path: Path,
         inspection: _LockInspection,
         *,
+        instance_id: str | None,
         deadline: float | None = None,
         own_uid: int | None = None,
     ) -> str:
@@ -307,7 +344,9 @@ def test_two_waiters_dead_reclaim_aba_never_admits_two_holders(
         if num == 1:
             w2_paused.set()
             assert w1_acquired.wait(timeout=5.0)
-        return real_quarantine(path, inspection, deadline=deadline, own_uid=own_uid)
+        return real_quarantine(
+            path, inspection, instance_id=instance_id, deadline=deadline, own_uid=own_uid
+        )
 
     monkeypatch.setattr(ml, "_quarantine_dead_lock", gated_quarantine)
 
@@ -454,10 +493,10 @@ def test_direct_rename_aba_tombstone_blocks_second_reclaimer(tmp_path: Path) -> 
     snap2 = ml._inspect_lock_path(lock_path)
     assert snap1.kind == "valid"
 
-    assert ml._quarantine_dead_lock(lock_path, snap1) == "quarantined"
+    assert ml._quarantine_dead_lock(lock_path, snap1, instance_id=None) == "quarantined"
     w1 = acquire_mkdir_lock(lock_path, timeout=0.1)
     try:
-        assert ml._quarantine_dead_lock(lock_path, snap2) == "failed"
+        assert ml._quarantine_dead_lock(lock_path, snap2, instance_id=None) == "failed"
         tombstone = _locktmp(lock_path) / f"stale-{_tok('dead-aba-tok')}"
         with pytest.raises(OSError):
             os.rename(lock_path, tombstone)
@@ -621,7 +660,11 @@ def test_windows_ntfs_junction_reparse_point_refused_everywhere(
 
     # 2. _prune_expired_sidecars skips the expired junction sidecar and never unlinks target.
     ml._prune_expired_sidecars(
-        junction_lock, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+        junction_lock,
+        ml._QUARANTINE_RETENTION_S,
+        now_s=time.time(),
+        trust_dead=True,
+        instance_id=None,
     )
     assert victim_owner.is_file()
 
@@ -649,6 +692,7 @@ def test_malformed_owner_json_huge_ints_and_deep_nesting_fail_closed(tmp_path: P
             "pidns": ml._local_pidns(),
             "timens": ml._local_timens(),
             "machine_id": ml._local_machine_id(),
+            "instance_id": None,
             "pid": os.getpid(),
             "create_time": 10**400,
             "start_ticks": None,
@@ -714,7 +758,7 @@ def test_prepare_stage_dir_nfs_close_error_no_double_close_no_leak(
     monkeypatch.setattr("os.open", track_open)
     monkeypatch.setattr("os.close", nfs_close_enospc)
     with pytest.raises(OSError) as exc_info:
-        ml._prepare_stage_dir(lock_path, ml._new_lock_token())
+        ml._prepare_stage_dir(lock_path, ml._new_lock_token(), instance_id=None)
     monkeypatch.setattr("os.close", real_close)
     monkeypatch.setattr("os.open", real_open)
 
@@ -836,6 +880,7 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
                 "pidns": ml._local_pidns(),
                 "timens": ml._local_timens(),
                 "machine_id": ml._local_machine_id(),
+                "instance_id": None,
                 "pid": child.pid,
                 "create_time": child_ct,
                 "start_ticks": child_ticks,
@@ -868,6 +913,7 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
                 "pidns": ml._local_pidns(),
                 "timens": ml._local_timens(),
                 "machine_id": ml._local_machine_id(),
+                "instance_id": None,
                 "pid": os.getpid(),
                 "create_time": my_create_time,
                 "start_ticks": None,
@@ -893,6 +939,7 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
                 "pidns": ml._local_pidns(),
                 "timens": ml._local_timens(),
                 "machine_id": ml._local_machine_id(),
+                "instance_id": None,
                 "pid": os.getpid(),
                 "create_time": my_create_time - 30.0,
                 "start_ticks": None,
@@ -943,7 +990,7 @@ def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(
     for bad_pid in bad_pids:
         assert ml._probe_local_pid(bad_pid) is None
         bad_owner = _dead_owner_identity(pid=bad_pid)
-        assert ml._probe_owner_liveness(bad_owner) is None
+        assert ml._probe_owner_liveness(bad_owner, instance_id=None) is None
 
     # Linux /proc/<pid>/stat parser handles spaces and nested parentheses inside (comm).
     tricky_stat = "1234 (my (weird) proc) S " + " ".join(["0"] * 18) + " 500 0 0"
@@ -996,6 +1043,7 @@ def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(
                 "pidns": None,
                 "timens": ml._local_timens(),
                 "machine_id": ml._local_machine_id(),
+                "instance_id": None,
                 "pid": 2147483647,
                 "create_time": 100.0,
                 "start_ticks": None,
@@ -1023,6 +1071,7 @@ def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(
                 "pidns": "pid:[4026531836]",
                 "timens": ml._local_timens(),
                 "machine_id": ml._local_machine_id(),
+                "instance_id": None,
                 "pid": 2147483647,
                 "create_time": 100.0,
                 "start_ticks": None,
@@ -1145,9 +1194,11 @@ def test_pruned_stage_dir_refreshes_and_recovers(
 
     vanished_once = False
 
-    def vanish_once(path: Path, tok: str) -> tuple[Path, os.stat_result]:
+    def vanish_once(
+        path: Path, tok: str, *, instance_id: str | None
+    ) -> tuple[Path, os.stat_result]:
         nonlocal vanished_once
-        stage, st = real_prepare(path, tok)
+        stage, st = real_prepare(path, tok, instance_id=instance_id)
         if not vanished_once:
             vanished_once = True
             ml._remove_flat_dir(stage)
@@ -1167,8 +1218,10 @@ def test_pruned_stage_dir_refreshes_and_recovers(
     refreshed_event = threading.Event()
     real_touch = ml._touch_dir_nofollow
 
-    def track_and_backdate(path: Path, tok: str) -> tuple[Path, os.stat_result]:
-        stage, st = real_prepare(path, tok)
+    def track_and_backdate(
+        path: Path, tok: str, *, instance_id: str | None
+    ) -> tuple[Path, os.stat_result]:
+        stage, st = real_prepare(path, tok, instance_id=instance_id)
         old = time.time() - 1000
         os.utime(stage, (old, old))
         stage_dirs.append(stage)
@@ -1716,7 +1769,7 @@ def test_release_and_quarantine_monotonicity_under_windows_retry_tombstone_and_c
 
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr("os.rename", win_retry_race_quarantine)
-    assert ml._quarantine_dead_lock(lock_path, dead_snap) == "failed"
+    assert ml._quarantine_dead_lock(lock_path, dead_snap, instance_id=None) == "failed"
     monkeypatch.setattr("os.rename", real_rename)
     monkeypatch.undo()
     assert len(h2_q) == 1
@@ -1745,7 +1798,7 @@ def test_release_and_quarantine_monotonicity_under_windows_retry_tombstone_and_c
             # post-guard re-inspection right before os.rename.
             if inspect_calls == 2:
                 monkeypatch.setattr(ml, "_inspect_lock_path", real_inspect)
-                assert ml._quarantine_dead_lock(lock_path, insp) == "quarantined"
+                assert ml._quarantine_dead_lock(lock_path, insp, instance_id=None) == "quarantined"
                 h2_late.append(acquire_mkdir_lock(lock_path, timeout=0.5))
         return insp
 
@@ -1828,8 +1881,10 @@ def test_post_commit_base_exception_lazy_fs_probe_and_fresh_commit_mtime(
     # Stale pre-wait stage_dir mtime is refreshed on commit.
     real_prepare = ml._prepare_stage_dir
 
-    def backdated_prepare(path: Path, tok: str) -> tuple[Path, os.stat_result]:
-        stage, st = real_prepare(path, tok)
+    def backdated_prepare(
+        path: Path, tok: str, *, instance_id: str | None
+    ) -> tuple[Path, os.stat_result]:
+        stage, st = real_prepare(path, tok, instance_id=instance_id)
         old = time.time() - 120.0
         os.utime(stage, (old, old))
         return stage, st
@@ -2004,8 +2059,10 @@ def test_interrupted_stage_prune_detaches_first_and_never_publishes_empty_dir(
     leases: list[MkdirLock] = []
     errors: list[BaseException] = []
 
-    def pause_first_stage(path: Path, tok: str) -> tuple[Path, os.stat_result]:
-        stage, st = real_prepare(path, tok)
+    def pause_first_stage(
+        path: Path, tok: str, *, instance_id: str | None
+    ) -> tuple[Path, os.stat_result]:
+        stage, st = real_prepare(path, tok, instance_id=instance_id)
         captured_stages.append((stage, tok))
         if len(captured_stages) == 1:
             old = time.time() - (ml._QUARANTINE_RETENTION_S + 120.0)
@@ -2040,7 +2097,7 @@ def test_interrupted_stage_prune_detaches_first_and_never_publishes_empty_dir(
 
     monkeypatch.setattr("os.rmdir", fail_cleanup_rmdir)
     ml._prune_expired_sidecars(
-        lock_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+        lock_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True, instance_id=None
     )
     monkeypatch.setattr("os.rmdir", real_rmdir)
 
@@ -2074,13 +2131,19 @@ def test_interrupted_stage_prune_detaches_first_and_never_publishes_empty_dir(
     monkeypatch.setattr(ml, "_prepare_stage_dir", real_prepare)
     captured_zero: list[Path] = []
 
-    def detach_zero_stage(path: Path, tok: str) -> tuple[Path, os.stat_result]:
-        stage, st = real_prepare(path, tok)
+    def detach_zero_stage(
+        path: Path, tok: str, *, instance_id: str | None
+    ) -> tuple[Path, os.stat_result]:
+        stage, st = real_prepare(path, tok, instance_id=instance_id)
         captured_zero.append(stage)
         old = time.time() - (ml._QUARANTINE_RETENTION_S + 120.0)
         os.utime(stage, (old, old))
         ml._prune_expired_sidecars(
-            lock_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+            lock_path,
+            ml._QUARANTINE_RETENTION_S,
+            now_s=time.time(),
+            trust_dead=True,
+            instance_id=None,
         )
         return stage, st
 
@@ -2277,12 +2340,13 @@ def test_linux_dual_unknown_pidns_fails_closed_without_probing_pid(
     owner_obj: dict[str, object] = {
         "host": platform.node(),
         "machine_id": ml._local_machine_id(),
+        "instance_id": None,
         "boot_id": "11111111-2222-3333-4444-555555555555",
         "pidns": None,
         "pid": 2147483647,
         "create_time": 1.0,
     }
-    assert ml._probe_owner_liveness(owner_obj) is None
+    assert ml._probe_owner_liveness(owner_obj, instance_id=None) is None
     assert probe_called is False
     assert kill_called is False
 
@@ -2295,7 +2359,7 @@ def test_linux_dual_unknown_pidns_fails_closed_without_probing_pid(
 
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(ml, "_probe_local_pid", _record_probe)
-    assert ml._probe_owner_liveness(owner_obj) is False
+    assert ml._probe_owner_liveness(owner_obj, instance_id=None) is False
     assert non_linux_probed == [2147483647]
 
 
@@ -2409,7 +2473,7 @@ def test_fifo_owner_file_respects_zero_timeout_without_blocking(tmp_path: Path) 
     os.utime(stale_dir, (old, old))
     t0 = time.monotonic()
     ml._prune_expired_sidecars(
-        lock_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+        lock_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True, instance_id=None
     )
     assert (time.monotonic() - t0) < 1.5
     assert stat.S_ISFIFO(os.lstat(fifo_guard).st_mode)
@@ -2543,7 +2607,11 @@ def test_concurrent_orphaned_stale_pruners_guarded_by_reclaim_hazard_pointer(
         p2_tid[0] = threading.get_ident()
         try:
             ml._prune_expired_sidecars(
-                lock_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+                lock_path,
+                ml._QUARANTINE_RETENTION_S,
+                now_s=time.time(),
+                trust_dead=True,
+                instance_id=None,
             )
         except BaseException as exc:
             p2_errors.append(exc)
@@ -2558,7 +2626,11 @@ def test_concurrent_orphaned_stale_pruners_guarded_by_reclaim_hazard_pointer(
 
         # Concurrent pruner P1 and timeout=0 acquirer MUST NOT prune stale-<T> while P2's guard exists.
         ml._prune_expired_sidecars(
-            lock_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+            lock_path,
+            ml._QUARANTINE_RETENTION_S,
+            now_s=time.time(),
+            trust_dead=True,
+            instance_id=None,
         )
         assert (stale_path / LOCK_INFO_FILE_NAME).is_file()
         with pytest.raises(LockTimeoutError):
@@ -2597,18 +2669,22 @@ def test_concurrent_orphaned_stale_pruners_guarded_by_reclaim_hazard_pointer(
     b_errors: list[BaseException] = []
 
     def pause_before_publish(
-        lp: Path, target_tok: str, *, raise_on_error: bool = False
+        lp: Path, target_tok: str, *, instance_id: str | None, raise_on_error: bool = False
     ) -> Path | None:
         if lp == lock_path and target_tok == tok and threading.get_ident() == b_tid[0]:
             b_paused.set()
             assert b_resume.wait(timeout=5.0)
-        return real_publish(lp, target_tok, raise_on_error=raise_on_error)
+        return real_publish(lp, target_tok, instance_id=instance_id, raise_on_error=raise_on_error)
 
     def run_p2_b() -> None:
         b_tid[0] = threading.get_ident()
         try:
             ml._prune_expired_sidecars(
-                lock_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+                lock_path,
+                ml._QUARANTINE_RETENTION_S,
+                now_s=time.time(),
+                trust_dead=True,
+                instance_id=None,
             )
         except BaseException as exc:
             b_errors.append(exc)
@@ -2620,11 +2696,15 @@ def test_concurrent_orphaned_stale_pruners_guarded_by_reclaim_hazard_pointer(
         assert b_paused.wait(timeout=5.0)
         # P1 prunes the old expired stale-<T> and R3 quarantines dead lock_path -> fresh stale-<T>.
         ml._prune_expired_sidecars(
-            lock_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+            lock_path,
+            ml._QUARANTINE_RETENTION_S,
+            now_s=time.time(),
+            trust_dead=True,
+            instance_id=None,
         )
         assert not stale_path.exists()
         snap = ml._inspect_lock_path(lock_path)
-        assert ml._quarantine_dead_lock(lock_path, snap) == "quarantined"
+        assert ml._quarantine_dead_lock(lock_path, snap, instance_id=None) == "quarantined"
         fresh_ino = os.lstat(stale_path).st_ino
 
         # Resume P2: fresh mtime check inside _prune_verified_sidecar_dir preserves R3's new stale-<T>.
@@ -2709,7 +2789,7 @@ def test_non_self_release_propagates_oserror_and_retries_windows_utime_permissio
     utime_failures[0] = 0
     _write_owner_record(win_lock, _dead_owner_record(_tok("win-utime-q")))
     snap = ml._inspect_lock_path(win_lock)
-    assert ml._quarantine_dead_lock(win_lock, snap) == "quarantined"
+    assert ml._quarantine_dead_lock(win_lock, snap, instance_id=None) == "quarantined"
     assert utime_failures[0] == 2
     assert (_locktmp(win_lock) / f"stale-{_tok('win-utime-q')}" / LOCK_INFO_FILE_NAME).is_file()
     assert list(_locktmp(win_lock).glob("guard-*")) == []
@@ -2834,6 +2914,7 @@ def test_delayed_self_release_with_subprocess_cannot_delete_successor(
             "    token=sys.argv[2],\n"
             "    expected_dev=int(sys.argv[3]),\n"
             "    expected_ino=int(sys.argv[4]),\n"
+            "    instance_id=None,\n"
             ")\n"
             "assert ok is True, f'expected True, got {ok}'\n"
         )
@@ -2911,6 +2992,7 @@ def test_mixed_case_reclaim_guard_protects_tombstone_and_successor(
                     "pidns": ml._local_pidns(),
                     "timens": ml._local_timens(),
                     "machine_id": ml._local_machine_id(),
+                    "instance_id": None,
                     "pid": os.getpid(),
                     "create_time": live_ct,
                     "start_ticks": live_ticks,
@@ -2919,16 +3001,16 @@ def test_mixed_case_reclaim_guard_protects_tombstone_and_successor(
         ),
         encoding="utf-8",
     )
-    block_all, blocked = ml._scan_reclaim_guards(lo_path, trust_dead=False)
+    block_all, blocked = ml._scan_reclaim_guards(lo_path, trust_dead=False, instance_id=None)
     assert block_all is False
     assert tok_a in blocked
     ml._prune_expired_sidecars(
-        lo_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+        lo_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True, instance_id=None
     )
     assert (stale_a / LOCK_INFO_FILE_NAME).is_file()
     mixed_guard.unlink()
     ml._prune_expired_sidecars(
-        lo_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+        lo_path, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True, instance_id=None
     )
     assert not stale_a.exists()
     assert not lo_locktmp.exists()
@@ -3132,7 +3214,7 @@ def test_estale_on_guard_open_fstat_or_read_fails_closed_and_protects_successor(
 
             monkeypatch.setattr("os.read", estale_read)
             assert ml._read_reclaim_guard_file(a_guard) == ("unreadable", None)
-            block_all_r, _ = ml._scan_reclaim_guards(lock_path, trust_dead=False)
+            block_all_r, _ = ml._scan_reclaim_guards(lock_path, trust_dead=False, instance_id=None)
             assert block_all_r is True
             monkeypatch.setattr("os.read", real_read)
 
@@ -3180,7 +3262,7 @@ def test_estale_on_guard_open_fstat_or_read_fails_closed_and_protects_successor(
 
     monkeypatch.setattr("os.lstat", estale_lstat)
     assert ml._read_reclaim_guard_file(g2) == ("unreadable", None)
-    assert ml._scan_reclaim_guards(lock_path, trust_dead=False)[0] is True
+    assert ml._scan_reclaim_guards(lock_path, trust_dead=False, instance_id=None)[0] is True
     monkeypatch.setattr("os.lstat", real_lstat)
 
     def estale_locktmp_lstat(
@@ -3191,7 +3273,7 @@ def test_estale_on_guard_open_fstat_or_read_fails_closed_and_protects_successor(
         return real_lstat(path, dir_fd=dir_fd)
 
     monkeypatch.setattr("os.lstat", estale_locktmp_lstat)
-    assert ml._scan_reclaim_guards(lock_path, trust_dead=False)[0] is True
+    assert ml._scan_reclaim_guards(lock_path, trust_dead=False, instance_id=None)[0] is True
 
 
 def test_locktmp_name_max_component_boundary(tmp_path: Path) -> None:
@@ -3628,7 +3710,7 @@ def test_format_version_minor_compatibility_and_major_fail_closed(tmp_path: Path
     insp11 = ml._inspect_lock_path(v11_lock)
     assert insp11.kind == "valid"
     assert insp11.owner is not None
-    assert ml._probe_owner_liveness(insp11.owner) is False
+    assert ml._probe_owner_liveness(insp11.owner, instance_id=None) is False
 
     # Dead v1.1 guard and expired v1.1 stale sidecar are recognized and pruned cleanly.
     aged = time.time() - 400.0
@@ -3706,12 +3788,12 @@ def test_format_version_minor_compatibility_and_major_fail_closed(tmp_path: Path
         encoding="utf-8",
     )
 
-    block_all20, _ = ml._scan_reclaim_guards(v20_lock, trust_dead=True)
+    block_all20, _ = ml._scan_reclaim_guards(v20_lock, trust_dead=True, instance_id=None)
     assert block_all20 is True
     assert v20_guard.is_file()
 
     ml._prune_expired_sidecars(
-        v20_lock, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True
+        v20_lock, ml._QUARANTINE_RETENTION_S, now_s=time.time(), trust_dead=True, instance_id=None
     )
     assert (v20_stale / LOCK_INFO_FILE_NAME).is_file()
     assert (v20_stage / LOCK_INFO_FILE_NAME).is_file()
@@ -3767,7 +3849,7 @@ def test_locktmp_ephemeral_lifecycle_symlink_refusal_and_timestamped_base36_toke
     locktmp.symlink_to(victim, target_is_directory=True)
     with pytest.raises(NotADirectoryError):
         acquire_mkdir_lock(lock_path, timeout=0.5)
-    assert ml._scan_reclaim_guards(lock_path, trust_dead=True)[0] is True
+    assert ml._scan_reclaim_guards(lock_path, trust_dead=True, instance_id=None)[0] is True
     assert locktmp.is_symlink()
     assert sentinel.read_text(encoding="utf-8") == "keep"
 
@@ -3890,7 +3972,7 @@ def test_locktmp_concurrent_rmdir_race_live_stress_and_fault_injection(
             real_mkdir(path, mode, dir_fd=dir_fd)
 
         monkeypatch.setattr("os.mkdir", flaky_stage_mkdir)
-        stage_dir, _st = ml._prepare_stage_dir(fault_lock, ml._new_lock_token())
+        stage_dir, _st = ml._prepare_stage_dir(fault_lock, ml._new_lock_token(), instance_id=None)
         monkeypatch.setattr("os.mkdir", real_mkdir)
         assert mkdir_hits[0] == 2
         assert (stage_dir / LOCK_INFO_FILE_NAME).is_file()
@@ -3915,7 +3997,9 @@ def test_locktmp_concurrent_rmdir_race_live_stress_and_fault_injection(
             return real_open(path, flags, mode, dir_fd=dir_fd)
 
         monkeypatch.setattr("os.open", flaky_guard_open)
-        guard_p = ml._publish_reclaim_guard(fault_lock, ml._new_lock_token(), raise_on_error=True)
+        guard_p = ml._publish_reclaim_guard(
+            fault_lock, ml._new_lock_token(), raise_on_error=True, instance_id=None
+        )
         monkeypatch.setattr("os.open", real_open)
         assert open_hits[0] == 2
         assert guard_p is not None and guard_p.is_file()
@@ -4385,7 +4469,7 @@ def test_huge_digit_format_version_fails_closed_in_lock_info_and_guard(
         ),
         encoding="utf-8",
     )
-    assert ml._scan_reclaim_guards(lock_b, trust_dead=True) == (True, set())
+    assert ml._scan_reclaim_guards(lock_b, trust_dead=True, instance_id=None) == (True, set())
     assert bad_guard.is_file()
 
     with (
@@ -4457,6 +4541,7 @@ def test_nested_owner_schema_structure_and_malformed_owner_fail_closed(tmp_path:
             "boot_id",
             "pidns",
             "timens",
+            "instance_id",
             "create_time",
             "start_ticks",
         }
@@ -4464,7 +4549,9 @@ def test_nested_owner_schema_structure_and_malformed_owner_fail_closed(tmp_path:
         assert owner["host"] == platform.node()
 
         assert lease.token is not None
-        guard_path = ml._publish_reclaim_guard(lock_path, lease.token, raise_on_error=True)
+        guard_path = ml._publish_reclaim_guard(
+            lock_path, lease.token, raise_on_error=True, instance_id=None
+        )
         assert guard_path is not None
         try:
             guard = json.loads(guard_path.read_text(encoding="utf-8"))
@@ -4522,7 +4609,7 @@ def test_nested_owner_schema_structure_and_malformed_owner_fail_closed(tmp_path:
         bad_guard = bad_locktmp / f"guard-{ml._new_lock_token()}"
         guard_payload = dict(payload, kind="reclaim_guard", target_token=ml._new_lock_token())
         bad_guard.write_text(json.dumps(guard_payload), encoding="utf-8")
-        assert ml._scan_reclaim_guards(bad_lock, trust_dead=True) == (True, set())
+        assert ml._scan_reclaim_guards(bad_lock, trust_dead=True, instance_id=None) == (True, set())
         assert bad_guard.is_file()
 
 
@@ -4739,7 +4826,7 @@ def test_release_reports_vanished_admin_dir_while_lock_still_held(
 
 
 def _own_identity() -> dict[str, object]:
-    return ml._build_owner_identity()
+    return ml._build_owner_identity(instance_id=None)
 
 
 def test_malformed_or_impossible_start_time_never_evicts_live_owner(tmp_path: Path) -> None:
@@ -5194,7 +5281,7 @@ def test_foreign_procfs_makes_local_liveness_unknown(
     monkeypatch.setattr(ml, "_procfs_is_own_pidns", lambda: False)
     assert ml._local_pidns() is None
     assert ml._platform_pid_info(os.getpid()) is None
-    owner = ml._build_owner_identity()
+    owner = ml._build_owner_identity(instance_id=None)
     assert (owner["pidns"], owner["create_time"], owner["start_ticks"]) == (None, None, None)
     with pytest.raises(LockTimeoutError):
         acquire_mkdir_lock(lock_path, timeout=0.0)
@@ -5391,7 +5478,7 @@ def test_zero_length_crash_leftovers_are_pruned_after_retention(tmp_path: Path) 
     everything = sorted(p.name for p in locktmp.iterdir())
 
     # Fresh leftovers stay: their writers may still be between create and write.
-    assert ml._prune_expired_sidecars(lock_path, 60.0, trust_dead=True) is False
+    assert ml._prune_expired_sidecars(lock_path, 60.0, trust_dead=True, instance_id=None) is False
     assert sorted(p.name for p in locktmp.iterdir()) == everything
 
     old = time.time() - 10_000
@@ -5407,7 +5494,7 @@ def test_zero_length_crash_leftovers_are_pruned_after_retention(tmp_path: Path) 
         stale_dir,
     ):
         os.utime(entry, (old, old))
-    assert ml._prune_expired_sidecars(lock_path, 60.0, trust_dead=True) is True
+    assert ml._prune_expired_sidecars(lock_path, 60.0, trust_dead=True, instance_id=None) is True
     # A non-empty unrecognised record stays.
     assert sorted(p.name for p in locktmp.iterdir()) == [junk_clean.name]
 
@@ -5454,12 +5541,14 @@ def test_unusual_node_name_is_recorded_as_unknown_host(
 
 def test_every_record_the_writer_produces_passes_its_reader(tmp_path: Path) -> None:
     """Owner, lock record, and guard record written here are accepted by the strict readers."""
-    owner = ml._build_owner_identity()
+    owner = ml._build_owner_identity(instance_id=None)
     assert ml._validate_owner(owner) is not None
     lock_path = tmp_path / "roundtrip.lock"
     lease = acquire_mkdir_lock(lock_path)
     assert ml._parse_lock_info((lock_path / LOCK_INFO_FILE_NAME).read_bytes()) is not None
-    guard_path = ml._publish_reclaim_guard(lock_path, lease.token, raise_on_error=True)
+    guard_path = ml._publish_reclaim_guard(
+        lock_path, lease.token, raise_on_error=True, instance_id=None
+    )
     try:
         status, guard = ml._read_reclaim_guard_file(guard_path)
         assert status == "ok" and guard is not None
@@ -5576,8 +5665,11 @@ def test_quarantine_denial_names_cross_user_only_for_another_users_lock(
         real_rename(src, dst, *args, **kwargs)
 
     monkeypatch.setattr("os.rename", deny_quarantine)
-    assert ml._quarantine_dead_lock(lock_path, insp, own_uid=insp.uid) == "failed"
-    assert ml._quarantine_dead_lock(lock_path, insp, own_uid=insp.uid + 1) == "denied"
+    assert ml._quarantine_dead_lock(lock_path, insp, own_uid=insp.uid, instance_id=None) == "failed"
+    assert (
+        ml._quarantine_dead_lock(lock_path, insp, own_uid=insp.uid + 1, instance_id=None)
+        == "denied"
+    )
     with caplog.at_level(logging.WARNING, logger=ml.log.name):
         with pytest.raises(LockTimeoutError):
             acquire_mkdir_lock(lock_path, timeout=0.05, poll_interval=0.01)
@@ -5743,13 +5835,14 @@ def test_earlier_boot_rule_decision_table(
         "pid": 4242,
         "host": "worker-01.example",
         "machine_id": "a" * 32,
+        "instance_id": None,
         "boot_id": _EARLIER_BOOT_ID,
         "pidns": recorded_pidns,
         "timens": None,
         "create_time": None,
         "start_ticks": None,
     }
-    assert ml._probe_owner_liveness(owner) is expected
+    assert ml._probe_owner_liveness(owner, instance_id=None) is expected
 
 
 _LINUX_BOOT_ID = "0f1e2d3c-4b5a-4697-8a8b-9c0d1e2f3a4b"
@@ -5813,13 +5906,14 @@ def test_earlier_boot_rule_takes_only_canonical_kernel_boot_ids(
         "pid": 4242,
         "host": "worker-01.example",
         "machine_id": "a" * 32,
+        "instance_id": None,
         "boot_id": recorded_boot_id,
         "pidns": ml._INITIAL_PIDNS if linux else None,
         "timens": None,
         "create_time": None,
         "start_ticks": None,
     }
-    assert ml._probe_owner_liveness(owner) is expected
+    assert ml._probe_owner_liveness(owner, instance_id=None) is expected
 
 
 @pytest.mark.skipif(
@@ -5844,9 +5938,9 @@ def test_this_boot_written_another_way_never_proves_a_live_owner_dead(
     # A known machine id and a specific host name, so that only the boot id decides.
     monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
     monkeypatch.setattr(platform, "node", lambda: "worker-01.example")
-    owner = ml._build_owner_identity()
+    owner = ml._build_owner_identity(instance_id=None)
     assert owner["boot_id"] == current
-    assert ml._probe_owner_liveness(owner) is True
+    assert ml._probe_owner_liveness(owner, instance_id=None) is True
     rewrites = {
         current.swapcase(),
         current.replace("-", ""),
@@ -5854,10 +5948,12 @@ def test_this_boot_written_another_way_never_proves_a_live_owner_dead(
         "btime:1766150796",
     } - {current}
     for rewritten in sorted(rewrites):
-        assert ml._probe_owner_liveness({**owner, "boot_id": rewritten}) is None, rewritten
+        assert (
+            ml._probe_owner_liveness({**owner, "boot_id": rewritten}, instance_id=None) is None
+        ), rewritten
     # Another boot in the canonical form is still proof that the owner exited.
     other = "00000000-0000-4000-8000-000000000000"
-    assert ml._probe_owner_liveness({**owner, "boot_id": other}) is False
+    assert ml._probe_owner_liveness({**owner, "boot_id": other}, instance_id=None) is False
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no exact boot id")
@@ -5911,13 +6007,14 @@ def test_earlier_boot_rule_needs_a_specific_host_name(
         "pid": 4242,
         "host": host,
         "machine_id": "a" * 32,
+        "instance_id": None,
         "boot_id": _EARLIER_BOOT_ID,
         "pidns": ml._INITIAL_PIDNS,
         "timens": None,
         "create_time": None,
         "start_ticks": None,
     }
-    assert ml._probe_owner_liveness(owner) is (False if expected else None)
+    assert ml._probe_owner_liveness(owner, instance_id=None) is (False if expected else None)
 
 
 def test_container_still_reclaims_a_dead_owner_of_its_own_boot(
@@ -5944,13 +6041,14 @@ def test_container_still_reclaims_a_dead_owner_of_its_own_boot(
         "pid": 4242,
         "host": "worker-01.example",
         "machine_id": "a" * 32,
+        "instance_id": None,
         "boot_id": _EARLIER_BOOT_ID,
         "pidns": _CONTAINER_PIDNS,
         "timens": "time:[4026531834]",
         "create_time": None,
         "start_ticks": None,
     }
-    assert ml._probe_owner_liveness(owner) is False
+    assert ml._probe_owner_liveness(owner, instance_id=None) is False
     assert probed == [4242]
 
 
@@ -5980,6 +6078,7 @@ _NS_CONTENDER_SCRIPT = (
     "import json, subprocess, sys\n"
     "from pathlib import Path\n"
     "lock, boot, mid = Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n"
+    "instance_id = None if sys.argv[4] == '-' else sys.argv[4]\n"
     "for value, target in ((boot, '/proc/sys/kernel/random/boot_id'), (mid, '/etc/machine-id')):\n"
     "    if value != '-':\n"
     "        view = lock.parent / f'{lock.name}.view-{Path(target).name}'\n"
@@ -5993,7 +6092,8 @@ _NS_CONTENDER_SCRIPT = (
     "import strif.dir_lock as ml\n"
     "from strif import LockTimeoutError, acquire_mkdir_lock\n"
     "try:\n"
-    "    acquire_mkdir_lock(lock, timeout=1.0, poll_interval=0.02).release()\n"
+    "    acquire_mkdir_lock(lock, timeout=1.0, poll_interval=0.02,\n"
+    "                       instance_id=instance_id).release()\n"
     "    result = 'acquired'\n"
     "except LockTimeoutError:\n"
     "    result = 'timeout'\n"
@@ -6002,9 +6102,20 @@ _NS_CONTENDER_SCRIPT = (
 )
 
 _NS_DRIVER_SCRIPT = (
-    "import json, socket, subprocess, sys, time\n"
+    "import json, os, socket, subprocess, sys, time\n"
     "from pathlib import Path\n"
     "work, holder_src, contender_src = Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n"
+    "ID_ENV = 'STRIF_LOCK_INSTANCE_ID'\n"
+    "def instance_ids(name):\n"
+    "    if 'same-id' in name:\n"
+    "        return 'pod-0', 'pod-0'\n"
+    "    if 'other-id' in name:\n"
+    "        return 'pod-0', 'pod-1'\n"
+    "    if 'holder-id' in name:\n"
+    "        return 'pod-0', '-'\n"
+    "    if 'contender-id' in name:\n"
+    "        return '-', 'pod-0'\n"
+    "    return '-', '-'\n"
     "def setup_failed(why):\n"
     "    print(why, file=sys.stderr)\n"
     "    sys.exit(77)\n"
@@ -6021,24 +6132,32 @@ _NS_DRIVER_SCRIPT = (
     "out = {'pidns': ml._local_pidns(), 'boot_id': ml._local_boot_id()}\n"
     "for name in sys.argv[4:]:\n"
     "    lock, ready, go = (work / f'{name}{ext}' for ext in ('.lock', '.ready', '.go'))\n"
+    "    holder_id, contender_id = instance_ids(name)\n"
+    "    env = {k: v for k, v in os.environ.items() if k != ID_ENV}\n"
+    "    if holder_id != '-':\n"
+    "        env[ID_ENV] = holder_id\n"
     "    holder = subprocess.Popen([sys.executable, '-c', holder_src, str(lock), str(ready),\n"
-    "                               str(go)], stdout=subprocess.PIPE, text=True)\n"
+    "                               str(go)], stdout=subprocess.PIPE, text=True, env=env)\n"
     "    deadline = time.monotonic() + 30.0\n"
     "    while not ready.exists() and holder.poll() is None and time.monotonic() < deadline:\n"
     "        time.sleep(0.01)\n"
     "    token = ready.read_text(encoding='utf-8')\n"
+    "    record = json.loads((lock / 'lock_info.json').read_text(encoding='utf-8'))\n"
     "    live = name.startswith('live')\n"
     "    if not live:\n"
     "        holder.kill()\n"
     "        holder.wait()\n"
     "    boot = '11111111-2222-4333-8444-555555555555' if 'reboot' in name else '-'\n"
     "    mid = 'fedcba9876543210fedcba9876543210' if 'other-machine' in name else '-'\n"
-    "    c = subprocess.run(['unshare', '--mount', sys.executable, '-c', contender_src,\n"
-    "                        str(lock), boot, mid], capture_output=True, text=True,\n"
-    "                       timeout=60.0)\n"
-    "    if c.returncode == 77:\n"
+    "    # A container restart: the contender runs in a new PID namespace of this boot.\n"
+    "    fresh = ['--pid', '--fork', '--mount-proc'] if 'restart' in name else []\n"
+    "    c = subprocess.run(['unshare', '--mount', *fresh, sys.executable, '-c',\n"
+    "                        contender_src, str(lock), boot, mid, contender_id],\n"
+    "                       capture_output=True, text=True, timeout=60.0)\n"
+    "    if c.returncode == 77 or c.stderr.startswith('unshare:'):\n"
     "        setup_failed(c.stderr)\n"
-    "    entry = {'contender': json.loads(c.stdout) if c.returncode == 0 else c.stderr}\n"
+    "    entry = {'contender': json.loads(c.stdout) if c.returncode == 0 else c.stderr,\n"
+    "             'holder_instance_id': record['owner']['instance_id']}\n"
     "    if live:\n"
     "        go.write_text('', encoding='utf-8')\n"
     "        entry['holder'] = holder.communicate(timeout=60.0)[0].strip()\n"
@@ -6144,6 +6263,56 @@ def test_initial_pid_namespace_still_reclaims_an_earlier_boot_owner(tmp_path: Pa
     assert out["dead-reboot"]["operator_release"] is False, out
     assert out["live-same-boot"]["contender"]["result"] == "timeout", out
     assert out["live-same-boot"]["holder"] == "released", out
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux PID namespaces")
+def test_instance_id_reclaims_across_a_real_container_restart(tmp_path: Path) -> None:
+    """
+    Real namespaces for the instance-id rule: the holder runs in one PID namespace (a
+    container) with `STRIF_LOCK_INSTANCE_ID` set, dies, and the contender runs in a new
+    PID namespace of the same boot (the container restarted) or under another boot id (the
+    host rebooted). With equal ids the dead holder is reclaimed; with different or missing
+    ids the default rules keep the lock for an operator.
+    """
+    out = _run_namespace_scenarios(
+        tmp_path / "restart",
+        fresh_pidns=True,
+        scenarios=[
+            "dead-restart-same-id",
+            "dead-reboot-same-id",
+            "dead-restart-other-id",
+            "dead-restart-holder-id",
+            "dead-restart-contender-id",
+            "dead-restart",
+            "live-same-id",
+        ],
+    )
+    assert out["pidns"] != ml._INITIAL_PIDNS, out
+    restarted = out["dead-restart-same-id"]
+    assert restarted["holder_instance_id"] == "pod-0", out
+    assert restarted["contender"]["pidns"] != out["pidns"], out
+    assert restarted["contender"]["boot_id"] == out["boot_id"], out
+    assert restarted["contender"]["result"] == "acquired", out
+    assert restarted["operator_release"] is False, out
+    rebooted = out["dead-reboot-same-id"]
+    assert rebooted["contender"]["pidns"] == out["pidns"], out
+    assert rebooted["contender"]["boot_id"] != out["boot_id"], out
+    assert rebooted["contender"]["result"] == "acquired", out
+    assert rebooted["operator_release"] is False, out
+    # Different or missing ids: the default rules, which never cross a container restart.
+    for name, holder_id in [
+        ("dead-restart-other-id", "pod-0"),
+        ("dead-restart-holder-id", "pod-0"),
+        ("dead-restart-contender-id", None),
+        ("dead-restart", None),
+    ]:
+        assert out[name]["holder_instance_id"] == holder_id, (name, out)
+        assert out[name]["contender"]["pidns"] != out["pidns"], (name, out)
+        assert out[name]["contender"]["result"] == "timeout", (name, out)
+        assert out[name]["operator_release"] is True, (name, out)
+    # In the holder's own boot and PID namespace an equal id still probes the holder.
+    assert out["live-same-id"]["contender"]["result"] == "timeout", out
+    assert out["live-same-id"]["holder"] == "released", out
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission semantics")
@@ -6292,19 +6461,20 @@ def test_windows_scopes_pid_probes_by_machine_id_not_by_boot(
         "pid": 1234,
         "host": platform.node(),
         "machine_id": "a" * 32,
+        "instance_id": None,
         "boot_id": "boot:1000",  # an earlier boot, or the same boot across a clock step
         "pidns": None,
         "timens": None,
         "create_time": 5.0,
         "start_ticks": None,
     }
-    assert ml._probe_owner_liveness(owner) is False
+    assert ml._probe_owner_liveness(owner, instance_id=None) is False
     assert probed == [1234]
     # Another machine with this host name, or an unknown machine id: unknown, no probe.
-    assert ml._probe_owner_liveness({**owner, "machine_id": "b" * 32}) is None
-    assert ml._probe_owner_liveness({**owner, "machine_id": None}) is None
+    assert ml._probe_owner_liveness({**owner, "machine_id": "b" * 32}, instance_id=None) is None
+    assert ml._probe_owner_liveness({**owner, "machine_id": None}, instance_id=None) is None
     monkeypatch.setattr(ml, "_local_machine_id", no_machine_id)
-    assert ml._probe_owner_liveness({**owner, "machine_id": None}) is None
+    assert ml._probe_owner_liveness({**owner, "machine_id": None}, instance_id=None) is None
     assert probed == [1234]
 
 
@@ -6676,5 +6846,524 @@ def test_root_holder_is_never_shut_out_of_a_waiters_locktmp(tmp_path: Path) -> N
 
 def test_operator_release_takes_only_a_path_and_a_token() -> None:
     """The public release is token-bound; inode binding stays inside `MkdirLock.release()`."""
-    assert list(inspect.signature(release_mkdir_lock).parameters) == ["lock_path", "token"]
+    assert list(inspect.signature(release_mkdir_lock).parameters) == [
+        "lock_path",
+        "token",
+        "instance_id",
+    ]
     assert not hasattr(strif, "LOCK_QUARANTINE_RETENTION_S")
+
+
+#
+# ---- Instance ids (rule 6 with `owner.instance_id`) ----
+
+_BOOT_NOW = "11111111-2222-4333-8444-555555555555"
+_PIDNS_NOW = "pid:[4026532999]"
+_TIMENS = "time:[4026531834]"
+
+
+@pytest.mark.parametrize(
+    (
+        "label",
+        "reader_id",
+        "recorded_id",
+        "same_machine",
+        "recorded",
+        "reader",
+        "expected",
+    ),
+    [
+        # Equal ids: a run outside the reader's boot or PID namespace is over.
+        ("same-run", "web-0", "web-0", False, (_BOOT_NOW, _PIDNS_NOW, _TIMENS), None, "probe"),
+        (
+            "other-boot",
+            "web-0",
+            "web-0",
+            False,
+            (_EARLIER_BOOT_ID, _PIDNS_NOW, _TIMENS),
+            None,
+            False,
+        ),
+        ("restart", "web-0", "web-0", False, (_BOOT_NOW, _CONTAINER_PIDNS, _TIMENS), None, False),
+        (
+            "other-boot-and-pidns",
+            "web-0",
+            "web-0",
+            False,
+            (_EARLIER_BOOT_ID, _CONTAINER_PIDNS, _TIMENS),
+            None,
+            False,
+        ),
+        (
+            "other-timens",
+            "web-0",
+            "web-0",
+            False,
+            (_BOOT_NOW, _PIDNS_NOW, "time:[4026532400]"),
+            None,
+            None,
+        ),
+        (
+            "inexact-recorded-boot",
+            "web-0",
+            "web-0",
+            False,
+            (_EARLIER_BOOT_ID.replace("-", ""), _PIDNS_NOW, _TIMENS),
+            None,
+            None,
+        ),
+        ("unrecorded-pidns", "web-0", "web-0", False, (_BOOT_NOW, None, _TIMENS), None, None),
+        (
+            "unrecorded-pidns-other-boot",
+            "web-0",
+            "web-0",
+            False,
+            (_EARLIER_BOOT_ID, None, _TIMENS),
+            None,
+            False,
+        ),
+        (
+            "reader-pidns-unknown",
+            "web-0",
+            "web-0",
+            False,
+            (_BOOT_NOW, _PIDNS_NOW, _TIMENS),
+            (_BOOT_NOW, None),
+            None,
+        ),
+        (
+            "reader-pidns-unknown-other-boot",
+            "web-0",
+            "web-0",
+            False,
+            (_EARLIER_BOOT_ID, _PIDNS_NOW, _TIMENS),
+            (_BOOT_NOW, None),
+            False,
+        ),
+        (
+            "reader-boot-unknown",
+            "web-0",
+            "web-0",
+            False,
+            (_BOOT_NOW, _PIDNS_NOW, _TIMENS),
+            (None, _PIDNS_NOW),
+            None,
+        ),
+        (
+            "reader-boot-unknown-restart",
+            "web-0",
+            "web-0",
+            False,
+            (_BOOT_NOW, _CONTAINER_PIDNS, _TIMENS),
+            (None, _PIDNS_NOW),
+            False,
+        ),
+        # Different or missing ids: the default rules, which need this host and machine id.
+        (
+            "other-id-restart",
+            "web-0",
+            "web-1",
+            False,
+            (_BOOT_NOW, _CONTAINER_PIDNS, _TIMENS),
+            None,
+            None,
+        ),
+        (
+            "other-id-other-boot",
+            "web-0",
+            "web-1",
+            False,
+            (_EARLIER_BOOT_ID, _PIDNS_NOW, _TIMENS),
+            None,
+            None,
+        ),
+        (
+            "other-id-same-run",
+            "web-0",
+            "web-1",
+            False,
+            (_BOOT_NOW, _PIDNS_NOW, _TIMENS),
+            None,
+            None,
+        ),
+        ("unrecorded-id", "web-0", None, False, (_BOOT_NOW, _CONTAINER_PIDNS, _TIMENS), None, None),
+        (
+            "reader-without-id",
+            None,
+            "web-0",
+            False,
+            (_BOOT_NOW, _CONTAINER_PIDNS, _TIMENS),
+            None,
+            None,
+        ),
+        ("no-ids", None, None, False, (_EARLIER_BOOT_ID, _CONTAINER_PIDNS, _TIMENS), None, None),
+        (
+            "other-id-same-machine",
+            "web-0",
+            "web-1",
+            True,
+            (_BOOT_NOW, _PIDNS_NOW, _TIMENS),
+            None,
+            "probe",
+        ),
+        ("no-ids-same-machine", None, None, True, (_BOOT_NOW, _PIDNS_NOW, _TIMENS), None, "probe"),
+    ],
+)
+def test_instance_id_decision_table(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    reader_id: str | None,
+    recorded_id: str | None,
+    same_machine: bool,
+    recorded: tuple[str | None, str | None, str | None],
+    reader: tuple[str | None, str | None] | None,
+    expected: bool | str | None,
+) -> None:
+    """
+    Rule 6 with instance ids on Linux. The record comes from another node (another host
+    name and machine id, as for a pod rescheduled elsewhere) unless `same_machine`; the
+    reader is a container (a non-initial PID namespace). `"probe"` means the verdict is
+    the process probe's (rules 6.3 and 6.4).
+    """
+    del label
+    probed: list[object] = []
+
+    def record_probe(pid: object, **_kwargs: object) -> bool:
+        probed.append(pid)
+        return False
+
+    reader_boot, reader_pidns = reader if reader is not None else (_BOOT_NOW, _PIDNS_NOW)
+
+    def pidns(**_kwargs: bool) -> str | None:
+        return reader_pidns
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "node", lambda: "web-0.node-b.example")
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: "b" * 32)
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: reader_boot)
+    monkeypatch.setattr(ml, "_local_pidns", pidns)
+    monkeypatch.setattr(ml, "_local_timens", lambda: _TIMENS)
+    monkeypatch.setattr(ml, "_probe_local_pid", record_probe)
+    rec_boot, rec_pidns, rec_timens = recorded
+    owner: dict[str, object] = {
+        "pid": 4242,
+        "host": "web-0.node-b.example" if same_machine else "web-0.node-a.example",
+        "machine_id": "b" * 32 if same_machine else "a" * 32,
+        "boot_id": rec_boot,
+        "pidns": rec_pidns,
+        "timens": rec_timens,
+        "instance_id": recorded_id,
+        "create_time": None,
+        "start_ticks": None,
+    }
+    assert ml._validate_owner(owner) is not None
+    verdict = ml._probe_owner_liveness(owner, instance_id=reader_id)
+    if expected == "probe":
+        assert verdict is False
+        assert probed == [4242]
+    else:
+        assert verdict is expected
+        assert probed == []
+
+
+@pytest.mark.parametrize(
+    ("label", "platform_name", "same_id", "rec_boot", "rec_machine", "reader_machine", "expected"),
+    [
+        # macOS: exact boot ids (kern.bootsessionuuid) prove another run; no PID namespaces.
+        ("macos-other-boot", "darwin", True, _EARLIER_BOOT_ID.upper(), "a" * 32, "b" * 32, False),
+        ("macos-same-boot", "darwin", True, _BOOT_NOW.upper(), "a" * 32, "b" * 32, "probe"),
+        ("macos-other-id", "darwin", False, _EARLIER_BOOT_ID.upper(), "a" * 32, "b" * 32, None),
+        # A `boot:<seconds>` fallback never proves another run, but scopes the probe.
+        ("macos-fallback-close", "darwin", True, "boot:1000003", "a" * 32, "b" * 32, "probe"),
+        ("macos-fallback-far", "darwin", True, "boot:5000", "a" * 32, "b" * 32, None),
+        # Windows: no exact boot id; the instance id scopes the absolute-time PID probe in
+        # place of the machine id.
+        ("windows-same-id", "win32", True, "boot:1000", "a" * 32, "b" * 32, "probe"),
+        ("windows-same-id-unknown-machine", "win32", True, "boot:1000", None, None, "probe"),
+        ("windows-other-id", "win32", False, "boot:1000", "a" * 32, "b" * 32, None),
+        ("windows-other-id-same-machine", "win32", False, "boot:1000", "b" * 32, "b" * 32, "probe"),
+    ],
+)
+def test_instance_id_rule_on_macos_and_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    platform_name: str,
+    same_id: bool,
+    rec_boot: str,
+    rec_machine: str | None,
+    reader_machine: str | None,
+    expected: bool | str | None,
+) -> None:
+    """The instance-id rule where there are no PID namespaces, through the one judge."""
+    del label
+    probed: list[object] = []
+
+    def record_probe(pid: object, **_kwargs: object) -> bool:
+        probed.append(pid)
+        return False
+
+    def no_pidns(**_kwargs: bool) -> None:
+        return None
+
+    reader_boot = _BOOT_NOW.upper() if platform_name == "darwin" else "boot:2000000000"
+    if rec_boot.startswith("boot:1000003"):
+        reader_boot = "boot:1000000"
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(platform, "node", lambda: "web-0.node-b.example")
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: reader_machine)
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: reader_boot)
+    monkeypatch.setattr(ml, "_local_pidns", no_pidns)
+    monkeypatch.setattr(ml, "_local_timens", lambda: None)
+    monkeypatch.setattr(ml, "_probe_local_pid", record_probe)
+    owner: dict[str, object] = {
+        "pid": 4242,
+        "host": "web-0.node-b.example" if rec_machine == reader_machine else "web-0.node-a.example",
+        "machine_id": rec_machine,
+        "boot_id": rec_boot,
+        "pidns": None,
+        "timens": None,
+        "instance_id": "web-0",
+        "create_time": 5.0,
+        "start_ticks": None,
+    }
+    verdict = ml._probe_owner_liveness(owner, instance_id="web-0" if same_id else "web-1")
+    if expected == "probe":
+        assert verdict is False
+        assert probed == [4242]
+    else:
+        assert verdict is expected
+        assert probed == []
+
+
+def _recorded_instance_id(lock_path: Path) -> object:
+    record = json.loads((lock_path / LOCK_INFO_FILE_NAME).read_text(encoding="utf-8"))
+    return record["owner"]["instance_id"]
+
+
+def test_instance_id_comes_from_the_argument_or_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit `instance_id` wins; `None` reads `STRIF_LOCK_INSTANCE_ID`; empty is none."""
+    assert LOCK_INSTANCE_ID_ENV == "STRIF_LOCK_INSTANCE_ID"
+    lock_path = tmp_path / "ids.lock"
+    recorded: list[object] = []
+    real_build = ml._build_owner_identity
+
+    def capture(*, instance_id: str | None) -> dict[str, object]:
+        recorded.append(instance_id)
+        return real_build(instance_id=instance_id)
+
+    monkeypatch.setattr(ml, "_build_owner_identity", capture)
+
+    lease = acquire_mkdir_lock(lock_path)
+    assert lease.instance_id is None
+    assert _recorded_instance_id(lock_path) is None
+    assert lease.release() is True
+
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, "env-pod-0")
+    lease = acquire_mkdir_lock(lock_path)
+    assert lease.instance_id == "env-pod-0"
+    assert _recorded_instance_id(lock_path) == "env-pod-0"
+    # The handle's release records the id of its acquisition, whatever the environment says
+    # by then.
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, "changed-later")
+    recorded.clear()
+    assert lease.release() is True
+    assert recorded == ["env-pod-0"]
+
+    lease = acquire_mkdir_lock(lock_path, instance_id="arg-pod-0")
+    assert lease.instance_id == "arg-pod-0"
+    assert _recorded_instance_id(lock_path) == "arg-pod-0"
+    assert lease.release() is True
+
+    with mkdir_lock(lock_path, instance_id="ctx-pod-0") as held:
+        assert held.instance_id == "ctx-pod-0"
+        assert _recorded_instance_id(lock_path) == "ctx-pod-0"
+        token = held.token
+        held_lease = held
+    assert held_lease.released
+
+    # The operator release records the argument, else the environment, in its guard.
+    for argument, expected in [("operator-arg", "operator-arg"), (None, "changed-later")]:
+        lease = acquire_mkdir_lock(lock_path)
+        recorded.clear()
+        assert release_mkdir_lock(lock_path, token=lease.token, instance_id=argument) is True
+        assert recorded == [expected]
+
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, "")
+    with mkdir_lock(lock_path) as held:
+        assert held.instance_id is None
+        assert _recorded_instance_id(lock_path) is None
+    assert token
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "x" * 256, "line\nbreak", "bell\x07", "bidi\u202eoverride", "sep\u2028x", 42],
+)
+def test_invalid_instance_id_raises_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: object
+) -> None:
+    """An invalid id is a `ValueError` at call time, never silently recorded as none."""
+    lock_path = tmp_path / "bad_id.lock"
+    with pytest.raises(ValueError, match="invalid instance_id"):
+        acquire_mkdir_lock(lock_path, instance_id=cast(str, bad))
+    with (
+        pytest.raises(ValueError, match="invalid instance_id"),
+        mkdir_lock(lock_path, instance_id=cast(str, bad)),
+    ):
+        pass
+    with pytest.raises(ValueError, match="invalid instance_id"):
+        release_mkdir_lock(lock_path, token=_tok("bad-id"), instance_id=cast(str, bad))
+    assert list(tmp_path.iterdir()) == []
+    if isinstance(bad, str) and bad:
+        monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, bad)
+        with pytest.raises(ValueError, match=re.escape(f"invalid ${LOCK_INSTANCE_ID_ENV}")):
+            acquire_mkdir_lock(lock_path)
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_instance_id_round_trips_through_the_records(tmp_path: Path) -> None:
+    """Writers record `owner.instance_id` as given; readers require the key, text or null."""
+    lock_path = tmp_path / "roundtrip_id.lock"
+    for instance_id in ["web-0", "pod/container with spaces", "\u00e9t\u00e9-\u4f8b", "z" * 255]:
+        lease = acquire_mkdir_lock(lock_path, instance_id=instance_id)
+        info = ml._parse_lock_info((lock_path / LOCK_INFO_FILE_NAME).read_bytes())
+        assert info is not None
+        assert cast("dict[str, object]", info["owner"])["instance_id"] == instance_id
+        guard_path = ml._publish_reclaim_guard(
+            lock_path, lease.token, instance_id=instance_id, raise_on_error=True
+        )
+        assert guard_path is not None
+        try:
+            status, guard = ml._read_reclaim_guard_file(guard_path)
+            assert status == "ok" and guard is not None
+            assert cast("dict[str, object]", guard["owner"])["instance_id"] == instance_id
+        finally:
+            ml._unlink_reclaim_guard(guard_path)
+        assert lease.release() is True
+
+    owner = ml._build_owner_identity(instance_id=None)
+    assert owner["instance_id"] is None
+    assert ml._validate_owner(owner) is not None
+    missing = {k: v for k, v in owner.items() if k != "instance_id"}
+    assert ml._validate_owner(missing) is None
+    for bad in ["", "x" * 256, "a\nb", 7, ["web-0"]]:
+        assert ml._validate_owner({**owner, "instance_id": bad}) is None, bad
+    # A record without the key is unexpected: never reclaimed, even with a dead owner.
+    record = _dead_owner_record(_tok("no-instance-key"), lock_name=lock_path.name)
+    del cast("dict[str, object]", record["owner"])["instance_id"]
+    _write_owner_record(lock_path, record)
+    assert ml._inspect_lock_path(lock_path).kind == "unexpected"
+    with pytest.raises(LockTimeoutError, match="invalid owner"):
+        acquire_mkdir_lock(lock_path, timeout=0.0)
+
+
+def _restarted_container(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make this process look like a container restarted into a new PID namespace."""
+
+    def new_pidns(**_kwargs: bool) -> str:
+        return _PIDNS_NOW
+
+    monkeypatch.setattr(ml, "_local_pidns", new_pidns)
+
+
+def test_instance_id_reclaims_a_holder_of_an_earlier_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A dead holder recorded under this id in another PID namespace, on another node, is
+    reclaimed with `reclaim_dead=True` only; other ids, a missing id, and
+    `reclaim_dead=False` leave it for an operator. Its guards follow the same judge.
+    """
+    _restarted_container(monkeypatch)
+    lock_path = tmp_path / "pod.lock"
+    earlier_run = {
+        "host": "web-0.node-a.example",
+        "machine_id": "f" * 32,
+        "pidns": _CONTAINER_PIDNS,
+        "instance_id": "web-0",
+    }
+    recorded: list[object] = []
+    real_build = ml._build_owner_identity
+
+    def capture(*, instance_id: str | None) -> dict[str, object]:
+        recorded.append(instance_id)
+        return real_build(instance_id=instance_id)
+
+    monkeypatch.setattr(ml, "_build_owner_identity", capture)
+    for label, kwargs in [
+        ("other-id", {"instance_id": "web-1"}),
+        ("no-id", {}),
+        ("no-reclaim", {"instance_id": "web-0", "reclaim_dead": False}),
+    ]:
+        _write_owner_record(
+            lock_path,
+            _dead_owner_record(
+                _tok(f"earlier-run-{label}"), lock_name=lock_path.name, owner_overrides=earlier_run
+            ),
+        )
+        with pytest.raises(LockTimeoutError, match="cannot prove|reclaim_dead=False"):
+            acquire_mkdir_lock(lock_path, timeout=0.0, **cast("dict[str, Any]", kwargs))
+        assert _operator_release(lock_path) is True
+
+    _write_owner_record(
+        lock_path,
+        _dead_owner_record(
+            _tok("earlier-run"), lock_name=lock_path.name, owner_overrides=earlier_run
+        ),
+    )
+    recorded.clear()
+    lease = acquire_mkdir_lock(lock_path, timeout=0.0, instance_id="web-0")
+    # The stage, the quarantine guard, and the new record all carry this run's id.
+    assert recorded and set(recorded) == {"web-0"}
+    assert lease.release() is True
+
+    # Guards: one left by the earlier run blocks its tombstone under `reclaim_dead=False`
+    # and is pruned with the default, like a dead guard of the default rules.
+    guard_lock = tmp_path / "pod-guards.lock"
+    locktmp = _locktmp(guard_lock)
+    locktmp.mkdir()
+    target = _tok("earlier-run-guard-target")
+    guard = locktmp / f"guard-{ml._new_lock_token()}"
+    guard.write_text(
+        json.dumps(
+            _dead_guard_record(target, lock_name=guard_lock.name, owner_overrides=earlier_run)
+        ),
+        encoding="utf-8",
+    )
+    tombstone = locktmp / f"stale-{target}"
+    _write_owner_record(tombstone, _dead_owner_record(target, lock_name=guard_lock.name))
+    aged = time.time() - 10_000
+    for entry in (tombstone / LOCK_INFO_FILE_NAME, tombstone, guard):
+        os.utime(entry, (aged, aged))
+    for kwargs in [{"instance_id": "web-1"}, {"instance_id": "web-0", "reclaim_dead": False}]:
+        with mkdir_lock(guard_lock, timeout=0.0, **cast("dict[str, Any]", kwargs)):
+            pass
+        assert guard.is_file()
+        assert tombstone.is_dir()
+    with mkdir_lock(guard_lock, timeout=0.0, instance_id="web-0"):
+        pass
+    assert not guard_lock.exists()
+    assert not locktmp.exists()
+
+
+def test_a_duplicated_instance_id_takes_a_live_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The documented failure of the contract: two live runs share an id (here, in two PID
+    namespaces), so the second takes the first's live lock, and the first finds it lost.
+    Without the id, the second waits.
+    """
+    lock_path = tmp_path / "duplicated.lock"
+    holder = acquire_mkdir_lock(lock_path, instance_id="replica")
+    _restarted_container(monkeypatch)
+    with pytest.raises(LockTimeoutError):
+        acquire_mkdir_lock(lock_path, timeout=0.0)
+    second = acquire_mkdir_lock(lock_path, timeout=0.0, instance_id="replica")
+    monkeypatch.undo()
+    assert holder.release() is False
+    assert second.release() is True
+    assert not lock_path.exists()

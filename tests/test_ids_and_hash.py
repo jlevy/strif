@@ -39,6 +39,7 @@ EXPECTED_PUBLIC_EXPORTS = frozenset(
         "DEFAULT_LOCK_POLL_INTERVAL_S",
         "LOCK_INFO_FILE_NAME",
         "LOCK_FORMAT_VERSION",
+        "LOCK_INSTANCE_ID_ENV",
         "LockLostError",
         "LockTimeoutError",
         "MkdirLock",
