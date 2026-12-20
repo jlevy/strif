@@ -705,15 +705,17 @@ def _process_identity_times(
     return (info[1], info[2]) if (info is not None and info[0]) else (None, None)
 
 
-def _probe_local_pid(
+def _pid_identity(
     pid: object,
     *,
     expected_create_time: float | None = None,
     expected_start_ticks: int | None = None,
-) -> bool | None:
+) -> Literal["verified", "unverified", "dead"] | None:
     """
-    Return `True` if `pid` is alive and matches expected identity, `False` if
-    strictly proven dead/recycled, or `None` if undetermined (fail closed).
+    Classify `pid` against the recorded start (rules 6.3 and 6.4): `"verified"` if it is
+    alive and the recorded start matches its start, `"unverified"` if it exists but no
+    start could be compared (none recorded, or the process could not be inspected),
+    `"dead"` if it is strictly proven dead or reused, and `None` if undetermined.
 
     A live `pid` proves reuse only when the recorded start is strictly earlier than the
     live process's start. A recorded start later than the live process's start is
@@ -731,26 +733,56 @@ def _probe_local_pid(
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
-                return False
+                return "dead"
             except PermissionError:
-                return True
+                return "unverified"
             except OSError:
                 return None
-            return True
+            return "unverified"
         return None
     alive, actual_ct, actual_ticks = info
     if not alive:
-        return False
+        return "dead"
     if expected_start_ticks is not None and actual_ticks is not None:
         if expected_start_ticks == actual_ticks:
-            return True
-        return False if expected_start_ticks < actual_ticks else None
+            return "verified"
+        return "dead" if expected_start_ticks < actual_ticks else None
     if expected_create_time is not None and actual_ct is not None:
         if expected_create_time < actual_ct - _CREATE_TIME_TOLERANCE_S:
-            return False
+            return "dead"
         if expected_create_time > actual_ct + _CREATE_TIME_TOLERANCE_S:
             return None
-    return True
+        return "verified"
+    return "unverified"
+
+
+def _probe_local_pid(
+    pid: object,
+    *,
+    expected_create_time: float | None = None,
+    expected_start_ticks: int | None = None,
+) -> bool | None:
+    """
+    Return `True` if `pid` is alive and not proven reused (`_pid_identity()` verified or
+    unverified), `False` if strictly proven dead/recycled, or `None` if undetermined
+    (fail closed).
+    """
+    identity = _pid_identity(
+        pid, expected_create_time=expected_create_time, expected_start_ticks=expected_start_ticks
+    )
+    return None if identity is None else identity != "dead"
+
+
+def _owner_pid_probe_args(owner: dict[str, object]) -> dict[str, Any]:
+    """The `_pid_identity()` / `_probe_local_pid()` arguments for a validated owner."""
+    raw_ticks = owner.get("start_ticks")
+    raw_ct = owner.get("create_time")
+    return {
+        "expected_create_time": float(raw_ct) if isinstance(raw_ct, (int, float)) else None,
+        "expected_start_ticks": (
+            raw_ticks if isinstance(raw_ticks, int) and not isinstance(raw_ticks, bool) else None
+        ),
+    }
 
 
 def _build_owner_identity(*, instance_id: str | None) -> dict[str, object]:
@@ -974,19 +1006,14 @@ def _probe_owner_liveness(owner: dict[str, object], *, instance_id: str | None) 
         if linux and owner.get("timens") != _local_timens():
             # `start_ticks` is shown relative to the reader's time namespace.
             return None
-    raw_ticks = owner.get("start_ticks")
-    raw_ct = owner.get("create_time")
-    return _probe_local_pid(
-        owner.get("pid"),
-        expected_create_time=float(raw_ct) if isinstance(raw_ct, (int, float)) else None,
-        expected_start_ticks=(
-            raw_ticks if isinstance(raw_ticks, int) and not isinstance(raw_ticks, bool) else None
-        ),
-    )
+    return _probe_local_pid(owner.get("pid"), **_owner_pid_probe_args(owner))
 
 
 #
 # ---- Public Types and Argument Validation ----
+
+
+_LockHolderState = Literal["running", "contended", "unknown", "dead", "invalid"]
 
 
 class LockTimeoutError(RuntimeError):
@@ -1003,18 +1030,46 @@ class LockTimeoutError(RuntimeError):
             if the lock path was absent, unexpected, or not readable. After confirming
             that the holder process is no longer running, an operator can release it
             with `release_mkdir_lock(lock_path, token=holder_token)`.
+        holder_state: What this process found at timeout, so code can choose between a
+            later retry and an escalation without parsing the message:
+
+            - `"running"`: the holder is running on this machine (a live process has its
+              PID and recorded start time), possibly this very process (the lock is not
+              reentrant). The lock is busy: retry later.
+            - `"contended"`: no lock was held at timeout; it was changing hands. Retry.
+            - `"unknown"`: the holder could not be proven dead: it may be running on
+              another host or in another container, PID namespace, or boot, or a live
+              process has its PID but could not be verified as the holder. Retry within
+              the budget for a busy lock, then escalate: a dead holder here stays until
+              an operator releases it.
+            - `"dead"`: the holder was proven dead but its lock was not reclaimed
+              (`reclaim_dead=False`, permission denied, or not before the timeout). A
+              retry with `reclaim_dead=True` reclaims it unless permission was denied;
+              otherwise escalate.
+            - `"invalid"`: the lock path is not a valid lock. Escalate.
     """
 
-    def __init__(self, message: str, *, lock_path: Path, holder_token: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        lock_path: Path,
+        holder_token: str | None = None,
+        holder_state: _LockHolderState = "unknown",
+    ):
         super().__init__(message)
         self.lock_path: Path = lock_path
         self.holder_token: str | None = holder_token
+        self.holder_state: _LockHolderState = holder_state
 
     def __reduce__(self) -> tuple[object, ...]:
         # Keep the keyword-only attributes when the exception crosses a process boundary
         # (multiprocessing and concurrent.futures pickle exceptions raised in workers).
         rebuild = functools.partial(
-            type(self), lock_path=self.lock_path, holder_token=self.holder_token
+            type(self),
+            lock_path=self.lock_path,
+            holder_token=self.holder_token,
+            holder_state=self.holder_state,
         )
         return rebuild, self.args, self.__dict__
 
@@ -2668,29 +2723,72 @@ def _locktmp_shuts_out_holder(lock_path: Path, insp: _LockInspection) -> bool:
     return st.st_mode & other_wx != other_wx
 
 
+_TimeoutVerdict = Literal[
+    "self", "running", "unverified", "unknown", "dead", "contended", "invalid"
+]
+_HOLDER_STATES: dict[_TimeoutVerdict, _LockHolderState] = {
+    "self": "running",
+    "running": "running",
+    "unverified": "unknown",
+    "unknown": "unknown",
+    "dead": "dead",
+    "contended": "contended",
+    "invalid": "invalid",
+}
+
+
+def _judge_holder_at_timeout(insp: _LockInspection, *, instance_id: str | None) -> _TimeoutVerdict:
+    """
+    Diagnose the lock path at timeout for the message and `LockTimeoutError.holder_state`.
+    Rule 6's alive only means that a process with the holder's PID exists and could not be
+    told apart from it; a running verdict here also needs the recorded start to match
+    (`"self"` when that process is this one), and is otherwise `"unverified"`.
+    """
+    if insp.kind in {"unexpected", "not_a_dir"}:
+        return "invalid"
+    if insp.kind != "valid" or insp.token is None:
+        return "contended"
+    owner = insp.owner
+    if owner is None:
+        return "unknown"
+    liveness = _probe_owner_liveness(owner, instance_id=instance_id)
+    if liveness is None:
+        return "unknown"
+    if liveness is False:
+        return "dead"
+    pid = owner.get("pid")
+    identity = _pid_identity(pid, **_owner_pid_probe_args(owner))
+    if identity == "verified":
+        return "self" if pid == os.getpid() else "running"
+    if identity == "dead":  # It exited since the verdict above.
+        return "dead"
+    return "unverified" if identity == "unverified" else "unknown"
+
+
 def _format_timeout_message(
     lock_path: Path,
     timeout: float,
     insp: _LockInspection,
     now_s: float,
     *,
-    liveness: bool | None = None,
+    verdict: _TimeoutVerdict,
     reclaim_dead: bool = True,
+    reclaim_denied: bool = False,
     last_denied: OSError | None = None,
 ) -> str:
     """
-    Describe a timeout for the operator. For a valid holder, `liveness` is this
-    process's verdict on it (rule 6): alive here (`True`) needs no release, proven dead
-    (`False`) was not reclaimed, and unknown (`None`) is the case an operator decides.
+    Describe a timeout for the operator. For a valid holder, `verdict` is this process's
+    diagnosis (`_judge_holder_at_timeout`): every case except a verified running holder
+    names the token-bound release call.
     """
-    if insp.kind in {"unexpected", "not_a_dir"}:
+    if verdict == "invalid":
         detail = insp.detail or "unexpected lock path state"
         action = (
             f"this is not a valid {LOCK_FORMAT_VERSION} lock: stop every process that uses "
             f"it, then remove {lock_path} and {_locktmp_dir(lock_path)} "
             f"(see Operator Recovery in {_REFERENCE_URL})"
         )
-    elif insp.kind == "valid" and insp.info is not None and insp.token is not None:
+    elif verdict != "contended" and insp.token is not None:
         owner = insp.owner or {}
         host = owner.get("host")
         # Validated owner text passes the text rule (at most 255 characters, no controls,
@@ -2701,16 +2799,39 @@ def _format_timeout_message(
             f"age={max(0.0, now_s - insp.mtime):.1f}s"
         )
         release = f"release_mkdir_lock({str(lock_path)!r}, token={insp.token!r})"
-        if liveness is True:
+        if verdict == "self":
             action = (
-                "the holder is running on this machine, so the lock is in use: wait for it, "
-                "or pass a longer timeout"
+                "this process holds the lock, and the lock is not reentrant: acquiring it "
+                "again cannot succeed until this process releases it"
             )
-        elif liveness is False:
-            why = "reclaim_dead=False" if not reclaim_dead else "not before the timeout"
+        elif verdict == "running":
             action = (
-                f"the holder is not running, but its lock was not reclaimed ({why}): once "
-                f"you have confirmed that, release the lock with {release}"
+                "the holder is running on this machine (a live process has its PID and start "
+                "time), so the lock is in use: wait for it, or pass a longer timeout"
+            )
+        elif verdict == "dead" and not reclaim_dead:
+            action = (
+                f"the holder is not running, but its lock was not reclaimed (reclaim_dead=False): "
+                f"once you have confirmed that, release the lock with {release}"
+            )
+        elif verdict == "dead" and reclaim_denied:
+            action = (
+                f"the holder is not running, but this process may not reclaim its lock "
+                f"(permission denied; {_CROSS_USER_HINT}): once you have confirmed that, "
+                f"release the lock as a user who may replace it, with {release}"
+            )
+        elif verdict == "dead":
+            action = (
+                f"the holder is not running, but its lock was not reclaimed before the timeout: "
+                f"retry, or once you have confirmed that, release the lock with {release}"
+            )
+        elif verdict == "unverified":
+            whose = " (this process)" if owner.get("pid") == os.getpid() else ""
+            action = (
+                f"a process with the holder's PID{whose} exists on this machine, but its start "
+                f"time could not be checked against the record, so this process cannot prove "
+                f"that the holder has exited: if the holder is no longer running, "
+                f"release the lock with {release}"
             )
         else:
             action = (
@@ -2841,7 +2962,8 @@ def acquire_mkdir_lock(
         NotADirectoryError: If `lock_path` or `.<name>.locktmp` is an existing
             symlink, NTFS junction/reparse point, or regular file.
         LockTimeoutError: If the lock remains contended or unexpected past `timeout`.
-            Its `holder_token` names the observed holder for operator recovery.
+            Its `holder_token` names the observed holder for operator recovery, and its
+            `holder_state` says whether to retry later or escalate.
         PermissionError: On POSIX, if the lock cannot be staged or published for lack
             of permission (typically another user's lock or `.<name>.locktmp/`; all
             participants must run as the same user, or share a group with umask `002`
@@ -2906,28 +3028,28 @@ def acquire_mkdir_lock(
     denied_while_absent = False
     retried_after_absent = False
     reclaim_denied_logged = False
+    reclaim_denied_token: str | None = None
 
     def _timeout_err(insp: _LockInspection | None) -> LockTimeoutError:
         if insp is None:
             insp = _inspect_lock_path(path)
-        # Diagnostic only: tell the operator whether the holder is alive here or could not
-        # be proven dead (the only case that may need an operator release).
-        owner = insp.owner if insp.kind == "valid" else None
-        liveness = (
-            _probe_owner_liveness(owner, instance_id=own_instance_id) if owner is not None else None
-        )
+        # Diagnostic only: tell the operator, and code through `holder_state`, whether the
+        # holder is running here, was proven dead, or could not be proven dead.
+        verdict = _judge_holder_at_timeout(insp, instance_id=own_instance_id)
         return LockTimeoutError(
             _format_timeout_message(
                 path,
                 timeout,
                 insp,
                 _probe_fs_now(path),
-                liveness=liveness,
+                verdict=verdict,
                 reclaim_dead=reclaim_dead,
+                reclaim_denied=insp.token is not None and insp.token == reclaim_denied_token,
                 last_denied=last_denied,
             ),
             lock_path=path,
             holder_token=insp.token if insp.kind == "valid" else None,
+            holder_state=_HOLDER_STATES[verdict],
         )
 
     def _finish(dev: int, ino: int) -> MkdirLock:
@@ -3013,7 +3135,12 @@ def acquire_mkdir_lock(
                         f"(transient permission error: {exc})"
                     )
                     raise LockTimeoutError(
-                        msg, lock_path=path, holder_token=win_insp.token
+                        msg,
+                        lock_path=path,
+                        holder_token=win_insp.token,
+                        holder_state=_HOLDER_STATES[
+                            _judge_holder_at_timeout(win_insp, instance_id=own_instance_id)
+                        ],
                     ) from exc
                 elif _is_transient_denial(exc):
                     # POSIX decides contention by inspecting lock_path, not by errno: over
@@ -3122,6 +3249,8 @@ def acquire_mkdir_lock(
                                 deadline=deadline,
                                 own_uid=stage_stat.st_uid,
                             )
+                if outcome == "denied":
+                    reclaim_denied_token = insp.token
                 if outcome == "denied" and not reclaim_denied_logged:
                     reclaim_denied_logged = True
                     log.warning(

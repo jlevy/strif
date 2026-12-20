@@ -279,13 +279,15 @@ def test_split_lease_times_out_with_rich_holder_diagnostics(tmp_path: Path) -> N
     assert f"host={platform.node()!r}" in msg
     assert f"token={held.token}" in msg
     assert "age=" in msg
-    # A holder alive on this machine needs no operator: the message says so and offers no
-    # release, so nobody is invited to release a lock in use.
-    assert "the holder is running on this machine" in msg
+    # The holder is this process (a nested acquire): the message says that the lock is not
+    # reentrant, not "wait for it", and offers no release of a lock in use.
+    assert "this process holds the lock, and the lock is not reentrant" in msg
+    assert "wait for it" not in msg
     assert "release_mkdir_lock" not in msg
     assert "removing it" not in msg
     assert exc_info.value.lock_path == lock_path
     assert exc_info.value.holder_token == held.token
+    assert exc_info.value.holder_state == "running"
 
     # A holder that cannot be proven dead (here, on another host) is the operator's case:
     # the message says so and names the token-bound release, never a bare "remove it".
@@ -299,6 +301,7 @@ def test_split_lease_times_out_with_rich_holder_diagnostics(tmp_path: Path) -> N
     assert "cannot prove that the holder has exited" in msg
     assert f"release_mkdir_lock({str(lock_path)!r}, token={remote!r})" in msg
     assert "removing it" not in msg
+    assert exc_info.value.holder_state == "unknown"
     assert _operator_release(lock_path) is True
 
     # A holder proven dead that `reclaim_dead=False` leaves in place is named as such.
@@ -310,7 +313,198 @@ def test_split_lease_times_out_with_rich_holder_diagnostics(tmp_path: Path) -> N
     assert "the holder is not running" in msg
     assert "reclaim_dead=False" in msg
     assert f"release_mkdir_lock({str(lock_path)!r}, token={dead!r})" in msg
+    assert exc_info.value.holder_state == "dead"
     assert _operator_release(lock_path) is True
+
+
+def _start_idle_child() -> subprocess.Popen[str]:
+    """A live child process that waits until its stdin closes."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert child.stdout is not None
+    assert child.stdout.readline().strip() == "ready"
+    return child
+
+
+def _stop_child(child: subprocess.Popen[str]) -> None:
+    assert child.stdin is not None
+    child.stdin.close()
+    child.wait(timeout=15.0)
+    if child.stdout is not None:
+        child.stdout.close()
+
+
+def test_timeout_says_running_only_for_a_verified_holder(tmp_path: Path) -> None:
+    """
+    "Running" needs a live process with the holder's PID and recorded start time; then no
+    release call is offered. A live process with the holder's PID whose start cannot be
+    checked (null start times, or a process this reader cannot inspect) could not be told
+    apart from a reused PID, so the holder could not be proven dead and the release call
+    is named.
+    """
+    lock_path = tmp_path / "verified.lock"
+    child = _start_idle_child()
+    try:
+        own = ml._build_owner_identity(instance_id=None)
+        child_ct, child_ticks = ml._process_identity_times(child.pid)
+        token = _tok("verified-running")
+        _write_owner_record(
+            lock_path,
+            _dead_owner_record(
+                token,
+                lock_name=lock_path.name,
+                owner_overrides={
+                    **own,
+                    "pid": child.pid,
+                    "create_time": child_ct,
+                    "start_ticks": child_ticks,
+                },
+            ),
+        )
+        with pytest.raises(LockTimeoutError) as exc_info:
+            acquire_mkdir_lock(lock_path, timeout=0.0)
+        msg = str(exc_info.value)
+        assert "the holder is running on this machine" in msg
+        assert "wait for it, or pass a longer timeout" in msg
+        assert "release_mkdir_lock" not in msg
+        assert exc_info.value.holder_state == "running"
+        assert _operator_release(lock_path) is True
+
+        # The same live PID with null start times (a writer that could not compute them).
+        token = _tok("unverified-null-times")
+        _write_owner_record(
+            lock_path,
+            _dead_owner_record(
+                token,
+                lock_name=lock_path.name,
+                owner_overrides={**own, "pid": child.pid, "create_time": None, "start_ticks": None},
+            ),
+        )
+        with pytest.raises(LockTimeoutError) as exc_info:
+            acquire_mkdir_lock(lock_path, timeout=0.0)
+        msg = str(exc_info.value)
+        assert "a process with the holder's PID exists on this machine" in msg
+        assert "cannot prove that the holder has exited" in msg
+        assert "the holder is running" not in msg
+        assert f"release_mkdir_lock({str(lock_path)!r}, token={token!r})" in msg
+        assert exc_info.value.holder_state == "unknown"
+        assert lock_path.is_dir()
+        assert _operator_release(lock_path) is True
+    finally:
+        _stop_child(child)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_timeout_cannot_prove_dead_a_holder_pid_it_cannot_inspect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A record whose start is earlier than the live process's would prove PID reuse, but a
+    reader that cannot inspect the process (`/proc` with `hidepid=2` hides it, and
+    `kill(pid, 0)` gives `EPERM`) keeps it alive under rule 6.3. The timeout says that the
+    holder could not be proven dead and names the release call, not "wait for it".
+    """
+    lock_path = tmp_path / "hidden.lock"
+    hidden_pid = 2147483646
+    real_info, real_kill = ml._platform_pid_info, os.kill
+
+    def hidden_info(pid: int, **kwargs: object) -> object:
+        return None if pid == hidden_pid else real_info(pid, **kwargs)
+
+    def eperm_kill(pid: int, sig: int) -> None:
+        if pid == hidden_pid:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        real_kill(pid, sig)
+
+    monkeypatch.setattr(ml, "_platform_pid_info", hidden_info)
+    monkeypatch.setattr(os, "kill", eperm_kill)
+    token = _tok("hidden-holder")
+    _write_owner_record(
+        lock_path,
+        _dead_owner_record(
+            token,
+            lock_name=lock_path.name,
+            owner_overrides={"pid": hidden_pid, "create_time": 1.0, "start_ticks": 1},
+        ),
+    )
+    with pytest.raises(LockTimeoutError) as exc_info:
+        acquire_mkdir_lock(lock_path, timeout=0.0)
+    msg = str(exc_info.value)
+    if sys.platform.startswith("linux") or sys.platform == "darwin":
+        assert "a process with the holder's PID exists on this machine" in msg
+    assert "cannot prove that the holder has exited" in msg
+    assert "the holder is running" not in msg
+    assert f"release_mkdir_lock({str(lock_path)!r}, token={token!r})" in msg
+    assert exc_info.value.holder_state == "unknown"
+    assert lock_path.is_dir()
+    assert _operator_release(lock_path) is True
+
+
+def test_timeout_names_why_a_dead_holder_was_not_reclaimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A proven-dead holder that was not reclaimed is reported with the reason: a denied
+    reclaim (another user's lock) says permission denied, not the timeout, and a reclaim
+    that did not finish in time says so. Both name the release call.
+    """
+    lock_path = tmp_path / "dead.lock"
+    for outcome, expected in [
+        ("denied", "may not reclaim its lock (permission denied;"),
+        ("failed", "was not reclaimed before the timeout: retry"),
+    ]:
+        token = _tok(f"dead-not-reclaimed-{outcome}")
+        _write_owner_record(lock_path, _dead_owner_record(token, lock_name=lock_path.name))
+
+        def fixed_outcome(*_args: object, _outcome: str = outcome, **_kwargs: object) -> str:
+            return _outcome
+
+        with monkeypatch.context() as patched, pytest.raises(LockTimeoutError) as exc_info:
+            patched.setattr(ml, "_quarantine_dead_lock", fixed_outcome)
+            acquire_mkdir_lock(lock_path, timeout=0.05, poll_interval=0.01)
+        msg = str(exc_info.value)
+        assert "the holder is not running" in msg
+        assert expected in msg
+        if outcome == "denied":
+            assert "before the timeout" not in msg
+        assert f"release_mkdir_lock({str(lock_path)!r}, token={token!r})" in msg
+        assert exc_info.value.holder_state == "dead"
+        assert _operator_release(lock_path) is True
+
+
+def test_timeout_holder_state_for_a_contended_or_invalid_lock_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No valid lock at timeout: `contended` if it was changing hands, `invalid` if not a lock."""
+    lock_path = tmp_path / "states.lock"
+    real_rename = os.rename
+
+    def contended_rename(src: object, dst: object, **kwargs: object) -> None:
+        # The lock changes hands at every attempt: the commit rename finds it taken, and
+        # the inspection right after finds it released again.
+        if os.fspath(cast(str, dst)) == os.fspath(lock_path):
+            raise FileExistsError(errno.EEXIST, "File exists", os.fspath(cast(str, dst)))
+        real_rename(cast(str, src), cast(str, dst), **cast("dict[str, Any]", kwargs))
+
+    with monkeypatch.context() as patched, pytest.raises(LockTimeoutError) as exc_info:
+        patched.setattr(os, "rename", contended_rename)
+        acquire_mkdir_lock(lock_path, timeout=0.0)
+    assert "contended by another process" in str(exc_info.value)
+    assert exc_info.value.holder_token is None
+    assert exc_info.value.holder_state == "contended"
+    assert list(tmp_path.iterdir()) == []
+
+    lock_path.mkdir()
+    (lock_path / "foreign.txt").write_text("not a lock record", encoding="utf-8")
+    with pytest.raises(LockTimeoutError) as exc_info:
+        acquire_mkdir_lock(lock_path, timeout=0.0)
+    assert "is not a valid" in str(exc_info.value)
+    assert exc_info.value.holder_token is None
+    assert exc_info.value.holder_state == "invalid"
 
 
 def test_two_waiters_dead_reclaim_aba_never_admits_two_holders(
@@ -5218,10 +5412,19 @@ def test_ambiguous_commit_recovery_matrix(
 
 def test_lock_errors_survive_pickling() -> None:
     """Both exceptions keep their message and keyword-only attributes across pickling."""
-    timeout_exc = LockTimeoutError("busy", lock_path=Path("/x/a.lock"), holder_token="tok")
+    timeout_exc = LockTimeoutError(
+        "busy", lock_path=Path("/x/a.lock"), holder_token="tok", holder_state="running"
+    )
     copy = pickle.loads(pickle.dumps(timeout_exc))
     assert type(copy) is LockTimeoutError
-    assert (copy.args, copy.lock_path, copy.holder_token) == (("busy",), Path("/x/a.lock"), "tok")
+    assert (copy.args, copy.lock_path, copy.holder_token, copy.holder_state) == (
+        ("busy",),
+        Path("/x/a.lock"),
+        "tok",
+        "running",
+    )
+    # Without a verdict, the state is the one that never invites a silent retry loop.
+    assert LockTimeoutError("busy", lock_path=Path("/x/a.lock")).holder_state == "unknown"
     lost_exc = LockLostError("lost", lock_path=Path("/y/b.lock"), token="tk")
     copy2 = pickle.loads(pickle.dumps(lost_exc))
     assert type(copy2) is LockLostError
@@ -6844,8 +7047,11 @@ def test_root_holder_is_never_shut_out_of_a_waiters_locktmp(tmp_path: Path) -> N
     assert ml._locktmp_shuts_out_holder(lock_path, root) is False
 
 
-def test_operator_release_takes_only_a_path_and_a_token() -> None:
-    """The public release is token-bound; inode binding stays inside `MkdirLock.release()`."""
+def test_operator_release_takes_a_path_a_token_and_an_instance_id() -> None:
+    """
+    The public release is token-bound, and its `instance_id` only labels its guard; inode
+    binding stays inside `MkdirLock.release()`.
+    """
     assert list(inspect.signature(release_mkdir_lock).parameters) == [
         "lock_path",
         "token",
@@ -7293,10 +7499,15 @@ def test_instance_id_reclaims_a_holder_of_an_earlier_run(
         return real_build(instance_id=instance_id)
 
     monkeypatch.setattr(ml, "_build_owner_identity", capture)
-    for label, kwargs in [
-        ("other-id", {"instance_id": "web-1"}),
-        ("no-id", {}),
-        ("no-reclaim", {"instance_id": "web-0", "reclaim_dead": False}),
+    for label, kwargs, expected, state in [
+        ("other-id", {"instance_id": "web-1"}, "cannot prove", "unknown"),
+        ("no-id", {}, "cannot prove", "unknown"),
+        (
+            "no-reclaim",
+            {"instance_id": "web-0", "reclaim_dead": False},
+            "reclaim_dead=False",
+            "dead",
+        ),
     ]:
         _write_owner_record(
             lock_path,
@@ -7304,8 +7515,9 @@ def test_instance_id_reclaims_a_holder_of_an_earlier_run(
                 _tok(f"earlier-run-{label}"), lock_name=lock_path.name, owner_overrides=earlier_run
             ),
         )
-        with pytest.raises(LockTimeoutError, match="cannot prove|reclaim_dead=False"):
+        with pytest.raises(LockTimeoutError, match=expected) as exc_info:
             acquire_mkdir_lock(lock_path, timeout=0.0, **cast("dict[str, Any]", kwargs))
+        assert exc_info.value.holder_state == state, label
         assert _operator_release(lock_path) is True
 
     _write_owner_record(
