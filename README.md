@@ -394,7 +394,7 @@ Linux, macOS, and Windows, and designed for NFSv3/v4 and SMB mounts (see the ver
 boundary below):
 
 - **`mkdir_lock(lock_path, *, timeout=30.0, poll_interval=0.05, reclaim_dead=True,
-  make_parents=False)`**
+  make_parents=False, instance_id=None)`**
 
   Context manager that holds an exclusive lock at `lock_path` and yields its `MkdirLock`.
   The parent directory must exist unless `make_parents=True`, as with
@@ -414,7 +414,7 @@ boundary below):
   warning.
 
 - **`acquire_mkdir_lock(...) -> MkdirLock`** and **`release_mkdir_lock(lock_path, *,
-  token)`**
+  token, instance_id=None)`**
 
   The split API. `MkdirLock.release()` releases only its own acquisition (bound to its
   token and inode), returns `False` if the lock was no longer held, and can be retried
@@ -425,7 +425,8 @@ boundary below):
   once if `lock_path` is a symlink, NTFS junction or reparse point, or regular file.
 
 - **Constants**: `DEFAULT_LOCK_TIMEOUT_S`, `DEFAULT_LOCK_POLL_INTERVAL_S`,
-  `LOCK_INFO_FILE_NAME`, and `LOCK_FORMAT_VERSION` (`"mkdir_lock/v1.0"`).
+  `LOCK_INFO_FILE_NAME`, `LOCK_FORMAT_VERSION` (`"mkdir_lock/v1.0"`), and
+  `LOCK_INSTANCE_ID_ENV` (`"STRIF_LOCK_INSTANCE_ID"`).
 
 ### Why `mkdir_lock` (and Why Not `flock`)?
 
@@ -477,15 +478,24 @@ conditional writes.
   image’s machine ID and often has a fixed host name, so on Linux an earlier boot is
   proven only in the initial PID namespace: a container or WSL2 distribution never
   reclaims a lock across a reboot. After a container restart or a reboot under a
-  container, a crash on another host, or a reboot of a machine without a readable machine
-  ID, the lock stays held until an operator releases it. Under WSL2 the reboot is of the
-  WSL utility VM, which shuts down after a minute idle, and an idle distribution restarts
-  in a new PID namespace, so a lock left by a crash there is reclaimed only while the
-  distribution keeps running. Processes that share a PID namespace but read different
-  machine IDs (a pod that shares its PID namespace) never reclaim each other’s locks.
-  Reclaiming assumes machine IDs are unique among the machines that share the directory:
-  regenerate a machine ID baked into a cloned image, or use `reclaim_dead=False` for
-  fleets of snapshot-cloned VMs.
+  container, a crash on another host, or a reboot of a machine without a readable
+  machine ID, the lock stays held until an operator releases it, unless an instance ID
+  is set (below). Under WSL2 the reboot is of the WSL utility VM, which shuts down after
+  a minute idle, and an idle distribution restarts in a new PID namespace, so a lock
+  left by a crash there is reclaimed only while the distribution keeps running.
+  Processes that share a PID namespace but read different machine IDs (a pod that shares
+  its PID namespace) never reclaim each other’s locks. Reclaiming assumes machine IDs
+  are unique among the machines that share the directory: regenerate a machine ID baked
+  into a cloned image, or use `reclaim_dead=False` for fleets of snapshot-cloned VMs.
+
+- **Instance IDs (optional).** `instance_id=` (or `STRIF_LOCK_INSTANCE_ID`) names the
+  place or role a process runs as, so that its own dead holders from another boot or PID
+  namespace are reclaimed, across container restarts, reboots, and nodes. It asserts that
+  something other than this lock guarantees at most one live run per ID; if not, a live
+  lock can be taken. Deployments that keep lock directories across restarts should set
+  one, and libraries should pass one through or expose a setting rather than invent one.
+  Read the [contract and examples](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#instance-ids)
+  first.
 
 - **Durability.** The record is flushed to disk before the lock is published, so on
   filesystems and drives that honor the flush, a power loss leaves the lock path holding
@@ -508,7 +518,10 @@ conditional writes.
 
 - **Timeouts.** `timeout=0` makes a single attempt, and there is no infinite wait
   (non-finite timeouts are rejected). Waiters sleep `poll_interval` with ±50% jitter
-  between attempts.
+  between attempts. A timeout bounds one caller’s wait and never expires a lock, so size
+  it to the longest legitimate critical section, and escalate a `LockTimeoutError` to an
+  operator rather than retrying in a loop (see
+  [choosing timeouts](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#choosing-timeouts)).
 
 - **Cost.** On a local disk, an uncontended acquire and release together take about a
   millisecond (median), plus the record’s flush, which costs a journal commit and a disk
@@ -708,7 +721,7 @@ They’re short.
 
 ### Is it mature?
 
-I’ve used many of these functions in production situations for years. All 52 public
+I’ve used many of these functions in production situations for years. All 53 public
 exports are covered by a cross-platform test suite (Linux Python 3.11–3.15, macOS, and
 Windows) including failure-injection and concurrency tests, with the hardened
 `move_file()` and backup-rotation paths updated in `v3.2.0`. And they’re still small

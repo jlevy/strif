@@ -129,8 +129,8 @@ The technical difference lies in **scope and crash recovery**:
 | --- | --- | --- |
 | **Underlying primitive** | Regular file created via `open(..., O_RDWR \| O_CREAT \| O_EXCL \| O_CLOEXEC, mode)` (`repo_create_tempfile_mode`), retrying `EEXIST` with jittered quadratic backoff (`lock_file_timeout`). | Pre-populated staging directory `.<name>.locktmp/stage-<id>/lock_info.json`, published in one atomic `os.rename(stage_dir, lock_path)` syscall. |
 | **What it protects** | Updating a **single target file**: Git writes new contents directly into `<target>.lock` and commits and unlocks atomically via `rename("<target>.lock", "<target>")` (`commit_lock_file`). Readers stay unblocked. | **Arbitrary multi-file critical sections** (or read-modify-write sequences paired with `atomic_write_text()` / `atomic_output_file()`), separate from target data paths. |
-| **Owner metadata** | None by default. Optional `core.lockfilePid` writes a sibling `<target>~pid.lock` sidecar (`LOCK_PID_INFIX "~pid"`, valid on Windows and forbidden in Git refnames) strictly for diagnostic hints in `unable_to_lock_message()`. | Always born non-empty with self-identifying `lock_info.json` (`"format": "mkdir_lock/v1.0"`) inside `lock_path`, recording `(lock_name, token)` and nested `owner` identity `(pid, host, machine_id, boot_id, pidns, timens, create_time, start_ticks)`. |
-| **Crash cleanup** | `atexit(3)` and signal handlers (`tempfile.c`, gated on `p->owner == getpid()` so forked children never delete parent locks). **Zero automatic stale-lock breaking** after `SIGKILL` or power loss—operators inspect and remove `<target>.lock`. | **Fail-closed scoped dead-owner recovery** by default (`reclaim_dead=True`): quarantines strictly proven-dead holders on this machine via `stale-<token>` tombstones and `guard-<id>` hazard pointers inside ephemeral `.<name>.locktmp/`, while never evicting live, remote, or ambiguous owners (given unique machine IDs; see Semantics and Limits). Like Git, the lock belongs to the acquiring process, so forked children never release it. Pass `reclaim_dead=False` for Git-style operator-only mode; operators release with the holder's token (see Operator Recovery). |
+| **Owner metadata** | None by default. Optional `core.lockfilePid` writes a sibling `<target>~pid.lock` sidecar (`LOCK_PID_INFIX "~pid"`, valid on Windows and forbidden in Git refnames) strictly for diagnostic hints in `unable_to_lock_message()`. | Always born non-empty with self-identifying `lock_info.json` (`"format": "mkdir_lock/v1.0"`) inside `lock_path`, recording `(lock_name, token)` and nested `owner` identity `(pid, host, machine_id, boot_id, pidns, timens, instance_id, create_time, start_ticks)`. |
+| **Crash cleanup** | `atexit(3)` and signal handlers (`tempfile.c`, gated on `p->owner == getpid()` so forked children never delete parent locks). **Zero automatic stale-lock breaking** after `SIGKILL` or power loss—operators inspect and remove `<target>.lock`. | **Fail-closed scoped dead-owner recovery** by default (`reclaim_dead=True`): quarantines strictly proven-dead holders on this machine via `stale-<token>` tombstones and `guard-<id>` hazard pointers inside ephemeral `.<name>.locktmp/`, while never evicting live, remote, or ambiguous owners (given unique machine IDs, and instance IDs that keep their contract; see Semantics and Limits). Like Git, the lock belongs to the acquiring process, so forked children never release it. Pass `reclaim_dead=False` for Git-style operator-only mode; operators release with the holder's token (see Operator Recovery). |
 
 ## Choose the Right Concurrency Tier First
 
@@ -298,13 +298,13 @@ practical problems by construction:
   another user killed between creating its own `.<name>.locktmp/` and removing it leaves
   a directory the holder cannot write into, and the holder's release raises
   `PermissionError` until that user or an operator removes the directory.
-- **Records are readable by co-tenants:** `lock_info.json` and `guard-*` are created with
-  mode `0644` (less the umask), so anyone who can read the parent directory can read the
-  holder's host name, PID, boot ID, and PID and time namespaces, and a keyed hash of its
-  machine ID (never the machine ID itself). Cooperating processes
-  must read these records, so restrict who can traverse the parent directory (for
-  example mode `0700` for a single user, or `2770` for a group) where that disclosure is
-  unacceptable.
+- **Records are readable by co-tenants:** `lock_info.json` and `guard-*` are created
+  with mode `0644` (less the umask), so anyone who can read the parent directory can
+  read the holder's host name, PID, boot ID, PID and time namespaces, and instance ID
+  (stored as given, so never put a secret in it), and a keyed hash of its machine ID
+  (never the machine ID itself). Cooperating processes must read these records, so
+  restrict who can traverse the parent directory (for example mode `0700` for a single
+  user, or `2770` for a group) where that disclosure is unacceptable.
 - **Not for object-store FUSE mounts (`gcsfuse`, `s3fs`, `rclone mount`):** Object-store
   FUSE layers do not implement POSIX directory locking semantics.
   On `gcsfuse` (verified against `GoogleCloudPlatform/gcsfuse` and `jacobsa/fuse`),
@@ -341,8 +341,9 @@ practical problems by construction:
   in this boot or in an earlier boot; on Linux an earlier boot is proven only in the
   initial PID namespace (see the liveness rules in Part 2). After a container restart (a
   new PID namespace), a reboot of the host under a container or WSL2 distribution, a
-  reboot of a machine whose machine ID cannot be read, or a crash on another host sharing
-  the mount, the lock stays held until an operator releases it. That is the same end
+  reboot of a machine whose machine ID cannot be read, or a crash on another host
+  sharing the mount, the lock stays held until an operator releases it, unless the
+  holder and the contender share an instance ID (see Instance IDs). That is the same end
   state as an NLM dead-client wedge, but the lock is a visible directory naming its
   holder, and one token-bound call releases it (see Operator Recovery).
 - **Machine IDs must be unique.** The liveness scope assumes that a host name and a
@@ -362,31 +363,35 @@ practical problems by construction:
   clones, CRIU restores) can share a boot ID as well. `localhost` and its variants, and
   `(none)` (the Linux kernel's node name until something sets one), never qualify for
   the earlier-boot rule.
-- **Containers never reclaim across a reboot.** A container reads its image's machine
-  ID, not its host's, and an image that installed `systemd` or `dbus` ships one, so every
-  container from that image has the same machine ID on every host; its host name is often
-  fixed too (`--hostname`, a StatefulSet pod name). On Linux the earlier-boot rule
-  therefore applies only in the initial PID namespace: every boot's initial namespace has
-  the same fixed number, while any other namespace is numbered when it is created, from
-  numbers the kernel recycles, so an equal number on another boot or host proves nothing.
-  A container, an LXC or `systemd-nspawn` system container, or a WSL2 distribution never
-  reclaims a lock across a reboot of its host: an operator releases it (see Operator
-  Recovery). For WSL2 the host is the WSL utility VM, not Windows: the VM shuts down once
-  it has been idle for a minute (`vmIdleTimeout` in `.wslconfig`) and on `wsl --shutdown`,
-  and an idle distribution is stopped after 15 seconds (`instanceIdleTimeout`) and starts
-  again in a new PID namespace, which is a container restart. On WSL2 a lock stranded by
-  a crash is therefore reclaimed only while the distribution keeps running. Within one
-  boot and one PID namespace (until the container restarts), a container's dead holders
-  are reclaimed as usual, because the boot ID differs on every other host. Processes
-  that share a PID namespace but read different machine IDs (containers in a pod with
+- **Containers never reclaim across a reboot, unless an instance ID is set.** A
+  container reads its image's machine ID, not its host's, and an image that installed
+  `systemd` or `dbus` ships one, so every container from that image has the same machine
+  ID on every host; its host name is often fixed too (`--hostname`, a StatefulSet pod
+  name). On Linux the earlier-boot rule therefore applies only in the initial PID
+  namespace: every boot's initial namespace has the same fixed number, while any other
+  namespace is numbered when it is created, from numbers the kernel recycles, so an
+  equal number on another boot or host proves nothing. A container, an LXC or
+  `systemd-nspawn` system container, or a WSL2 distribution never reclaims a lock across
+  a reboot of its host: an operator releases it (see Operator Recovery). For WSL2 the
+  host is the WSL utility VM, not Windows: the VM shuts down once it has been idle for a
+  minute (`vmIdleTimeout` in `.wslconfig`) and on `wsl --shutdown`, and an idle
+  distribution is stopped after 15 seconds (`instanceIdleTimeout`) and starts again in a
+  new PID namespace, which is a container restart. On WSL2 a lock stranded by a crash is
+  therefore reclaimed only while the distribution keeps running. Within one boot and one
+  PID namespace (until the container restarts), a container's dead holders are reclaimed
+  as usual, because the boot ID differs on every other host. Processes that share a PID
+  namespace but read different machine IDs (containers in a pod with
   `shareProcessNamespace`, a `--pid=host` tool and its host) are outside each other's
   scope, so neither reclaims the other's dead locks, which fails closed. Windows records
   have no PID-namespace field, so none of this covers Windows containers, which have not
   been tested: containers that share one `MachineGuid` must be able to see each other's
-  processes, or pass `reclaim_dead=False`.
-- **`reclaim_dead=False` acts on no liveness inference.** It reclaims no lock and deletes
-  no guard, and every guard blocks the tombstone it protects. Leftovers of crashed
-  processes then stay until a `reclaim_dead=True` caller or an operator removes them.
+  processes, or pass `reclaim_dead=False`. A container, pod, or WSL2 distribution whose
+  deployment keeps the instance-ID contract recovers its own dead holders across
+  restarts and reboots (see Instance IDs).
+- **`reclaim_dead=False` acts on no liveness inference.** It reclaims no lock and
+  deletes no guard, with or without an instance ID, and every guard blocks the tombstone
+  it protects. Leftovers of crashed processes then stay until a `reclaim_dead=True`
+  caller or an operator removes them.
 - **Owned by the acquiring process.** The owner record names one PID. A forked child
   neither holds nor releases its parent's lock: leaving a `with mkdir_lock()` block in
   the child does nothing, `MkdirLock.release()` in the child raises `RuntimeError`, and
@@ -408,7 +413,8 @@ practical problems by construction:
   their attributes, so they cross `multiprocessing` and `concurrent.futures` boundaries.
 - **Timeouts.** `timeout=0` makes a single attempt. There is no infinite wait: `timeout`
   must be finite and non-negative. Waiters sleep `poll_interval` scaled by a uniform
-  random factor in `[0.5, 1.5]` between attempts, so they do not poll in phase.
+  random factor in `[0.5, 1.5]` between attempts, so they do not poll in phase. A
+  timeout never expires a lock (see Choosing Timeouts).
 - **Parent directories.** The parent of `lock_path` must exist unless the caller passes
   `make_parents=True`, so a mistyped path or an unmounted share fails instead of
   silently yielding a private lock.
@@ -416,17 +422,18 @@ practical problems by construction:
   commit rename (rule 2.2). On filesystems and drives that honor the flush, `lock_path`
   therefore holds either nothing or a complete record after an unclean shutdown, and
   rule 6 reclaims that record once it proves the owner dead: by the earlier-boot rule on
-  macOS and in Linux's initial PID namespace, by the PID probe on Windows, and never with
-  `reclaim_dead=False` (see Recovery is local-scope). Two cases fall outside that
-  guarantee. A filesystem that reports that it cannot flush (rule 2.2) gets no flush and
-  no warning. On macOS, `fsync()` hands the data to the drive without flushing the
-  drive's write cache, so after a power loss the commit rename can survive while the
-  record does not. Only `fcntl(F_FULLFSYNC)` orders them, at a cost that can reach tens
-  of milliseconds per acquisition, which this library does not pay (SQLite also leaves
-  its `fullfsync` pragma off by default); a record emptied that way is unexpected content
-  (Operator Recovery, step 2). Sidecars whose data was lost (zero-length records and
-  guards) are pruned after the retention period. Releases are not flushed: a release
-  lost in a crash leaves the lock to the same recovery.
+  macOS and in Linux's initial PID namespace, by the PID probe on Windows, by the
+  instance-ID rule where one is set, and never with `reclaim_dead=False` (see Recovery
+  is local-scope). Two cases fall outside that guarantee. A filesystem that reports that
+  it cannot flush (rule 2.2) gets no flush and no warning. On macOS, `fsync()` hands the
+  data to the drive without flushing the drive's write cache, so after a power loss the
+  commit rename can survive while the record does not. Only `fcntl(F_FULLFSYNC)` orders
+  them, at a cost that can reach tens of milliseconds per acquisition, which this
+  library does not pay (SQLite also leaves its `fullfsync` pragma off by default); a
+  record emptied that way is unexpected content (Operator Recovery, step 2). Sidecars
+  whose data was lost (zero-length records and guards) are pruned after the retention
+  period. Releases are not flushed: a release lost in a crash leaves the lock to the
+  same recovery.
 - **Cost.** On Linux ext4, `strace -c` over 300 uncontended cycles, less 100 cycles,
   counts 136 system calls per acquire-and-release cycle with CPython 3.14: most act on
   the lock's two directories, and the rest read `/proc` to build the owner records and
@@ -440,13 +447,83 @@ practical problems by construction:
   `/proc` reads (or the platform equivalent) to probe it. Prefer coarse critical
   sections over many short ones on network mounts.
 
+## Instance IDs
+
+By default a lock is recovered only on the machine and in the PID namespace that took it
+(see Semantics and Limits). A deployment can lift that limit with an instance ID: any text
+of 1 to 255 code points (the text rule), passed as `instance_id=` to `mkdir_lock()`,
+`acquire_mkdir_lock()`, or `release_mkdir_lock()`, or else read from the
+`STRIF_LOCK_INSTANCE_ID` environment variable (empty means none). It is recorded as given
+in `owner.instance_id`, and rule 6 treats a holder recorded under the reader's own ID in
+another boot or PID namespace as dead. Windows records have no exact boot ID or PID
+namespace, so there the ID only stands in for the machine ID in the PID probe's scope.
+
+> [!IMPORTANT]
+> **Instance ID contract.** Setting an instance ID asserts:
+>
+> 1. Any holder recorded under this ID outside my own boot and PID namespace has exited.
+> 2. Something other than this lock guarantees it: at most one live run uses the ID at any
+>    moment, and every process of that run shares one boot and one PID namespace.
+> 3. If that guarantee fails, a contender can take a live lock.
+
+- **What it may name.** Any string, including a logical role. What makes it safe is not
+  what it names but who guarantees one live run. If this lock is what enforces "one run",
+  the ID is circular and unsafe.
+- **Safe sources**, whose uniqueness the runtime enforces: a StatefulSet pod name
+  (Kubernetes runs at most one pod per name unless one is force-deleted), a UUID created
+  on a container's first start and kept in its own storage, or a unique host name for
+  processes in the host's initial PID namespace. Containers of one pod that do not share a
+  PID namespace (the default) need one ID each, such as `<pod>/<container>`.
+- **Unsafe sources:** a Deployment's shared name, anything baked into an image or copied
+  to every replica, and an ID that old and new pods share during a rolling update.
+- **A daily pipeline.** `nightly-pipeline-2026-12-20` is unsafe if a scheduler retry, a
+  cron on two machines, or a manual rerun can start a second run while the first is still
+  working: the second run takes the live lock. It is safe only when something outside this
+  lock forbids overlap, for example a Kubernetes CronJob with `concurrencyPolicy: Forbid`
+  whose Job sets `podReplacementPolicy: Failed` (a retry waits until the failed pod has
+  stopped), and no manual runs. The date is fine: runs for different dates have different
+  IDs, so each applies the default rules to the other's locks.
+- **Stable, or it recovers nothing.** The next run of the same place must use the same ID.
+  A new random ID per start is safe but never recovers a lock.
+- **Not a lease.** Taking over a stuck or crashed worker after a time limit needs a lease
+  renewed on a timer, with fencing (see Timed leases are not mutexes). This lock has none,
+  by design.
+- **Recommendation.** Deployments that keep lock directories across restarts (on a volume
+  or a shared mount) should set an instance ID. Libraries and applications should pass one
+  through or expose a setting, never invent one: only the deployment knows what guarantees
+  one live run.
+
+## Choosing Timeouts
+
+- **A timeout never expires a lock.** `timeout` bounds how long one caller waits, and
+  this library has no age-based expiry, by design (see Timed leases are not mutexes). A
+  holder that is dead but cannot be proven dead keeps the lock until an operator releases
+  it or a contender with its instance ID reclaims it. Until then every waiter fails with
+  `LockTimeoutError` after its own timeout; a longer timeout only delays that error.
+- **Size `timeout` to the longest legitimate critical section plus a margin**, not to how
+  long you would wait for a dead holder:
+  - `timeout=0`: a try-lock.
+  - A few seconds: interactive command-line tools, which should fail fast with a clear
+    message.
+  - The default 30 seconds: short critical sections, such as index or metadata updates.
+  - Minutes: batch steps that hold the lock across long work.
+- **`poll_interval`.** The default 50 ms suits local disks. On NFS or SMB, 0.25 to 1
+  second cuts metadata traffic (each poll costs server round trips; see Cost).
+- **On `LockTimeoutError`**, show its message: it names the holder's host, PID, and token,
+  and says whether the holder is running on this machine, was proven dead but not
+  reclaimed, or could not be proven dead (the case for an operator, with the release
+  call). Do not retry silently in a loop; escalate to an operator or an alert. The only
+  automatic routes are an instance ID whose contract holds, or a lease, which is a
+  separate design.
+
 ## Operator Recovery
 
-When a holder cannot be proven dead automatically (another host, a container restart, a
-reboot under a container, a machine whose machine ID cannot be read, or
-`reclaim_dead=False`), acquisition fails with `LockTimeoutError`.
+When a holder cannot be proven dead automatically (another host, or without a shared
+instance ID a container restart or a reboot under a container, a machine whose machine ID
+cannot be read, or `reclaim_dead=False`), acquisition fails with `LockTimeoutError`.
 Its message, its `holder_token` attribute, and `<lock_path>/lock_info.json` name the
-holder and its token.
+holder and its token, and the message says whether the holder is running on this machine
+(no release is needed), was proven dead but not reclaimed, or could not be proven dead.
 
 1. **Valid record, holder gone.** Confirm out of band that the holder process is no
    longer running (the record names its `host` and `pid`), then call
@@ -491,7 +568,7 @@ the two protocols share a path.
 | **NFSv3 / NFSv4 / SMB** | Atomic rename (readers retry `ESTALE`/`ENOENT`); avoid shared `O_APPEND` | Server-atomic; lost NFSv3 `RENAME` recovery; no `lockd` | Server-atomic; no `lockd` | Server-atomic acquire; ABA bug on reclaim | Dir fd silently host-local; `nolock` silent; NFSv3 NLM dead-client wedges and hangs; NFSv4 `EBADF` on `O_RDONLY` | Independent of FS |
 | **Object-store FUSE (`gcsfuse`, `s3fs`)** | Single-writer ok; cross-mount flush gets `ESTALE` | Unsafe (`rmdir`/rename non-atomic, caches on, no dir `mtime`) | Unsafe (caches on, non-POSIX FUSE semantics) | Unsafe | Silently host-local (`no_flock=1`, `no_lock=1`) | Native (`ifGenerationMatch` / `If-None-Match`) |
 | **Multi-thread (same process)** | Safe (distinct keys/writers) | Safe (`rename` excludes threads; per-path release serialization) | Safe (`O_EXCL` excludes threads) | Acquire safe; reclaim ABA fires across threads | `flock` needs separate `open()`; `fcntl`/`lockf` broken | Safe |
-| **Sleep / `SIGSTOP` / pause safety** | N/A | Never evicts live holder while machine IDs are unique (scoped dead-PID only), or with `reclaim_dead=False` | Never evicts live holder (operator clears) | Evicts live holder on age; displaced release deletes successor | Kernel-held locally; NFSv4 lease expiry can revoke | Timed leases require fencing |
+| **Sleep / `SIGSTOP` / pause safety** | N/A | Never evicts live holder while machine IDs are unique and instance IDs keep their contract (scoped dead-PID only), or with `reclaim_dead=False` | Never evicts live holder (operator clears) | Evicts live holder on age; displaced release deletes successor | Kernel-held locally; NFSv4 lease expiry can revoke | Timed leases require fencing |
 | **ABA stale-reclaim safety** | N/A | Non-empty `stale-<token>` tombstones and `guard-<id>` hazard pointers in `.<name>.locktmp/` | No automatic reclaim | Vulnerable (reproduced two-holder race) | Kernel-managed on crash (except NFSv3 client orphan) | Generation / version CAS |
 | **Multi-file critical sections** | Needs generation coordination | Full mutual exclusion | Single target file per lockfile | Broken under stale reclaim | Only on verified fixed local regular file | Full ACID / CAS |
 | **Several users sharing one lock** | Per-writer files avoid the question | Same user, or shared group with umask `002` on a setgid, non-sticky directory; sticky directories unsuitable | Depends on directory permissions | Depends on directory permissions | `flock` needs read access only; `fcntl` write locks need write access | Database or bucket permissions |
@@ -525,15 +602,17 @@ Claims in this document fall into two evidence categories:
   from another PID namespace, earlier-boot owners, and same-named machines are covered
   by tests that substitute the namespace, boot, and machine identifiers. Where the test
   process may create namespaces (`unshare`, as root or through an unprivileged user
-  namespace; the tests skip elsewhere), a holder and a contender also run in a real fresh
-  PID namespace and in the initial one, with a bind-mounted machine ID and boot ID, so
-  the contender looks like a second host built from the same image. CI's Linux jobs lift
-  Ubuntu's AppArmor restriction on unprivileged user namespaces and set
-  `STRIF_REQUIRE_NAMESPACE_TESTS=1`, which turns these skips into failures. CI does not
-  run on cloned machines. CI reads the real machine identifier on all three platforms and
-  compares it with an independent reader (`/etc/machine-id`, `ioreg`, `reg query`).
-  Cross-user behavior (sticky, world-writable, and shared-group setgid directories with
-  two user IDs) was run locally in a private mount namespace; CI runs as one user.
+  namespace; the tests skip elsewhere), a holder and a contender also run in a real
+  fresh PID namespace and in the initial one, with a bind-mounted machine ID and boot
+  ID, so the contender looks like a second host built from the same image, and a
+  contender in a second fresh PID namespace stands in for a restarted container, with
+  equal, different, and missing instance IDs. CI's Linux jobs lift Ubuntu's AppArmor
+  restriction on unprivileged user namespaces and set `STRIF_REQUIRE_NAMESPACE_TESTS=1`,
+  which turns these skips into failures. CI does not run on cloned machines. CI reads
+  the real machine identifier on all three platforms and compares it with an independent
+  reader (`/etc/machine-id`, `ioreg`, `reg query`). Cross-user behavior (sticky,
+  world-writable, and shared-group setgid directories with two user IDs) was run locally
+  in a private mount namespace; CI runs as one user.
 
 ## Primary-Source References
 
@@ -686,15 +765,17 @@ above.
 | `boot_id` | non-empty text or `null` | Identifies the current OS boot. Linux: the contents of `/proc/sys/kernel/random/boot_id`, stripped: a UUID in lower-case hexadecimal, hyphenated 8-4-4-4-12 (36 characters). macOS: `sysctl kern.bootsessionuuid`, the same layout in upper case, or else `boot:<kern.boottime seconds>`. Windows: `boot:<int(now - GetTickCount64() / 1000)>` (Unix seconds), recorded for diagnosis only (rule 6 does not compare it on Windows). `null` if unavailable. A writer records the kernel's text exactly: one that gets the boot UUID another way (`sd_id128_get_boot()` formats it as 32 hex digits, and a UUID library can change its case) writes it in this form, or records `null`. Rule 6.2 takes no other form as an exact boot ID. |
 | `pidns` | non-empty text or `null` | Linux: the target of `readlink("/proc/self/ns/pid")` (such as `pid:[4026531836]`), recorded only when `/proc` belongs to the process's own PID namespace (see below). `null` on other platforms or if unavailable. |
 | `timens` | non-empty text or `null` | Linux: the target of `readlink("/proc/self/ns/time")` (such as `time:[4026531834]`). `null` on other platforms and on kernels without time namespaces. |
+| `instance_id` | non-empty text or `null` | The instance ID the writer was given (`instance_id=`, or else the `STRIF_LOCK_INSTANCE_ID` environment variable), exactly as given; `null` when none is set. See Instance IDs in Part 1. |
 | `create_time` | finite number `> 0`, or `null` | The process's start time in Unix seconds. Linux: `btime` from `/proc/stat` plus `start_ticks / sysconf(_SC_CLK_TCK)`. macOS: `pbi_start_tvsec + pbi_start_tvusec / 1e6` from `proc_pidinfo(PROC_PIDTBSDINFO)`. Windows: the creation time from `GetProcessTimes`, converted from FILETIME. |
 | `start_ticks` | `int >= 0`, or `null` | Linux only: field 22 (`starttime`) of `/proc/<pid>/stat`, in clock ticks since boot as seen from the writer's time namespace. `null` elsewhere. |
 
 A writer records every field so that its own reader accepts it: a node name that fails
 the text rule is recorded as `""` (never in local scope), and any other value that fails
-its rule as `null`. A writer must record `null` for `create_time` or `start_ticks`
-whenever it cannot compute the value exactly as defined (for `create_time`, within one
-second of the true start). An imprecise non-null value can make a live owner look
-recycled to a reader that applies the liveness rules below.
+its rule as `null`, except an invalid instance ID, which the caller chose: the call
+fails (`ValueError`) before anything is written. A writer must record `null` for
+`create_time` or `start_ticks` whenever it cannot compute the value exactly as defined
+(for `create_time`, within one second of the true start). An imprecise non-null value
+can make a live owner look recycled to a reader that applies the liveness rules below.
 
 **`machine_id` derivation.** The raw machine identifier is never stored: machine-id(5)
 asks that it be kept confidential, and on macOS it is the hardware UUID. A writer reads
@@ -741,6 +822,7 @@ and a reader treats every owner as unknown.
     "boot_id": "550e8400-e29b-41d4-a716-446655440000",
     "pidns": "pid:[4026531836]",
     "timens": "time:[4026531834]",
+    "instance_id": "worker-01",
     "create_time": 1766154600.125,
     "start_ticks": 987654
   }
@@ -774,6 +856,7 @@ after a failed or retried release it shows the time of that attempt.
     "boot_id": "550e8400-e29b-41d4-a716-446655440000",
     "pidns": "pid:[4026531836]",
     "timens": "time:[4026531834]",
+    "instance_id": "worker-01",
     "create_time": 1766154605.5,
     "start_ticks": 988100
   }
@@ -1000,18 +1083,26 @@ acquirer, the block's exit does nothing.
 A reader decides whether a valid owner is **alive**, **dead** (strictly proven), or
 **unknown**; only dead permits reclaiming. The rules, in order:
 
-1. **Scope.** The owner is in local scope only if `host` is non-empty and equals the
-   local node name, the `machine_id` values are equal (two `null` values are equal), the
-   `pidns` values match, both `boot_id` values are non-null and equal (two
-   `boot:<seconds>` values also match within ±5 seconds), and on Linux the `timens`
-   values are equal (`start_ticks` is reported relative to the reader's time namespace).
-   On Linux both `pidns` values must be non-null and equal, which also requires the
-   reader's `/proc` to belong to its own PID namespace (Part 2 owner schema); elsewhere
-   both are `null`. On Windows, which has no exact boot ID, both `machine_id` values must
-   instead be non-null (and equal), and `boot_id` is not compared: process creation times
-   there are absolute, so a PID reused after a reboot or a clock step shows a later start
-   (rule 4). An owner out of scope is unknown, unless rule 2 proves it dead.
-2. **Earlier boot.** If `host` is non-empty and equals the local node name, both
+1. **Scope.** The owner is in local scope only if it shares the reader's place: both
+   `instance_id` values are non-null and equal, or `host` is non-empty and equals the
+   local node name and the `machine_id` values are equal (two `null` values are equal).
+   It must also share the reader's PID namespace and boot: the `pidns` values match, both
+   `boot_id` values are non-null and equal (two `boot:<seconds>` values also match within
+   ±5 seconds), and on Linux the `timens` values are equal (`start_ticks` is reported
+   relative to the reader's time namespace). On Linux both `pidns` values must be
+   non-null and equal, which also requires the reader's `/proc` to belong to its own PID
+   namespace (Part 2 owner schema); elsewhere both are `null`. On Windows, which has no
+   exact boot ID, `boot_id` is not compared, and a scope by host name also needs both
+   `machine_id` values non-null: process creation times there are absolute, so a PID
+   reused after a reboot or a clock step shows a later start (rule 4). An owner out of
+   scope is unknown, unless rule 2 proves it dead.
+2. **Earlier run or boot.** If both `instance_id` values are non-null and equal, and
+   either both `boot_id` values are exact boot IDs (defined below) that differ or both
+   `pidns` values are non-null and differ, the owner belongs to an earlier run of the
+   reader's instance and is dead: by the instance ID contract (Instance IDs, in Part 1),
+   processes that hold one ID at the same time share a boot and a PID namespace. Neither
+   `host` nor `machine_id` is compared, since a pod can come back on another node.
+   Otherwise, if `host` is non-empty and equals the local node name, both
    `machine_id` values are non-null and equal, the `pidns` values match as above and, on
    Linux, name the initial PID namespace, and both `boot_id` values are exact kernel boot
    IDs that differ, the owner ran in an earlier boot of this machine and is dead. A boot
