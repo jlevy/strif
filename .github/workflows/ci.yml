@@ -129,8 +129,25 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --all-extras --all-groups
 
+      - name: Allow unprivileged user namespaces (Linux)
+        # The real-namespace lock tests run `unshare --map-root-user`, which Ubuntu's AppArmor
+        # policy denies to unprivileged users by default. Lift that on this throwaway runner,
+        # check that a user namespace now works, and make those tests fail instead of skip.
+        if: runner.os == 'Linux'
+        run: |
+          knob=kernel.apparmor_restrict_unprivileged_userns
+          if value="$(sysctl -n "$knob" 2>/dev/null)"; then
+            echo "$knob was $value"
+            sudo sysctl -w "$knob=0"
+          else
+            echo "$knob is not present on this runner"
+          fi
+          unshare --map-root-user --mount --uts --pid --fork --mount-proc true
+          echo "STRIF_REQUIRE_NAMESPACE_TESTS=1" >> "$GITHUB_ENV"
+
       - name: Run tests
-        run: uv run --locked pytest
+        # -rs prints the reason for every skipped test.
+        run: uv run --locked pytest -rs
 
   package:
     name: Build and smoke-test package
