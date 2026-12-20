@@ -511,8 +511,10 @@ conditional writes.
 - **Operator release.** `LockTimeoutError` names the holder and its token. Once you have
   confirmed that the holder process is no longer running, call
   `release_mkdir_lock(lock_path, token=...)` with that token (from the message,
-  `.holder_token`, or `<lock_path>/lock_info.json`). Never `rm -r` a lock directory: that
-  passes through the empty-directory state the note below forbids.
+  `.holder_token`, or `<lock_path>/lock_info.json`). Pass the token of the holder you
+  checked; never re-read the record at release time, which would name a successor if the
+  lock changed hands in between. Never `rm -r` a lock directory: that passes through the
+  empty-directory state the note below forbids.
 
 - **Owned by the acquiring process.** The lock is not reentrant: a nested acquire waits
   like any other contender. After `fork()`, the child neither holds nor releases the

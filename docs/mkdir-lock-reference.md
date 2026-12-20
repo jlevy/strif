@@ -562,9 +562,11 @@ call.
 
 1. **Valid record, holder gone.** Confirm out of band that the holder process is no
    longer running (the record names its `host` and `pid`), then call
-   `release_mkdir_lock(lock_path, token="<token from the record>")`. It releases only
-   that acquisition: a wrong or stale token returns `False` and leaves the lock, and a
-   repeat after success returns `False`. Never `rm -r` a lock directory: removing
+   `release_mkdir_lock(lock_path, token="<token from the record>")`, passing the token of
+   the holder you checked, never one re-read at release time (if the lock changed hands
+   in between, a fresh read names the successor). It releases only that acquisition: a
+   wrong or stale token returns `False` and leaves the lock, and a repeat after success
+   returns `False`. Never `rm -r` a lock directory: removing
    `lock_info.json` first leaves an empty directory at `lock_path`, which the next
    acquirer's rename silently replaces, and removing a directory that changed hands after
    you looked deletes a successor's lock.
