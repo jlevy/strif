@@ -24,7 +24,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import FrameType, SimpleNamespace
-from typing import Any, NoReturn, cast, final
+from typing import Any, Literal, NoReturn, cast, final
 
 import pytest
 
@@ -857,21 +857,23 @@ def test_windows_inspect_transient_oserror_race_and_owner_size_cap(
     """Windows fallback re-lstats on OSError and caps owner-<token>.json reads."""
     lock_path = tmp_path / "winrace.lock"
     h1 = acquire_mkdir_lock(lock_path, timeout=0.5)
-    real_open: Callable[..., Any] = Path.open
+    real_win_read = ml._win_read_regular_file
     injected = False
 
-    def race_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+    def race_win_read(
+        path: Path, max_bytes: int = ml._MAX_OWNER_BYTES
+    ) -> tuple[Literal["ok", "invalid", "oversized"], bytes | None]:
         nonlocal injected
-        if self == _owner_file(lock_path, h1.token) and not injected:
+        if path == _owner_file(lock_path, h1.token) and not injected:
             injected = True
             assert h1.release() is True
             raise PermissionError(errno.EACCES, "simulated WinError 32 during concurrent rename")
-        return real_open(self, *args, **kwargs)
+        return real_win_read(path, max_bytes)
 
     monkeypatch.setattr(ml, "_PINNED_DIR_HANDLES", False)
-    monkeypatch.setattr(Path, "open", race_open)
+    monkeypatch.setattr(ml, "_win_read_regular_file", race_win_read)
     insp = ml._inspect_lock_path(lock_path)
-    monkeypatch.setattr(Path, "open", real_open)
+    monkeypatch.setattr(ml, "_win_read_regular_file", real_win_read)
     assert not lock_path.exists()
     assert insp.kind == "absent"
 
@@ -1486,14 +1488,16 @@ def test_lease_release_raises_oserror_on_unreadable_lock_and_owner_file(
             owner_file.chmod(0o644)
             assert lease.release() is True
     else:
-        real_path_open: Callable[..., Any] = Path.open
+        real_win_read = ml._win_read_regular_file
 
-        def deny_owner_open(self: Path, *args: Any, **kwargs: Any) -> Any:
-            if self == _owner_file(lock_path, lease.token):
+        def deny_owner_read(
+            path: Path, max_bytes: int = ml._MAX_OWNER_BYTES
+        ) -> tuple[Literal["ok", "invalid", "oversized"], bytes | None]:
+            if path == _owner_file(lock_path, lease.token):
                 raise PermissionError("simulated Windows EACCES on owner file")
-            return real_path_open(self, *args, **kwargs)
+            return real_win_read(path, max_bytes)
 
-        monkeypatch.setattr(Path, "open", deny_owner_open)
+        monkeypatch.setattr(ml, "_win_read_regular_file", deny_owner_read)
         try:
             insp = ml._inspect_lock_path(lock_path)
             assert insp.kind == "unexpected"
@@ -1502,7 +1506,7 @@ def test_lease_release_raises_oserror_on_unreadable_lock_and_owner_file(
             with pytest.raises(OSError, match="simulated Windows EACCES"):
                 lease.release()
         finally:
-            monkeypatch.setattr(Path, "open", real_path_open)
+            monkeypatch.setattr(ml, "_win_read_regular_file", real_win_read)
             assert lease.release() is True
 
 
@@ -1590,13 +1594,23 @@ def test_windows_ctypes_ffi_signatures_64bit_handles_and_last_error(
         def __call__(self, *args: Any) -> Any:
             return self._impl(*args)
 
+    def _noop_zero(*_args: Any) -> int:
+        return 0
+
+    def _wait_timeout(_handle: int, _ms: int) -> int:
+        return 0x0000_0102
+
     @final
     class _FakeKernel32:
         def __init__(self) -> None:
             self.GetTickCount64 = _FakeFn(lambda: 123_456_000)
             self.OpenProcess = _FakeFn(self._open_process)
+            self.WaitForSingleObject = _FakeFn(_wait_timeout)
             self.GetExitCodeProcess = _FakeFn(self._get_exit_code)
             self.GetProcessTimes = _FakeFn(self._get_process_times)
+            self.CreateFileW = _FakeFn(_noop_zero)
+            self.GetFileInformationByHandle = _FakeFn(_noop_zero)
+            self.ReadFile = _FakeFn(_noop_zero)
             self.CloseHandle = _FakeFn(self._close_handle)
             self.FlushFileBuffers = _FakeFn(self._flush_file_buffers)
 
@@ -1659,6 +1673,11 @@ def test_windows_ctypes_ffi_signatures_64bit_handles_and_last_error(
         assert boot is not None and boot.startswith("boot:")
         assert windll_init_args == [("kernel32", True)]
         assert fake_k32.OpenProcess.restype is ctypes.c_void_p
+        assert fake_k32.WaitForSingleObject.argtypes == [ctypes.c_void_p, ctypes.c_uint32]
+        assert fake_k32.WaitForSingleObject.restype is ctypes.c_uint32
+        assert fake_k32.CreateFileW.restype is ctypes.c_void_p
+        assert fake_k32.GetFileInformationByHandle.restype is ctypes.c_int
+        assert fake_k32.ReadFile.restype is ctypes.c_int
         assert fake_k32.CloseHandle.argtypes == [ctypes.c_void_p]
         assert fake_k32.GetTickCount64.restype is ctypes.c_uint64
         assert fake_k32.FlushFileBuffers.argtypes == [ctypes.c_void_p]
@@ -3498,28 +3517,12 @@ def test_lost_rename_owner_file_io_errors_reconcile_and_preserve_other_holder(
         finally:
             assert other.release() is True
 
-    # Part 2 (Windows fallback path, exercised on all platforms): inject EIO/ESTALE on Path.open / fh.read.
+    # Part 2 (Windows fallback path, exercised on all platforms): inject EIO/ESTALE on owner read.
     win_lock = tmp_path / "g1_win.lock"
     real_rename = os.rename
-    real_path_open: Callable[..., Any] = Path.open
+    real_win_read = ml._win_read_regular_file
     win_dropped = False
     win_injected = False
-
-    @final
-    class _FailingReader:
-        def __init__(self, inner: Any) -> None:
-            self._inner = inner
-
-        def __enter__(self) -> _FailingReader:
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            self._inner.close()
-
-        def read(self, _n: int = -1) -> bytes:
-            nonlocal win_injected
-            win_injected = True
-            raise OSError(fault_errno, f"simulated {fault_errno} on fallback read")
 
     def win_drop_reply(
         src: os.PathLike[str] | str,
@@ -3534,26 +3537,26 @@ def test_lost_rename_owner_file_io_errors_reconcile_and_preserve_other_holder(
             win_dropped = True
             raise FileNotFoundError("simulated lost rename reply (fallback)")
 
-    def win_hook_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+    def win_hook_read(
+        path: Path, max_bytes: int = ml._MAX_OWNER_BYTES
+    ) -> tuple[Literal["ok", "invalid", "oversized"], bytes | None]:
         nonlocal win_injected
         if (
             win_dropped
             and not win_injected
-            and self.parent == win_lock
-            and self.name.startswith(LOCK_OWNER_FILE_PREFIX)
+            and path.parent == win_lock
+            and path.name.startswith(LOCK_OWNER_FILE_PREFIX)
         ):
-            if fault_point == "open":
-                win_injected = True
-                raise OSError(fault_errno, f"simulated {fault_errno} on fallback open")
-            return _FailingReader(real_path_open(self, *args, **kwargs))
-        return real_path_open(self, *args, **kwargs)
+            win_injected = True
+            raise OSError(fault_errno, f"simulated {fault_errno} on fallback {fault_point}")
+        return real_win_read(path, max_bytes)
 
     monkeypatch.setattr(ml, "_PINNED_DIR_HANDLES", False)
     monkeypatch.setattr("os.rename", win_drop_reply)
-    monkeypatch.setattr(Path, "open", win_hook_open)
+    monkeypatch.setattr(ml, "_win_read_regular_file", win_hook_read)
     with pytest.raises(OSError) as win_exc:
         acquire_mkdir_lock(win_lock, timeout=timeout)
-    monkeypatch.setattr(Path, "open", real_path_open)
+    monkeypatch.setattr(ml, "_win_read_regular_file", real_win_read)
     monkeypatch.setattr("os.rename", real_rename)
 
     assert win_exc.value.errno == fault_errno
@@ -6272,6 +6275,7 @@ def test_astra_stale_name_delayed_operator_never_displaces_successor(
         real_lstat = os.lstat
         real_listdir = os.listdir
         real_path_open: Callable[..., Any] = Path.open
+        real_win_read = ml._win_read_regular_file
         real_rename = os.rename
         successors: list[MkdirLock] = []
         stale_reads: list[str] = []
@@ -6339,6 +6343,14 @@ def test_astra_stale_name_delayed_operator_never_displaces_successor(
                 return real_path_open(stale_owner_path, *args, **kwargs)
             return real_path_open(self, *args, **kwargs)
 
+        def stale_win_read(
+            path: Path, max_bytes: int = ml._MAX_OWNER_BYTES
+        ) -> tuple[Literal["ok", "invalid", "oversized"], bytes | None]:
+            if serve_stale[0] and path == old_owner_path:
+                stale_reads.append("win_read")
+                return real_win_read(stale_owner_path, max_bytes)
+            return real_win_read(path, max_bytes)
+
         def delayed_b_rename(
             src: os.PathLike[str] | str,
             dst: os.PathLike[str] | str,
@@ -6372,6 +6384,7 @@ def test_astra_stale_name_delayed_operator_never_displaces_successor(
         monkeypatch.setattr("os.lstat", stale_lstat)
         monkeypatch.setattr("os.listdir", stale_listdir)
         monkeypatch.setattr(Path, "open", stale_path_open)
+        monkeypatch.setattr(ml, "_win_read_regular_file", stale_win_read)
         monkeypatch.setattr("os.rename", delayed_b_rename)
         try:
             assert release_mkdir_lock(lock_path, token=token_t) is False
@@ -6449,6 +6462,7 @@ def test_astra_windows_path_aliases_rejected_and_token_retirement_excludes_succe
     real_open = os.open
     real_io_open = io.open
     real_path_open = Path.open
+    real_win_read = ml._win_read_regular_file
     live_successors: list[MkdirLock] = []
     intercepted = [False]
 
@@ -6483,6 +6497,7 @@ def test_astra_windows_path_aliases_rejected_and_token_retirement_excludes_succe
     monkeypatch.setattr("os.open", _proxy(real_open))
     monkeypatch.setattr("io.open", _proxy(real_io_open))
     monkeypatch.setattr(Path, "open", _proxy(real_path_open))
+    monkeypatch.setattr(ml, "_win_read_regular_file", _proxy(real_win_read))
     monkeypatch.setattr("os.rename", move)
     try:
         # Delayed release via alias `q` for old token T returns False and spares S!
@@ -7601,14 +7616,14 @@ def test_inspect_posix_closes_dir_fd_before_rmdir_on_stale_readdir(
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("fault_point", ["lstat", "open"])
+@pytest.mark.parametrize("fault_point", ["lstat", "open", "win_read"])
 def test_inspect_win_retries_transient_permission_error_on_owner_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault_point: str
 ) -> None:
     """
     M2.3: `_inspect_lock_path_win()` retries transient Windows `PermissionError` (sharing
-    violation / `STATUS_DELETE_PENDING`) on `os.lstat(rec_path)` and `rec_path.open("rb")`
-    instead of immediately classifying the lock as `"unexpected"` (`holder_state="invalid"`).
+    violation / `STATUS_DELETE_PENDING`) on owner-record reads (`_win_read_regular_file`,
+    plus fallback `os.lstat` and `Path.open`) instead of reporting `"unexpected"`.
     """
     lock_path = tmp_path / f"win_perm_{fault_point}.lock"
     lease = acquire_mkdir_lock(lock_path)
@@ -7616,6 +7631,7 @@ def test_inspect_win_retries_transient_permission_error_on_owner_record(
 
     real_lstat = os.lstat
     real_path_open: Callable[..., Any] = Path.open
+    real_win_read = ml._win_read_regular_file
     failures_left = [2]
 
     def flaky_lstat(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> os.stat_result:
@@ -7637,11 +7653,22 @@ def test_inspect_win_retries_transient_permission_error_on_owner_record(
             raise PermissionError(errno.EACCES, "simulated WinError 32 on rec open", str(self))
         return real_path_open(self, *args, **kwargs)
 
+    def flaky_win_read(
+        path: Path, max_bytes: int = ml._MAX_OWNER_BYTES
+    ) -> tuple[Literal["ok", "invalid", "oversized"], bytes | None]:
+        if fault_point == "win_read" and path == owner_path and failures_left[0] > 0:
+            failures_left[0] -= 1
+            raise PermissionError(errno.EACCES, "simulated WinError 32 on CreateFileW", str(path))
+        return real_win_read(path, max_bytes)
+
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(ml, "_PINNED_DIR_HANDLES", False)
     monkeypatch.setattr(ml, "_WIN_RETRY_POLL_S", 0.0)
+    if fault_point in {"lstat", "open"}:
+        monkeypatch.setattr(ml, "_win_kernel32", lambda: None)
     monkeypatch.setattr("os.lstat", flaky_lstat)
     monkeypatch.setattr(Path, "open", flaky_path_open)
+    monkeypatch.setattr(ml, "_win_read_regular_file", flaky_win_read)
     try:
         insp = ml._inspect_lock_path(lock_path, raise_on_error=False)
     finally:
@@ -7947,3 +7974,325 @@ def test_linux_timens_distinguishes_enoent_from_eacces_and_prefers_thread_self(
     assert ml._probe_owner_liveness({**base_owner, "timens": "time:[9999999999]"}) is None
     assert ml._probe_owner_liveness({**base_owner, "timens": "time:[4026531834]"}) is False
     assert probed == [4242]
+
+
+def test_win_read_regular_file_kernel32_handle_verification_and_error_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    strif-ic5k: `_win_read_regular_file()` opens via `CreateFileW` with
+    `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` and `FILE_FLAG_OPEN_REPARSE_POINT`,
+    verifies attributes and size via `GetFileInformationByHandle`, reads bounded chunks via
+    `ReadFile`, maps Win32 error codes accurately, and always closes handles.
+    """
+    sample_path = tmp_path / "owner-sample.json"
+    invalid_handle = ctypes.c_void_p(-1).value
+    live_handle = 0x0000_0001_0000_0077
+    last_error_box = [0]
+    create_calls: list[tuple[Any, ...]] = []
+    closed_handles: list[int] = []
+
+    state: dict[str, Any] = {
+        "open_err": 0,
+        "info_ok": True,
+        "info_err": 0,
+        "attrs": 0x80,  # FILE_ATTRIBUTE_NORMAL
+        "size": 0,
+        "chunks": [],
+        "read_err": 0,
+    }
+
+    def _noop_zero(*_args: Any) -> int:
+        return 0
+
+    def _noop_one(*_args: Any) -> int:
+        return 1
+
+    @final
+    class _FakeFn:
+        def __init__(self, impl: Callable[..., Any]) -> None:
+            self.argtypes: Any = None
+            self.restype: Any = None
+            self._impl = impl
+
+        def __call__(self, *args: Any) -> Any:
+            return self._impl(*args)
+
+    @final
+    class _FakeKernel32:
+        def __init__(self) -> None:
+            self.GetTickCount64 = _FakeFn(_noop_one)
+            self.OpenProcess = _FakeFn(_noop_zero)
+            self.WaitForSingleObject = _FakeFn(_noop_zero)
+            self.GetExitCodeProcess = _FakeFn(_noop_zero)
+            self.GetProcessTimes = _FakeFn(_noop_zero)
+            self.CreateFileW = _FakeFn(self._create_file)
+            self.GetFileInformationByHandle = _FakeFn(self._get_file_info)
+            self.ReadFile = _FakeFn(self._read_file)
+            self.CloseHandle = _FakeFn(self._close_handle)
+            self.FlushFileBuffers = _FakeFn(_noop_one)
+
+        def _create_file(self, *args: Any) -> Any:
+            create_calls.append(args)
+            if state["open_err"]:
+                last_error_box[0] = state["open_err"]
+                return invalid_handle
+            return live_handle
+
+        def _get_file_info(self, handle: int, info_ptr: Any) -> int:
+            assert handle == live_handle
+            if not state["info_ok"]:
+                last_error_box[0] = state["info_err"]
+                return 0
+            ct_any: Any = ctypes
+            info_cls: Any = ml._win_by_handle_file_info_cls()
+            info: Any = ct_any.cast(info_ptr, ct_any.POINTER(info_cls)).contents
+            info.dwFileAttributes = state["attrs"]
+            size = int(state["size"])
+            info.nFileSizeHigh = (size >> 32) & 0xFFFF_FFFF
+            info.nFileSizeLow = size & 0xFFFF_FFFF
+            return 1
+
+        def _read_file(self, handle: int, buf: Any, to_read: int, nread_ptr: Any, _ovl: Any) -> int:
+            assert handle == live_handle
+            if state["read_err"]:
+                last_error_box[0] = state["read_err"]
+                return 0
+            chunks: list[bytes] = state["chunks"]
+            nread = ctypes.cast(nread_ptr, ctypes.POINTER(ctypes.c_uint32)).contents
+            if not chunks:
+                nread.value = 0
+                return 1
+            chunk = chunks.pop(0)
+            if len(chunk) > to_read:
+                chunks.insert(0, chunk[to_read:])
+                chunk = chunk[:to_read]
+            ctypes.memmove(buf, chunk, len(chunk))
+            nread.value = len(chunk)
+            return 1
+
+        def _close_handle(self, handle: int) -> int:
+            closed_handles.append(handle)
+            return 1
+
+    fake_k32 = _FakeKernel32()
+
+    def _fake_windll(_name: str, *, use_last_error: bool = False) -> _FakeKernel32:
+        del use_last_error
+        return fake_k32
+
+    def _fake_set_last_error(code: int) -> None:
+        last_error_box[0] = code
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_windll, raising=False)
+    monkeypatch.setattr(ctypes, "set_last_error", _fake_set_last_error, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error_box[0], raising=False)
+    ml._win_kernel32.cache_clear()
+    try:
+        # 1. Success across multiple ReadFile chunks + exact flags + CloseHandle.
+        state["size"] = 11
+        state["chunks"] = [b'{"ok":', b"true}"]
+        status, data = ml._win_read_regular_file(sample_path, max_bytes=64)
+        assert (status, data) == ("ok", b'{"ok":true}')
+        assert closed_handles == [live_handle]
+        assert len(create_calls) == 1
+        _p, access, share, _sa, disp, flags, _tmpl = create_calls[0]
+        assert access == ml._WIN_GENERIC_READ
+        assert share == ml._WIN_FILE_SHARE_ALL
+        assert disp == ml._WIN_OPEN_EXISTING
+        assert flags & ml._WIN_FILE_FLAG_OPEN_REPARSE_POINT
+
+        # 2. Reparse point rejected immediately on handle inspection + CloseHandle.
+        state["attrs"] = ml._FILE_ATTRIBUTE_REPARSE_POINT
+        assert ml._win_read_regular_file(sample_path, max_bytes=64) == ("invalid", None)
+        assert closed_handles[-1] == live_handle
+
+        # 3. Directory rejected immediately on handle inspection + CloseHandle.
+        state["attrs"] = ml._WIN_FILE_ATTRIBUTE_DIRECTORY
+        assert ml._win_read_regular_file(sample_path, max_bytes=64) == ("invalid", None)
+        assert closed_handles[-1] == live_handle
+
+        # 4. Oversized file via 64-bit nFileSizeHigh/nFileSizeLow rejected.
+        state["attrs"] = 0x80
+        state["size"] = (1 << 32) + 5
+        assert ml._win_read_regular_file(sample_path, max_bytes=64) == ("oversized", None)
+        assert closed_handles[-1] == live_handle
+
+        # 5. Oversized file growing during ReadFile rejected even when reported size <= max_bytes.
+        state["size"] = 8
+        state["chunks"] = [b"x" * 10, b"y" * 10]
+        assert ml._win_read_regular_file(sample_path, max_bytes=15) == ("oversized", None)
+        assert closed_handles[-1] == live_handle
+
+        # 6. Win32 error mapping: FILE_NOT_FOUND / PATH_NOT_FOUND -> FileNotFoundError.
+        for err in (ml._WIN_ERROR_FILE_NOT_FOUND, ml._WIN_ERROR_PATH_NOT_FOUND):
+            state["open_err"] = err
+            with pytest.raises(FileNotFoundError):
+                ml._win_read_regular_file(sample_path, max_bytes=64)
+
+        # 7. Win32 error mapping: ACCESS_DENIED / SHARING_VIOLATION -> PermissionError.
+        for err in (ml._WIN_ERROR_ACCESS_DENIED, ml._WIN_ERROR_SHARING_VIOLATION):
+            state["open_err"] = err
+            with pytest.raises(PermissionError):
+                ml._win_read_regular_file(sample_path, max_bytes=64)
+
+        # 8. Other Win32 errors -> OSError, and ReadFile failure still closes handle.
+        state["open_err"] = 23  # ERROR_CRC
+        with pytest.raises(OSError):
+            ml._win_read_regular_file(sample_path, max_bytes=64)
+
+        state["open_err"] = 0
+        state["size"] = 4
+        state["read_err"] = 23
+        before_close = len(closed_handles)
+        with pytest.raises(OSError):
+            ml._win_read_regular_file(sample_path, max_bytes=64)
+        assert len(closed_handles) == before_close + 1
+    finally:
+        ml._win_kernel32.cache_clear()
+
+
+def test_win_wait_for_single_object_detects_exit_code_259_and_handles_synchronize_denial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    strif-ic5k: `_platform_pid_info()` on Windows requests `QUERY_LIMITED | SYNCHRONIZE` first
+    and checks `WaitForSingleObject(handle, 0) == WAIT_OBJECT_0` so a dead process whose exit
+    code is literally `259` (`STILL_ACTIVE`) is detected as dead, while `ERROR_ACCESS_DENIED`
+    on `SYNCHRONIZE` gracefully falls back to `PROCESS_QUERY_LIMITED_INFORMATION`.
+    """
+    win_handle = 0x0000_0001_0000_0088
+    last_error_box = [0]
+    open_accesses: list[int] = []
+    wait_calls: list[int] = []
+    closed_handles: list[int] = []
+
+    mode: dict[str, Any] = {
+        "deny_sync": False,
+        "deny_query": False,
+        "wait_result": ml._WIN_WAIT_OBJECT_0,
+        "exit_code": ml._WIN_STILL_ACTIVE,  # literal 259!
+    }
+
+    def _noop_zero(*_args: Any) -> int:
+        return 0
+
+    def _noop_one(*_args: Any) -> int:
+        return 1
+
+    @final
+    class _FakeFn:
+        def __init__(self, impl: Callable[..., Any]) -> None:
+            self.argtypes: Any = None
+            self.restype: Any = None
+            self._impl = impl
+
+        def __call__(self, *args: Any) -> Any:
+            return self._impl(*args)
+
+    @final
+    class _FakeKernel32:
+        def __init__(self) -> None:
+            self.GetTickCount64 = _FakeFn(_noop_one)
+            self.OpenProcess = _FakeFn(self._open_process)
+            self.WaitForSingleObject = _FakeFn(self._wait)
+            self.GetExitCodeProcess = _FakeFn(self._get_exit_code)
+            self.GetProcessTimes = _FakeFn(self._get_process_times)
+            self.CreateFileW = _FakeFn(_noop_zero)
+            self.GetFileInformationByHandle = _FakeFn(_noop_zero)
+            self.ReadFile = _FakeFn(_noop_zero)
+            self.CloseHandle = _FakeFn(self._close)
+            self.FlushFileBuffers = _FakeFn(_noop_one)
+
+        def _open_process(self, access: int, _inherit: int, _pid: int) -> int:
+            open_accesses.append(access)
+            if (access & ml._WIN_SYNCHRONIZE) and mode["deny_sync"]:
+                last_error_box[0] = ml._WIN_ERROR_ACCESS_DENIED
+                return 0
+            if mode["deny_query"]:
+                last_error_box[0] = ml._WIN_ERROR_ACCESS_DENIED
+                return 0
+            return win_handle
+
+        def _wait(self, handle: int, timeout_ms: int) -> int:
+            assert handle == win_handle and timeout_ms == 0
+            wait_calls.append(handle)
+            return int(mode["wait_result"])
+
+        def _get_exit_code(self, handle: int, code_ptr: Any) -> int:
+            assert handle == win_handle
+            ctypes.cast(code_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value = int(
+                mode["exit_code"]
+            )
+            return 1
+
+        def _get_process_times(self, handle: int, c_ptr: Any, _e: Any, _k: Any, _u: Any) -> int:
+            assert handle == win_handle
+            ft_val = int((1700000000.5 + 11644473600.0) * 10_000_000)
+            ctypes.cast(c_ptr, ctypes.POINTER(ctypes.c_uint64)).contents.value = ft_val
+            return 1
+
+        def _close(self, handle: int) -> int:
+            closed_handles.append(handle)
+            return 1
+
+    fake_k32 = _FakeKernel32()
+
+    def _fake_windll(_name: str, *, use_last_error: bool = False) -> _FakeKernel32:
+        del use_last_error
+        return fake_k32
+
+    def _fake_set_last_error(code: int) -> None:
+        last_error_box[0] = code
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_windll, raising=False)
+    monkeypatch.setattr(ctypes, "set_last_error", _fake_set_last_error, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error_box[0], raising=False)
+    ml._win_kernel32.cache_clear()
+    try:
+        # 1. Exited process with literal exit code 259 (STILL_ACTIVE) is proven dead via WAIT_OBJECT_0.
+        assert ml._platform_pid_info(4242) == (False, None, None)
+        assert open_accesses == [ml._WIN_PROCESS_QUERY_LIMITED_INFORMATION | ml._WIN_SYNCHRONIZE]
+        assert wait_calls == [win_handle]
+        assert closed_handles == [win_handle]
+
+        # 2. ACCESS_DENIED on SYNCHRONIZE falls back to PROCESS_QUERY_LIMITED_INFORMATION without
+        #    calling WaitForSingleObject and still extracts GetProcessTimes cleanly.
+        open_accesses.clear()
+        wait_calls.clear()
+        mode["deny_sync"] = True
+        info = ml._platform_pid_info(4242)
+        assert info is not None and info[0] is True
+        assert info[1] is not None and abs(info[1] - 1700000000.5) < 1e-3
+        assert open_accesses == [
+            ml._WIN_PROCESS_QUERY_LIMITED_INFORMATION | ml._WIN_SYNCHRONIZE,
+            ml._WIN_PROCESS_QUERY_LIMITED_INFORMATION,
+        ]
+        assert wait_calls == []
+        assert closed_handles[-1] == win_handle
+
+        # 3. ACCESS_DENIED on both -> fail closed as alive (True, None, None).
+        open_accesses.clear()
+        mode["deny_query"] = True
+        assert ml._platform_pid_info(4242) == (True, None, None)
+        assert len(open_accesses) == 2
+    finally:
+        ml._win_kernel32.cache_clear()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires real Win32 CreateFileW")
+def test_win_read_regular_file_live_on_windows(tmp_path: Path) -> None:
+    """Exercise real Win32 CreateFileW + GetFileInformationByHandle + ReadFile on Windows."""
+    reg = tmp_path / "owner.json"
+    reg.write_bytes(b'{"hello":"win32"}')
+    assert ml._win_read_regular_file(reg, max_bytes=64) == ("ok", b'{"hello":"win32"}')
+    assert ml._win_read_regular_file(reg, max_bytes=4) == ("oversized", None)
+
+    subdir = tmp_path / "a_dir"
+    subdir.mkdir()
+    assert ml._win_read_regular_file(subdir, max_bytes=64) == ("invalid", None)
+
+    with pytest.raises(FileNotFoundError):
+        ml._win_read_regular_file(tmp_path / "missing.json", max_bytes=64)

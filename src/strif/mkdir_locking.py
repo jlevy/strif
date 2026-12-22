@@ -179,6 +179,7 @@ _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
 _PINNED_DIR_HANDLES = bool(
     _O_DIRECTORY
     and _O_NOFOLLOW
@@ -226,10 +227,21 @@ _MACOS_PROC_PIDTBSDINFO = 3
 _MACOS_PROC_BSDINFO_SIZE = 136
 _MACOS_SZOMB = 5
 
-# Windows OpenProcess / GetExitCodeProcess / FlushFileBuffers / FILETIME constants.
+# Windows OpenProcess / WaitForSingleObject / CreateFileW / FlushFileBuffers / FILETIME constants.
 _WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_SYNCHRONIZE = 0x0010_0000
+_WIN_WAIT_OBJECT_0 = 0x0000_0000
+_WIN_GENERIC_READ = 0x8000_0000
+_WIN_FILE_SHARE_ALL = 0x0000_0001 | 0x0000_0002 | 0x0000_0004
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000
+_WIN_FILE_FLAG_BACKUP_SEMANTICS = 0x0200_0000
+_WIN_FILE_ATTRIBUTE_DIRECTORY = 0x0000_0010
 _WIN_ERROR_INVALID_FUNCTION = 1
+_WIN_ERROR_FILE_NOT_FOUND = 2
+_WIN_ERROR_PATH_NOT_FOUND = 3
 _WIN_ERROR_ACCESS_DENIED = 5
+_WIN_ERROR_SHARING_VIOLATION = 32
 _WIN_ERROR_NOT_SUPPORTED = 50
 _WIN_ERROR_INVALID_PARAMETER = 87
 _WIN_STILL_ACTIVE = 259
@@ -336,6 +348,8 @@ def _win_kernel32() -> Any | None:
         k32.GetTickCount64.restype = ct.c_uint64
         k32.OpenProcess.argtypes = [ct.c_uint32, ct.c_int, ct.c_uint32]
         k32.OpenProcess.restype = ct.c_void_p
+        k32.WaitForSingleObject.argtypes = [ct.c_void_p, ct.c_uint32]
+        k32.WaitForSingleObject.restype = ct.c_uint32
         k32.GetExitCodeProcess.argtypes = [ct.c_void_p, c_uint32_p]
         k32.GetExitCodeProcess.restype = ct.c_int
         k32.GetProcessTimes.argtypes = [
@@ -346,6 +360,26 @@ def _win_kernel32() -> Any | None:
             c_uint64_p,
         ]
         k32.GetProcessTimes.restype = ct.c_int
+        k32.CreateFileW.argtypes = [
+            ct.c_wchar_p,
+            ct.c_uint32,
+            ct.c_uint32,
+            ct.c_void_p,
+            ct.c_uint32,
+            ct.c_uint32,
+            ct.c_void_p,
+        ]
+        k32.CreateFileW.restype = ct.c_void_p
+        k32.GetFileInformationByHandle.argtypes = [ct.c_void_p, ct.c_void_p]
+        k32.GetFileInformationByHandle.restype = ct.c_int
+        k32.ReadFile.argtypes = [
+            ct.c_void_p,
+            ct.c_void_p,
+            ct.c_uint32,
+            c_uint32_p,
+            ct.c_void_p,
+        ]
+        k32.ReadFile.restype = ct.c_int
         k32.CloseHandle.argtypes = [ct.c_void_p]
         k32.CloseHandle.restype = ct.c_int
         k32.FlushFileBuffers.argtypes = [ct.c_void_p]
@@ -353,6 +387,114 @@ def _win_kernel32() -> Any | None:
         return k32
     except (OSError, AttributeError):
         return None
+
+
+@functools.lru_cache(maxsize=1)
+def _win_by_handle_file_info_cls() -> Any:
+    """Lazily define Win32 `BY_HANDLE_FILE_INFORMATION` (52 bytes, 4-byte aligned DWORDs)."""
+    ct = _import_ctypes()
+    assert ct is not None
+
+    class _ByHandleFileInformation(ct.Structure):
+        _fields_: list[tuple[str, Any]] = [
+            ("dwFileAttributes", ct.c_uint32),
+            ("ftCreationTime_low", ct.c_uint32),
+            ("ftCreationTime_high", ct.c_uint32),
+            ("ftLastAccessTime_low", ct.c_uint32),
+            ("ftLastAccessTime_high", ct.c_uint32),
+            ("ftLastWriteTime_low", ct.c_uint32),
+            ("ftLastWriteTime_high", ct.c_uint32),
+            ("dwVolumeSerialNumber", ct.c_uint32),
+            ("nFileSizeHigh", ct.c_uint32),
+            ("nFileSizeLow", ct.c_uint32),
+            ("nNumberOfLinks", ct.c_uint32),
+            ("nFileIndexHigh", ct.c_uint32),
+            ("nFileIndexLow", ct.c_uint32),
+        ]
+
+    return _ByHandleFileInformation
+
+
+def _win_error_to_oserror(err: int, path: Path) -> OSError:
+    """Map a Win32 error code from `GetLastError()` to the matching Python `OSError` subclass."""
+    if err in {_WIN_ERROR_FILE_NOT_FOUND, _WIN_ERROR_PATH_NOT_FOUND}:
+        return FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+    if err in {_WIN_ERROR_ACCESS_DENIED, _WIN_ERROR_SHARING_VIOLATION}:
+        return PermissionError(errno.EACCES, f"Win32 error {err}", str(path))
+    return OSError(None, f"Win32 error {err}", str(path), err)
+
+
+def _win_read_regular_file(
+    path: Path, max_bytes: int = _MAX_OWNER_BYTES
+) -> tuple[Literal["ok", "invalid", "oversized"], bytes | None]:
+    """
+    Read a regular, non-reparse file `<= max_bytes` on Windows using `CreateFileW` with
+    `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` and
+    `FILE_FLAG_OPEN_REPARSE_POINT`, verifying `GetFileInformationByHandle` on the open
+    handle. Falls back to `os.lstat` + `open("rb")` off Windows or without `ctypes`.
+    """
+    if sys.platform == "win32":
+        ct = _import_ctypes()
+        k32 = _win_kernel32()
+        set_last_error = getattr(ct, "set_last_error", None) if ct is not None else None
+        get_last_error = getattr(ct, "get_last_error", None) if ct is not None else None
+        if (
+            ct is not None
+            and k32 is not None
+            and set_last_error is not None
+            and get_last_error is not None
+        ):
+            invalid_handle = ct.c_void_p(-1).value
+            set_last_error(0)
+            handle = k32.CreateFileW(
+                str(path),
+                _WIN_GENERIC_READ,
+                _WIN_FILE_SHARE_ALL,
+                None,
+                _WIN_OPEN_EXISTING,
+                _WIN_FILE_FLAG_OPEN_REPARSE_POINT | _WIN_FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+            if not handle or handle == invalid_handle:
+                raise _win_error_to_oserror(int(get_last_error()), path)
+            try:
+                info = _win_by_handle_file_info_cls()()
+                set_last_error(0)
+                if not k32.GetFileInformationByHandle(handle, ct.byref(info)):
+                    raise _win_error_to_oserror(int(get_last_error()), path)
+                attrs = int(info.dwFileAttributes)
+                if attrs & (_FILE_ATTRIBUTE_REPARSE_POINT | _WIN_FILE_ATTRIBUTE_DIRECTORY):
+                    return "invalid", None
+                size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+                if size > max_bytes:
+                    return "oversized", None
+                raw = bytearray()
+                while len(raw) <= max_bytes:
+                    to_read = max_bytes + 1 - len(raw)
+                    buf = ct.create_string_buffer(to_read)
+                    nread = ct.c_uint32(0)
+                    set_last_error(0)
+                    if not k32.ReadFile(handle, buf, to_read, ct.byref(nread), None):
+                        raise _win_error_to_oserror(int(get_last_error()), path)
+                    if nread.value == 0:
+                        break
+                    raw.extend(buf.raw[: nread.value])
+                if len(raw) > max_bytes:
+                    return "oversized", None
+                return "ok", bytes(raw)
+            finally:
+                k32.CloseHandle(handle)
+
+    rst = os.lstat(path)
+    if _is_symlink_or_reparse_point(rst) or not stat.S_ISREG(rst.st_mode):
+        return "invalid", None
+    if rst.st_size > max_bytes:
+        return "oversized", None
+    with path.open("rb") as fh:
+        raw_bytes = fh.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        return "oversized", None
+    return "ok", raw_bytes
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
@@ -657,15 +799,29 @@ def _platform_pid_info(
         if ct is None or k32 is None or set_last_error is None or get_last_error is None:
             return None
         set_last_error(0)
-        handle = k32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        has_sync = True
+        handle = k32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION | _WIN_SYNCHRONIZE, 0, pid)
         if not handle:
             err = int(get_last_error())
             if err == _WIN_ERROR_ACCESS_DENIED:
-                return True, None, None
-            if err == _WIN_ERROR_INVALID_PARAMETER:
+                has_sync = False
+                set_last_error(0)
+                handle = k32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+                if not handle:
+                    err = int(get_last_error())
+                    if err == _WIN_ERROR_ACCESS_DENIED:
+                        return True, None, None
+                    if err == _WIN_ERROR_INVALID_PARAMETER:
+                        return False, None, None
+                    return None
+            elif err == _WIN_ERROR_INVALID_PARAMETER:
                 return False, None, None
-            return None
+            else:
+                return None
         try:
+            # A signaled process handle proves exit even if the literal exit code is 259 (STILL_ACTIVE).
+            if has_sync and int(k32.WaitForSingleObject(handle, 0)) == _WIN_WAIT_OBJECT_0:
+                return False, None, None
             code = ct.c_uint32(0)
             if not k32.GetExitCodeProcess(handle, ct.byref(code)):
                 return True, None, None
@@ -1736,20 +1892,9 @@ def _verify_sidecar_dir_win(
         return "skip", None
     rec_path = dir_path / entry
     try:
-        rst = os.lstat(rec_path)
-        if (
-            _is_symlink_or_reparse_point(rst)
-            or not stat.S_ISREG(rst.st_mode)
-            or rst.st_size > _MAX_OWNER_BYTES
-        ):
+        read_status, raw = _win_read_regular_file(rec_path, _MAX_OWNER_BYTES)
+        if read_status != "ok" or raw is None:
             return "skip", None
-        if rst.st_size == 0:
-            return "abandoned", entry
-        with rec_path.open("rb") as fh:
-            raw = fh.read(_MAX_OWNER_BYTES + 1)
-        if len(raw) > _MAX_OWNER_BYTES:
-            return "skip", None
-        info = _parse_owner_record(raw, filename_token=file_token)
         live = os.lstat(dir_path)
     except OSError:
         return "skip", None
@@ -1759,6 +1904,9 @@ def _verify_sidecar_dir_win(
         or (st.st_ino != 0 and (live.st_dev, live.st_ino) != (st.st_dev, st.st_ino))
     ):
         return "skip", None
+    if len(raw) == 0:
+        return "abandoned", entry
+    info = _parse_owner_record(raw, filename_token=file_token)
     if info is None or not _owner_lock_name_matches(lock_path, locktmp, info.get("lock_name")):
         return "skip", None
     return "valid", entry
@@ -1925,11 +2073,10 @@ def _prune_verified_retire_file(
     ):
         return False
     try:
-        with file_path.open("rb") as fh:
-            raw = fh.read(_MAX_OWNER_BYTES + 1)
+        read_status, raw = _win_read_regular_file(file_path, _MAX_OWNER_BYTES)
     except OSError:
         return False
-    if len(raw) > _MAX_OWNER_BYTES:
+    if read_status != "ok" or raw is None:
         return False
     if raw:
         info = _parse_owner_record(raw)
@@ -2187,7 +2334,7 @@ def _prepare_stage_dir(
                     raise _StageVanishedError(exc) from exc
                 raise
         assert stage_dir is not None
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
         try:
             # Mode 0o664 (umask-masked) allows shared-group reclaimers under umask 002 to utime.
             fd = os.open(stage_dir / owner_name, flags, 0o664)
@@ -2500,19 +2647,18 @@ def _inspect_lock_path_win(lock_path: Path, *, raise_on_error: bool) -> _LockIns
         bad_result: _LockInspection | None = None
         for dp_attempt in range(_WIN_DELETE_PENDING_RETRIES):
             try:
-                rst = os.lstat(rec_path)
-                if _is_symlink_or_reparse_point(rst) or not stat.S_ISREG(rst.st_mode):
+                read_status, read_bytes = _win_read_regular_file(rec_path, _MAX_OWNER_BYTES)
+                if read_status == "invalid":
                     if not _still_same_dir():
                         return _LockInspection(kind="absent")
                     bad_result = _win_bad(f"invalid {entry}")
                     break
-                if rst.st_size > _MAX_OWNER_BYTES:
+                if read_status == "oversized":
                     if not _still_same_dir():
                         return _LockInspection(kind="absent")
                     bad_result = _win_bad(f"{entry} exceeds max size")
                     break
-                with rec_path.open("rb") as fh:
-                    raw = fh.read(_MAX_OWNER_BYTES + 1)
+                raw = read_bytes
                 break
             except PermissionError as exc:
                 if sys.platform == "win32" and dp_attempt + 1 < _WIN_DELETE_PENDING_RETRIES:
@@ -2851,18 +2997,10 @@ def _verify_retire_receipt(lock_path: Path, locktmp: Path, retire_name: str, *, 
 
     retire_path = locktmp / retire_name
     try:
-        st = os.lstat(retire_path)
-        if (
-            _is_symlink_or_reparse_point(st)
-            or not stat.S_ISREG(st.st_mode)
-            or st.st_size > _MAX_OWNER_BYTES
-        ):
-            return False
-        with retire_path.open("rb") as fh:
-            raw = fh.read(_MAX_OWNER_BYTES + 1)
+        read_status, raw = _win_read_regular_file(retire_path, _MAX_OWNER_BYTES)
     except OSError:
         return False
-    if len(raw) > _MAX_OWNER_BYTES:
+    if read_status != "ok" or raw is None:
         return False
     info = _parse_owner_record(raw)
     return (
