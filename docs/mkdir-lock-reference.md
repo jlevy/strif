@@ -125,15 +125,18 @@ wedge:
 | **`filelock.SoftFileLock`** (v4.x) | `O_CREAT \| O_EXCL` PID/start-token marker + `RENAME_EXCHANGE` takeover | Local POSIX/Win; create works on NFS/SMB but stale break disabled there | Safe unless deprecated `lifetime=` is set | Local dead-PID reclaim via `renameat2`/`renamex_np` (no `machine_id`, no zombie check, no NFS/SMB break) | Reentrant, async, sticky-`/tmp` hardened; 0-byte `SIGKILL` wedge, POSIX release `lstat`→`unlink` race |
 | **`filelock.StrictSoftFileLock`** (v4.x) | Sentinel + `.filelock/claims/` Lamport doorway via `os.link` (Win: `FileRenameInfo`) | Local NTFS/POSIX & NFSv3/v4 (`noac,lookupcache=none` required); fails on SMB, FAT/exFAT | Strict fail-closed (never auto-evicts) | Manual `force_break(claim_name)` only (even after local `SIGKILL`) | ABA-free, async, NFS-CI-verified; ~30+ syscalls, permanent clutter, no `LockLostError`, requires hard links |
 | **`filelock.SoftFileLease`** (v4.x) | Marker + daemon `utime` heartbeat + monotonic expiry (`on_compromise`) | Local POSIX/Win; expiry takeover disabled on NFS/SMB (needs `RENAME_EXCHANGE`) | Evicts paused live holders without fencing token | Automatic after `lease_duration` on local FS; local dead-PID reclaim | Live `on_compromise` callback & clock-skew immunity; not a mutex (no fencing), no NFS/SMB expiry |
-| **`flufl.lock`** | `link(2)` claim file + wall-clock lease; multi-file mutex | Local POSIX & NFS; fails (`ENOSYS`) without hard links (FAT/exFAT, some SMB/FUSE) | Evicts paused live holders without fencing | Automatic after wall-clock lease timeout | Built for NFS; vulnerable to unfenced pauses and cross-host clock skew |
-| **Git `.lock`** (`lockfile.c`) | `O_CREAT \| O_EXCL` `<target>.lock` committed by `rename`; single file | Local POSIX/Win, NFS, SMB | Strict fail-closed | `atexit`/signal cleanup only; manual removal after `SIGKILL` | Simple atomic single-file update; no automatic crash recovery |
+| **`flufl.lock`** (v10.0) | `link(2)` claim file + client-clock `utime` lease; multi-file mutex | Local POSIX & NFS; fails without hard links (FAT/exFAT, SMB/FUSE); Win `WinError 32` unlink traps | Evicts paused live holders; `_break()`/`unlock()` ABA can delete a live successor | Automatic after client-clock lease timeout (requires NTP; DST `mktime` hazard) | `psutil`/`atpublic` deps; not fork-safe; lost NFSv3 `LINK` reply raises `AlreadyLockedError` |
+| **`proper-lockfile`** (Node v4.1) | Empty `mkdir` dir + `utimes` heartbeat (`mtime` as owner cookie) | Local POSIX/Win, SMB; mixes server/client clocks on NFS with zero `ESTALE` handling | Evicts paused live holders; stale `rmdir` & unguarded `unlock`/`onExit` delete successors | Automatic after `stale` age (`>= 2 s`); no PID/host metadata | Simple Node API; empty dir cannot prevent stale-`rmdir` ABA or clock-skew theft |
+| **Git `.lock`** (`lockfile.c`) | `O_CREAT \| O_EXCL` `<target>.lock` committed by `rename`; single file | Local POSIX/Win, NFSv3+/SMB; lost `CREATE` reply strands `.lock` | Strict fail-closed | `atexit`/signal cleanup only; optional `~pid.lock` hint (`core.lockfilePid`), zero `SIGKILL` reclaim | Simple atomic single-file commit; `lockfile.c` globals are single-threaded |
 | **SQLite WAL** (or `filelock.ReadWriteLock`) | Local ACID DB / SQLite RW transactions | Fast local POSIX/Win only; corrupts/stalls mutable DBs on NFS/SMB | Transactional | Automatic local recovery | Supports RW locks & structured state; strictly host-local |
 | **Server DB / Object-Store CAS** | Server ACID, `If-None-Match` / `ifGenerationMatch`, or fenced RW log (`filelock.SoftReadWriteLock` on NFS) | FS-independent; required for `gcsfuse`/`s3fs` and multi-host failover | Safe with monotonic fencing tokens | Server transactions or fenced lease eviction | Required for object-store FUSE and cross-host failover; heavier operational footprint |
 
-Prefer `tox-dev/filelock` v4.x (verified against v4.7.0, commit `4e5a605`) when you need
-host-local kernel speed, `asyncio` integration, reader-writer locks (including
-`SoftReadWriteLock` with monotonic fencing on NFS/EFS), or untrusted multi-user
-sticky-`/tmp` co-tenancy.
+*(Verified firsthand against `tox-dev/filelock` v4.7.0 `4e5a605`, `flufl.lock` 10.0.0
+`12d06149`, `node-proper-lockfile` v4.1.2 `9f8c303c`, and Git `lockfile.c` `dec13ab6`.)*
+
+Prefer `tox-dev/filelock` v4.x when you need host-local kernel speed, `asyncio`
+integration, reader-writer locks (including `SoftReadWriteLock` with monotonic fencing
+on NFS/EFS), or untrusted multi-user sticky-`/tmp` co-tenancy.
 Prefer `strif.mkdir_lock` when you want one zero-dependency primitive across local
 POSIX/Windows, SMB, FAT/exFAT, and default-option NFSv3/v4 that combines fail-closed
 ABA-free exclusion, automatic local dead-owner and reboot recovery, `LockLostError`, and
