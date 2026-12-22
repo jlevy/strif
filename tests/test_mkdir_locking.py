@@ -93,7 +93,7 @@ def _dead_owner_identity(**overrides: object) -> dict[str, object]:
         "host": platform.node(),
         "boot_id": ml._local_boot_id(),
         "pidns": ml._local_pidns(),
-        "timens": ml._local_timens(),
+        "timens": ml._local_timens() or None,
         "machine_id": ml._local_machine_id(),
         "create_time": 1.0,
         "start_ticks": None,
@@ -774,7 +774,7 @@ def test_malformed_owner_json_huge_ints_and_deep_nesting_fail_closed(tmp_path: P
             "host": platform.node(),
             "boot_id": ml._local_boot_id(),
             "pidns": ml._local_pidns(),
-            "timens": ml._local_timens(),
+            "timens": ml._local_timens() or None,
             "machine_id": ml._local_machine_id(),
             "pid": os.getpid(),
             "create_time": 10**400,
@@ -963,7 +963,7 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
                 "host": platform.node(),
                 "boot_id": ml._local_boot_id(),
                 "pidns": ml._local_pidns(),
-                "timens": ml._local_timens(),
+                "timens": ml._local_timens() or None,
                 "machine_id": ml._local_machine_id(),
                 "pid": child.pid,
                 "create_time": child_ct,
@@ -995,7 +995,7 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
                 "host": platform.node(),
                 "boot_id": ml._local_boot_id(),
                 "pidns": ml._local_pidns(),
-                "timens": ml._local_timens(),
+                "timens": ml._local_timens() or None,
                 "machine_id": ml._local_machine_id(),
                 "pid": os.getpid(),
                 "create_time": my_create_time,
@@ -1020,7 +1020,7 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
                 "host": platform.node(),
                 "boot_id": ml._local_boot_id(),
                 "pidns": ml._local_pidns(),
-                "timens": ml._local_timens(),
+                "timens": ml._local_timens() or None,
                 "machine_id": ml._local_machine_id(),
                 "pid": os.getpid(),
                 "create_time": my_create_time - 30.0,
@@ -1131,7 +1131,7 @@ def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(
                 "host": platform.node(),
                 "boot_id": ml._local_boot_id(),
                 "pidns": None,
-                "timens": ml._local_timens(),
+                "timens": ml._local_timens() or None,
                 "machine_id": ml._local_machine_id(),
                 "pid": 2147483647,
                 "create_time": 100.0,
@@ -1158,7 +1158,7 @@ def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(
                 "host": platform.node(),
                 "boot_id": None,
                 "pidns": "pid:[4026531836]",
-                "timens": ml._local_timens(),
+                "timens": ml._local_timens() or None,
                 "machine_id": ml._local_machine_id(),
                 "pid": 2147483647,
                 "create_time": 100.0,
@@ -5211,7 +5211,7 @@ def test_earlier_boot_rule_takes_only_rfc4122_boot_uuids(
     monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
     monkeypatch.setattr(ml, "_local_boot_id", lambda: local_boot_id)
     monkeypatch.setattr(ml, "_local_pidns", pidns)
-    monkeypatch.setattr(ml, "_local_timens", lambda: None)
+    monkeypatch.setattr(ml, "_local_timens", lambda: ml._TIMENS_UNSUPPORTED if linux else None)
     monkeypatch.setattr(ml, "_probe_local_pid", record_probe)
     owner: dict[str, object] = {
         "pid": 4242,
@@ -5392,6 +5392,7 @@ _NS_CONTENDER_SCRIPT = (
     "import json, subprocess, sys\n"
     "from pathlib import Path\n"
     "lock, boot, mid = Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n"
+    "trust_bind_boot = len(sys.argv) > 4 and sys.argv[4] == '1'\n"
     "for value, target in ((boot, '/proc/sys/kernel/random/boot_id'), (mid, '/etc/machine-id')):\n"
     "    if value != '-':\n"
     "        view = lock.parent / f'{lock.name}.view-{Path(target).name}'\n"
@@ -5403,6 +5404,8 @@ _NS_CONTENDER_SCRIPT = (
     "            print(repr(exc), file=sys.stderr)\n"
     "            sys.exit(77)\n"
     "import strif.mkdir_locking as ml\n"
+    "if trust_bind_boot:\n"
+    "    ml._linux_boot_id_is_authentic = lambda _path: True\n"
     "from strif import LockTimeoutError, acquire_mkdir_lock\n"
     "try:\n"
     "    acquire_mkdir_lock(lock, timeout=1.0, poll_interval=0.02).release()\n"
@@ -5444,10 +5447,11 @@ _NS_DRIVER_SCRIPT = (
     "    if not live:\n"
     "        holder.kill()\n"
     "        holder.wait()\n"
-    "    boot = '11111111-2222-4333-8444-555555555555' if 'reboot' in name else '-'\n"
+    "    boot = '11111111-2222-4333-8444-555555555555' if ('reboot' in name or 'bind-boot' in name) else '-'\n"
+    "    trust_bind = '1' if 'reboot' in name else '0'\n"
     "    mid = 'fedcba9876543210fedcba9876543210' if 'other-machine' in name else '-'\n"
     "    c = subprocess.run(['unshare', '--mount', sys.executable, '-c',\n"
-    "                        contender_src, str(lock), boot, mid],\n"
+    "                        contender_src, str(lock), boot, mid, trust_bind],\n"
     "                       capture_output=True, text=True, timeout=60.0)\n"
     "    if c.returncode == 77 or c.stderr.startswith('unshare:'):\n"
     "        setup_failed(c.stderr)\n"
@@ -5550,13 +5554,20 @@ def test_initial_pid_namespace_still_reclaims_an_earlier_boot_owner(tmp_path: Pa
     if ml._local_pidns() != ml._INITIAL_PIDNS:
         _skip_namespace_test("the test process does not run in the initial PID namespace")
     out = _run_namespace_scenarios(
-        tmp_path / "host", fresh_pidns=False, scenarios=["dead-reboot", "live-same-boot"]
+        tmp_path / "host",
+        fresh_pidns=False,
+        scenarios=["dead-reboot", "live-same-boot", "dead-bind-boot"],
     )
     assert out["pidns"] == ml._INITIAL_PIDNS, out
     assert out["dead-reboot"]["contender"]["result"] == "acquired", out
     assert out["dead-reboot"]["operator_release"] is False, out
     assert out["live-same-boot"]["contender"]["result"] == "timeout", out
     assert out["live-same-boot"]["holder"] == "released", out
+    # A real bind mount over /proc/sys/kernel/random/boot_id (unmocked) fails closed even in
+    # the initial PID namespace: _local_boot_id() returns None and the dead lock is not reclaimed.
+    assert out["dead-bind-boot"]["contender"]["boot_id"] is None, out
+    assert out["dead-bind-boot"]["contender"]["result"] == "timeout", out
+    assert out["dead-bind-boot"]["operator_release"] is True, out
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission semantics")
@@ -7727,3 +7738,212 @@ def test_commit_posix_ebusy_onto_consecutive_absent_retries_with_backoff_until_d
     assert attempts[0] >= 4
     assert sleeps
     assert list(tmp_path.iterdir()) == []
+
+
+def test_linux_boot_id_authenticity_rejects_bind_mounts_and_unreadable_mountinfo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    strif-zmyw: `_linux_boot_id_is_authentic()` rejects bind-mounted `/proc/sys/kernel/random/boot_id`
+    (both foreign `st_dev` and procfs-on-procfs mountinfo entries), rejects symlinks and
+    unreadable `/proc/self/mountinfo`, and permits unrelated OCI read-only `/proc/sys` mounts.
+    """
+    boot_path = ml._LINUX_BOOT_ID_PATH
+    real_lstat = os.lstat
+    real_stat = os.stat
+    real_read_text = Path.read_text
+
+    boot_dev = [22]
+    proc_dev = [22]
+    boot_mode = [stat.S_IFREG | 0o444]
+    mountinfo_val: list[str | BaseException] = [
+        "23 1 0:22 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n"
+        "24 23 0:22 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw\n"
+    ]
+
+    def fake_lstat(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+        if dir_fd is None and Path(path) == boot_path:
+            return SimpleNamespace(st_dev=boot_dev[0], st_mode=boot_mode[0])
+        if dir_fd is None:
+            return real_lstat(path)
+        return real_lstat(path, dir_fd=dir_fd)
+
+    def fake_stat(path: os.PathLike[str] | str, *, dir_fd: int | None = None, **kwargs: Any) -> Any:
+        if dir_fd is None and Path(path) == ml._LINUX_PROC_PATH:
+            return SimpleNamespace(st_dev=proc_dev[0], st_mode=stat.S_IFDIR | 0o555)
+        if dir_fd is None:
+            return real_stat(path, **kwargs)
+        return real_stat(path, dir_fd=dir_fd, **kwargs)
+
+    def fake_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == ml._LINUX_MOUNTINFO_PATH:
+            val = mountinfo_val[0]
+            if isinstance(val, BaseException):
+                raise val
+            return val
+        if self == boot_path:
+            return "11111111-2222-4333-8444-555555555555\n"
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("os.lstat", fake_lstat)
+    monkeypatch.setattr("os.stat", fake_stat)
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    ml._local_boot_id.cache_clear()
+    try:
+        # 1. Authentic procfs boot_id (including OCI read-only /proc/sys mount) succeeds.
+        assert ml._linux_boot_id_is_authentic(boot_path) is True
+        assert ml._local_boot_id() == "11111111-2222-4333-8444-555555555555"
+
+        # 2. Foreign st_dev (e.g. ext4/tmpfs bind mount) fails closed -> None.
+        boot_dev[0] = 99
+        ml._local_boot_id.cache_clear()
+        assert ml._linux_boot_id_is_authentic(boot_path) is False
+        assert ml._local_boot_id() is None
+        boot_dev[0] = 22
+
+        # 3. Same st_dev (procfs-on-procfs bind mount) caught via /proc/self/mountinfo.
+        mountinfo_val[0] = (
+            "23 1 0:22 / /proc rw,relatime - proc proc rw\n"
+            "55 23 0:22 /sys/kernel/random/uuid /proc/sys/kernel/random/boot_id ro - proc proc rw\n"
+        )
+        ml._local_boot_id.cache_clear()
+        assert ml._linux_boot_id_is_authentic(boot_path) is False
+        assert ml._local_boot_id() is None
+
+        # 4. Octal-escaped mountinfo entry matching boot_id path also fails closed.
+        mountinfo_val[0] = (
+            "55 23 0:22 /uuid /proc/sys/kernel/random/boot\\137id ro - proc proc rw\n"
+        )
+        ml._local_boot_id.cache_clear()
+        assert ml._linux_boot_id_is_authentic(boot_path) is False
+        assert ml._local_boot_id() is None
+
+        # 5. Unreadable /proc/self/mountinfo fails closed -> None.
+        mountinfo_val[0] = PermissionError(errno.EACCES, "denied", "/proc/self/mountinfo")
+        ml._local_boot_id.cache_clear()
+        assert ml._linux_boot_id_is_authentic(boot_path) is False
+        assert ml._local_boot_id() is None
+
+        # 6. Symlink at boot_id fails closed -> None.
+        mountinfo_val[0] = "23 1 0:22 / /proc rw - proc proc rw\n"
+        boot_mode[0] = stat.S_IFLNK | 0o777
+        ml._local_boot_id.cache_clear()
+        assert ml._linux_boot_id_is_authentic(boot_path) is False
+        assert ml._local_boot_id() is None
+    finally:
+        ml._local_boot_id.cache_clear()
+
+
+def test_procfs_status_and_stat_split_strictly_on_newline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    strif-zmyw: `_nstgid_names_only()` and `_linux_boot_time_s()` split strictly on `'\\n'`,
+    never `.splitlines()`, so embedded `\\r` / `\\x0b` / `\\u2028` in task names cannot spoof fields.
+    """
+    for sep in ("\r", "\x0b", "\x0c", "\x1c", "\u2028", "\u2029"):
+        spoofed_outer = f"Name:\tfoo{sep}NStgid:\t1\nNStgid:\t4242\t1\n"
+        assert ml._nstgid_names_only(spoofed_outer, 1) is False, repr(sep)
+        spoofed_missing = f"Name:\tfoo{sep}NStgid:\t1\nState:\tR\n"
+        assert ml._nstgid_names_only(spoofed_missing, 1) is None, repr(sep)
+
+    real_read_text = Path.read_text
+
+    def fake_stat_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.as_posix() == "/proc/stat":
+            return "cpu 0 0\rbtime 1\nbtime 1700001234\n"
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_stat_text)
+    assert ml._linux_boot_time_s() == 1700001234
+
+
+def test_linux_timens_distinguishes_enoent_from_eacces_and_prefers_thread_self(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    strif-zmyw: `_local_timens()` reads `/proc/thread-self/ns/time` (fallback `/proc/self/ns/time`
+    only on `FileNotFoundError`), returns `_TIMENS_UNSUPPORTED` on `ENOENT` (kernel < 5.6),
+    and returns `None` on `EACCES`/error so `_probe_owner_liveness()` fails closed.
+    """
+    readlink_calls: list[str] = []
+    responses: dict[str, str | BaseException] = {}
+
+    def fake_readlink(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> str:
+        del dir_fd
+        key = os.fspath(path)
+        readlink_calls.append(key)
+        val = responses[key]
+        if isinstance(val, BaseException):
+            raise val
+        return val
+
+    probed: list[object] = []
+
+    def record_probe(pid: object, **_kwargs: object) -> bool:
+        probed.append(pid)
+        return False
+
+    def fake_pidns(**_kw: object) -> str:
+        return ml._INITIAL_PIDNS
+
+    def fake_times(_pid: int, **_kw: object) -> tuple[None, None]:
+        return None, None
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("os.readlink", fake_readlink)
+    monkeypatch.setattr(platform, "node", lambda: "worker-01.example")
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: _LINUX_BOOT_ID)
+    monkeypatch.setattr(ml, "_local_pidns", fake_pidns)
+    monkeypatch.setattr(ml, "_procfs_is_own_pidns", lambda: True)
+    monkeypatch.setattr(ml, "_process_identity_times", fake_times)
+    monkeypatch.setattr(ml, "_probe_local_pid", record_probe)
+
+    base_owner: dict[str, object] = {
+        "pid": 4242,
+        "host": "worker-01.example",
+        "machine_id": "a" * 32,
+        "boot_id": _LINUX_BOOT_ID,
+        "pidns": ml._INITIAL_PIDNS,
+        "timens": None,
+        "create_time": None,
+        "start_ticks": None,
+    }
+
+    # (a) EACCES on /proc/thread-self/ns/time does NOT fall back and fails closed even for timens=None.
+    responses.clear()
+    responses["/proc/thread-self/ns/time"] = PermissionError(errno.EACCES, "denied")
+    responses["/proc/self/ns/time"] = "time:[4026531834]"
+    readlink_calls.clear()
+    assert ml._local_timens() is None
+    assert readlink_calls == ["/proc/thread-self/ns/time"]
+    assert ml._probe_owner_liveness({**base_owner, "timens": None}) is None
+    assert ml._probe_owner_liveness({**base_owner, "timens": "time:[4026531834]"}) is None
+    assert ml._build_owner_identity()["timens"] is None
+    assert probed == []
+
+    # (b) ENOENT on both paths (kernel < 5.6) returns _TIMENS_UNSUPPORTED, emits None in JSON,
+    #     and matches owner["timens"] is None (while rejecting non-null timens).
+    responses["/proc/thread-self/ns/time"] = FileNotFoundError(errno.ENOENT, "missing")
+    responses["/proc/self/ns/time"] = FileNotFoundError(errno.ENOENT, "missing")
+    readlink_calls.clear()
+    assert ml._local_timens() == ml._TIMENS_UNSUPPORTED
+    assert readlink_calls == ["/proc/thread-self/ns/time", "/proc/self/ns/time"]
+    assert ml._build_owner_identity()["timens"] is None
+    assert ml._probe_owner_liveness({**base_owner, "timens": "time:[4026531834]"}) is None
+    assert ml._probe_owner_liveness({**base_owner, "timens": None}) is False
+    assert probed == [4242]
+
+    # (c) ENOENT on thread-self falls back to /proc/self/ns/time; real "time:[...]" matches
+    #     identical timens and fails closed on mismatch or None.
+    probed.clear()
+    responses["/proc/thread-self/ns/time"] = FileNotFoundError(errno.ENOENT, "missing")
+    responses["/proc/self/ns/time"] = "time:[4026531834]"
+    assert ml._local_timens() == "time:[4026531834]"
+    assert ml._build_owner_identity()["timens"] == "time:[4026531834]"
+    assert ml._probe_owner_liveness({**base_owner, "timens": None}) is None
+    assert ml._probe_owner_liveness({**base_owner, "timens": "time:[9999999999]"}) is None
+    assert ml._probe_owner_liveness({**base_owner, "timens": "time:[4026531834]"}) is False
+    assert probed == [4242]

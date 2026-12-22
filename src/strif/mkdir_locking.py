@@ -205,6 +205,12 @@ _MAX_POSIX_PID = 0x7FFF_FFFF
 _MAX_WIN_PID = 0xFFFF_FFFF
 # Fixed inode number for Linux's initial PID namespace (PROC_PID_INIT_INO / PID_NS_INIT_INO).
 _INITIAL_PIDNS = f"pid:[{0xEFFFFFFC}]"
+# Sentinel returned by `_local_timens()` when Linux reports ENOENT (kernel < 5.6, no timens).
+_TIMENS_UNSUPPORTED = ""
+_LINUX_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+_LINUX_PROC_PATH = Path("/proc")
+_LINUX_MOUNTINFO_PATH = Path("/proc/self/mountinfo")
+_MOUNTINFO_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 
 # Keyed machine_id derivation (HMAC-SHA256 truncated to 32 lowercase hex digits).
 _MACHINE_ID_HMAC_MESSAGE = b"strif.mkdir_lock/v1.0 machine_id"
@@ -349,14 +355,44 @@ def _win_kernel32() -> Any | None:
         return None
 
 
+def _unescape_mountinfo_path(raw: str) -> str:
+    """Decode octal escapes (e.g. `\\040`) used in `/proc/self/mountinfo` mount points."""
+    return _MOUNTINFO_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def _linux_boot_id_is_authentic(boot_id_path: Path) -> bool:
+    """
+    Return `True` iff `boot_id_path` is a regular file on `/proc`'s filesystem and is not
+    covered by a mount point in `/proc/self/mountinfo`.
+    """
+    try:
+        st = os.lstat(boot_id_path)
+        if not stat.S_ISREG(st.st_mode) or st.st_dev != os.stat(_LINUX_PROC_PATH).st_dev:
+            return False
+        mountinfo = _LINUX_MOUNTINFO_PATH.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return False
+    target = boot_id_path.as_posix()
+    for line in mountinfo.split("\n"):
+        if not line:
+            continue
+        fields = line.split(" ", 5)
+        if len(fields) < 5:
+            continue
+        mp = fields[4]
+        if mp == target or _unescape_mountinfo_path(mp) == target:
+            return False
+    return True
+
+
 @functools.lru_cache(maxsize=1)
 def _local_boot_id() -> str | None:
     """Return an identifier for the current OS boot session, or `None` if unavailable."""
     if sys.platform.startswith("linux"):
+        if not _linux_boot_id_is_authentic(_LINUX_BOOT_ID_PATH):
+            return None
         with contextlib.suppress(OSError):
-            return (
-                Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
-            )
+            return _LINUX_BOOT_ID_PATH.read_text(encoding="utf-8").strip() or None
         return None
     if sys.platform == "darwin":
         ct = _import_ctypes()
@@ -485,7 +521,7 @@ def _is_earlier_boot_of_this_machine(
 
 def _nstgid_names_only(status: str, pid: int) -> bool | None:
     """Return whether `NStgid:` in `/proc/self/status` lists exactly `[str(pid)]`, else `None`."""
-    for line in status.splitlines():
+    for line in status.split("\n"):
         if line.startswith("NStgid:"):
             return line.split()[1:] == [str(pid)]
     return None
@@ -517,17 +553,27 @@ def _local_pidns(*, procfs_known_own: bool = False) -> str | None:
 
 
 def _local_timens() -> str | None:
-    """Return the current Linux time namespace identifier, or `None`."""
-    if sys.platform.startswith("linux"):
-        with contextlib.suppress(OSError):
-            return os.readlink("/proc/self/ns/time") or None
-    return None
+    """
+    Return the current Linux time namespace identifier (`"time:[...]"`),
+    `_TIMENS_UNSUPPORTED` (`""`) on kernels without time namespaces (`ENOENT`),
+    or `None` on non-Linux platforms or when reading the namespace fails (`EACCES`, etc.).
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    for ns_path in ("/proc/thread-self/ns/time", "/proc/self/ns/time"):
+        try:
+            return os.readlink(ns_path) or None
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+    return _TIMENS_UNSUPPORTED
 
 
 def _linux_boot_time_s() -> int | None:
     """Read `btime` from `/proc/stat` without caching so NTP steps are reflected."""
     with contextlib.suppress(OSError, ValueError, IndexError):
-        for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").split("\n"):
             if line.startswith("btime "):
                 return int(line.split()[1])
     return None
@@ -857,8 +903,13 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
                 host, machine_id, cur_pidns, rec_boot, cur_boot
             )
             return False if earlier else None
-        if linux and owner.get("timens") != _local_timens():
-            return None
+        if linux:
+            local_timens = _local_timens()
+            if local_timens is None:
+                return None
+            expected_timens = None if local_timens == _TIMENS_UNSUPPORTED else local_timens
+            if owner.get("timens") != expected_timens:
+                return None
     return _probe_local_pid(owner.get("pid"), **_owner_pid_probe_args(owner))
 
 
