@@ -14,6 +14,7 @@ import logging
 import os
 import pickle
 import platform
+import random
 import re
 import shutil
 import stat
@@ -7430,12 +7431,12 @@ def test_retire_lock_caps_retry_window_at_win_retry_s_and_yields_to_poll_interva
             return real_rename(src, dst)
         return real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-    def fixed_uniform(_a: float, _b: float) -> float:
+    def fixed_jitter() -> float:
         return 1.0
 
     monkeypatch.setattr(time, "monotonic", fake_monotonic)
     monkeypatch.setattr(time, "sleep", fake_sleep)
-    monkeypatch.setattr(ml.random, "uniform", fixed_uniform)
+    monkeypatch.setattr(ml, "_poll_jitter", fixed_jitter)
     monkeypatch.setattr("os.rename", deny_retire_rename)
 
     # 1. Direct `_retire_lock()` call with a far-future retry_deadline stops at _WIN_RETRY_S.
@@ -7718,12 +7719,12 @@ def test_commit_posix_ebusy_onto_consecutive_absent_retries_with_backoff_until_d
             return real_rename(src, dst)
         return real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-    def fixed_uniform(_a: float, _b: float) -> float:
+    def fixed_jitter() -> float:
         return 1.0
 
     monkeypatch.setattr(time, "monotonic", fake_monotonic)
     monkeypatch.setattr(time, "sleep", fake_sleep)
-    monkeypatch.setattr(ml.random, "uniform", fixed_uniform)
+    monkeypatch.setattr(ml, "_poll_jitter", fixed_jitter)
     monkeypatch.setattr("os.rename", transient_ebusy)
     try:
         lease = acquire_mkdir_lock(lock_path, timeout=0.5, poll_interval=0.05)
@@ -7754,7 +7755,7 @@ def test_commit_posix_ebusy_onto_consecutive_absent_retries_with_backoff_until_d
 
     monkeypatch.setattr(time, "monotonic", fake_monotonic)
     monkeypatch.setattr(time, "sleep", fake_sleep)
-    monkeypatch.setattr(ml.random, "uniform", fixed_uniform)
+    monkeypatch.setattr(ml, "_poll_jitter", fixed_jitter)
     monkeypatch.setattr("os.rename", persistent_ebusy)
     try:
         with pytest.raises(LockTimeoutError) as exc_info:
@@ -8296,3 +8297,201 @@ def test_win_read_regular_file_live_on_windows(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         ml._win_read_regular_file(tmp_path / "missing.json", max_bytes=64)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX umask and mode bits")
+def test_lock_and_locktmp_dirs_are_never_world_writable_under_umask_000(tmp_path: Path) -> None:
+    """strif-165v: `0o775` dir creation keeps `.locktmp` and `<lock>` non-world-writable even at umask 0."""
+    lock_path = tmp_path / "umask_zero.lock"
+    old_umask = os.umask(0)
+    try:
+        locktmp = ml._ensure_locktmp_dir(lock_path)
+        assert not (os.lstat(locktmp).st_mode & stat.S_IWOTH)
+        lease = acquire_mkdir_lock(lock_path, timeout=0.0)
+        try:
+            assert not (os.lstat(lock_path).st_mode & stat.S_IWOTH)
+        finally:
+            assert lease.release() is True
+    finally:
+        os.umask(old_umask)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(not ml._PINNED_DIR_HANDLES, reason="requires POSIX dir_fd pinning")
+def test_bsd_nofollow_emlink_treated_as_symlink_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """strif-165v: FreeBSD `EMLINK` (and NetBSD `EFTYPE`) from `O_NOFOLLOW` are treated like `ELOOP`."""
+    lock_path = tmp_path / "bsd_emlink.lock"
+    lease = acquire_mkdir_lock(lock_path)
+    owner_name = f"{LOCK_OWNER_FILE_PREFIX}{lease.token}.json"
+    real_open = os.open
+
+    def emlink_on_target(target_match: Callable[[os.PathLike[str] | str, int | None], bool]) -> Any:
+        def wrapped(
+            path: os.PathLike[str] | str,
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            if target_match(path, dir_fd):
+                raise OSError(errno.EMLINK, "simulated FreeBSD O_NOFOLLOW symlink", os.fspath(path))
+            if dir_fd is None:
+                return real_open(path, flags, mode)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        return wrapped
+
+    # 1. `_inspect_lock_path_posix` classifies EMLINK on lock_path as `not_a_dir`.
+    monkeypatch.setattr(
+        "os.open", emlink_on_target(lambda p, fd: fd is None and Path(p) == lock_path)
+    )
+    insp, fd = ml._inspect_lock_path_posix(lock_path, raise_on_error=True, keep_fd=False)
+    assert insp.kind == "not_a_dir" and fd == -1
+
+    # 2. `_ensure_and_pin_locktmp_fd` raises NotADirectoryError on EMLINK.
+    locktmp = _locktmp(lock_path)
+    locktmp.mkdir()
+    monkeypatch.setattr(
+        "os.open", emlink_on_target(lambda p, fd: fd is None and Path(p) == locktmp)
+    )
+    with pytest.raises(NotADirectoryError):
+        ml._ensure_and_pin_locktmp_fd(lock_path)
+
+    # 3. `_read_regular_file_fd` treats EMLINK on owner file as non-fatal `"error"` even with raise_on_error.
+    monkeypatch.setattr(
+        "os.open", emlink_on_target(lambda p, fd: fd is not None and p == owner_name)
+    )
+    dir_fd = real_open(lock_path, os.O_RDONLY)
+    try:
+        status, raw, _st, _detail = ml._read_regular_file_fd(
+            dir_fd, owner_name, raise_on_error=True
+        )
+        assert status == "error" and raw is None
+    finally:
+        os.close(dir_fd)
+
+    # 4. `_touch_dir_nofollow` returns False and `_remove_flat_dir` raises NotADirectoryError on EMLINK.
+    monkeypatch.setattr(
+        "os.open", emlink_on_target(lambda p, fd: fd is None and Path(p) == locktmp)
+    )
+    assert ml._touch_dir_nofollow(locktmp) is False
+    with pytest.raises(NotADirectoryError):
+        ml._remove_flat_dir(locktmp)
+
+    monkeypatch.undo()
+    locktmp.rmdir()
+    assert lease.release() is True
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_timing_rejects_bool_and_timeout_max_and_does_not_mutate_global_random(
+    tmp_path: Path,
+) -> None:
+    """
+    strif-165v: `_validate_timing()` rejects `bool` and values `> threading.TIMEOUT_MAX`,
+    and contended backoff jitter never advances global `random.getstate()`.
+    """
+    lock_path = tmp_path / "timing_prng.lock"
+    for bad_timeout, bad_poll in (
+        (True, 0.05),
+        (False, 0.05),
+        (0.1, True),
+        (0.1, False),
+        (threading.TIMEOUT_MAX + 1.0, 0.05),
+        (0.1, threading.TIMEOUT_MAX + 1.0),
+    ):
+        with pytest.raises(ValueError):
+            acquire_mkdir_lock(lock_path, timeout=bad_timeout, poll_interval=bad_poll)
+
+    # Contended acquisition sleeps with jitter without mutating global `random` state.
+    holder = acquire_mkdir_lock(lock_path)
+    try:
+        random.seed(123456)
+        state_before = random.getstate()
+        with pytest.raises(LockTimeoutError):
+            acquire_mkdir_lock(lock_path, timeout=0.04, poll_interval=0.005)
+        assert random.getstate() == state_before
+    finally:
+        assert holder.release() is True
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_prune_expired_sidecars_caps_work_per_acquire_and_drains_across_passes(
+    tmp_path: Path,
+) -> None:
+    """strif-165v: `_prune_expired_sidecars()` caps per-call work to 64 expired entries."""
+    lock_path = tmp_path / "prune_cap.lock"
+    locktmp = _locktmp(lock_path)
+    locktmp.mkdir()
+    now_s = time.time() + 1000.0
+    total = 80
+    for i in range(total):
+        tok = f"20260101T000000Z-{i:06d}-cap{i:03d}"
+        if i % 2 == 0:
+            stage = locktmp / f"stage-{tok}"
+            stage.mkdir()
+            (stage / f"{LOCK_OWNER_FILE_PREFIX}{tok}.json").write_bytes(b"")
+        else:
+            (locktmp / f"retire-{tok}.json").write_bytes(b"")
+
+    assert len(list(locktmp.iterdir())) == total
+    # Pass 1 processes at most 64 expired candidates, leaving 16 for the next acquire.
+    assert ml._prune_expired_sidecars(lock_path, 300.0, now_s=now_s) is True
+    remaining = len(list(locktmp.iterdir()))
+    assert remaining == total - ml._MAX_PRUNE_CANDIDATES_PER_ACQUIRE
+
+    # Pass 2 drains the remaining 16 and removes the now-empty `.locktmp/` directory.
+    assert ml._prune_expired_sidecars(lock_path, 300.0, now_s=now_s) is True
+    assert not locktmp.exists()
+
+
+def test_serialize_in_process_release_resets_after_native_c_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """strif-165v: `_serialize_in_process_release()` resets `_RELEASE_LOCKS` if PID changed via C fork."""
+    lock_path = tmp_path / "native_fork.lock"
+    stale_key = "stale-from-parent"
+    stale_lock = threading.RLock()
+    ml._RELEASE_LOCKS[stale_key] = (stale_lock, 1)
+    monkeypatch.setattr(ml, "_release_locks_pid", os.getpid() + 1)
+    try:
+        with ml._serialize_in_process_release(lock_path):
+            assert stale_key not in ml._RELEASE_LOCKS
+            assert ml._release_locks_pid == os.getpid()
+        assert ml._RELEASE_LOCKS == {}
+    finally:
+        ml._RELEASE_LOCKS.pop(stale_key, None)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sticky-parent semantics")
+def test_sticky_parent_reclaim_fails_closed_when_own_uid_equals_linux_overflowuid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    strif-165v: On Linux under a sticky parent (`S_ISVTX`), `_reclaim_dead_lock()` fails closed
+    when `own_uid == /proc/sys/kernel/overflowuid` even if `insp.uid == own_uid`.
+    """
+    lock_path = tmp_path / "sticky_overflow.lock"
+    dead_token = _tok("sticky-overflow")
+    _write_owner_record(lock_path, _dead_owner_record(dead_token, lock_name=lock_path.name))
+    insp = ml._inspect_lock_path(lock_path)
+    assert insp.kind == "valid"
+
+    def _always_sticky(_path: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ml, "_parent_is_sticky", _always_sticky)
+    monkeypatch.setattr(ml, "_linux_overflow_uid", lambda: 65534)
+
+    overflow_insp = dataclasses.replace(insp, uid=65534)
+    assert ml._reclaim_dead_lock(lock_path, overflow_insp, own_uid=65534) == "denied"
+    assert lock_path.is_dir()
+
+    # Non-overflow same UID under sticky parent is still reclaimed normally.
+    mapped_insp = dataclasses.replace(insp, uid=1000)
+    assert ml._reclaim_dead_lock(lock_path, mapped_insp, own_uid=1000) == "reclaimed"
+    assert not lock_path.exists()
+    assert list(tmp_path.iterdir()) == []

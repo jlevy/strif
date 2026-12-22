@@ -50,7 +50,6 @@ import logging
 import math
 import os
 import platform
-import random
 import re
 import secrets
 import stat
@@ -119,6 +118,14 @@ _LOCKTMP_CASE_FOLD = str.maketrans(
 )
 _LOCKTMP_RACE_RETRIES = 64
 _LOCKTMP_RACE_ERRNOS = frozenset({errno.ENOENT, errno.EINVAL, errno.ESTALE})
+_NOFOLLOW_ERRNOS: frozenset[int] = frozenset(
+    e for e in (errno.ELOOP, errno.EMLINK, getattr(errno, "EFTYPE", None)) if e is not None
+)
+_NOFOLLOW_OR_NONREG_ERRNOS: frozenset[int] = _NOFOLLOW_ERRNOS | frozenset(
+    {errno.ENOTDIR, errno.EISDIR}
+)
+_MAX_PRUNE_CANDIDATES_PER_ACQUIRE = 64
+_LOCK_DIR_MODE = 0o775
 _STAGE_REFRESH_INTERVAL_S = _SIDECAR_RETENTION_S / 4.0
 _WIN_RETRY_S = 1.0
 _WIN_RETRY_POLL_S = 0.01
@@ -148,6 +155,7 @@ _ACL_XATTR_NAMES = frozenset(
 # `_fork_generation` in forked children prevents inherited handles from releasing the
 # parent's lock even when a PID-1 process forks into a new PID namespace (child PID == 1).
 _fork_generation: object = object()
+_release_locks_pid: int = os.getpid()
 _release_locks_guard = threading.RLock()
 _RELEASE_LOCKS: dict[str, tuple[threading.RLock, int]] = {}
 
@@ -160,10 +168,11 @@ def _after_fork_in_child() -> None:
     numeric PID collisions (PID 1 forking into a nested PID namespace). Fresh release
     locks ensure a lock held by another thread at `fork()` time never deadlocks in the child.
     """
-    global _fork_generation, _release_locks_guard
+    global _fork_generation, _release_locks_guard, _release_locks_pid
     _fork_generation = object()
     _release_locks_guard = threading.RLock()
     _RELEASE_LOCKS.clear()
+    _release_locks_pid = os.getpid()
 
 
 if hasattr(os, "register_at_fork"):
@@ -1308,12 +1317,31 @@ def _validate_lock_path(lock_path: str | os.PathLike[str]) -> Path:
 
 
 def _validate_timing(timeout: float, poll_interval: float) -> None:
-    if not math.isfinite(timeout) or timeout < 0:
-        raise ValueError(f"timeout must be a finite non-negative number, got {timeout!r}")
-    if not math.isfinite(poll_interval) or poll_interval < 0:
+    if (
+        isinstance(timeout, bool)
+        or not math.isfinite(timeout)
+        or timeout < 0
+        or timeout > threading.TIMEOUT_MAX
+    ):
         raise ValueError(
-            f"poll_interval must be a finite non-negative number, got {poll_interval!r}"
+            f"timeout must be a finite non-negative number <= {threading.TIMEOUT_MAX}, "
+            f"got {timeout!r}"
         )
+    if (
+        isinstance(poll_interval, bool)
+        or not math.isfinite(poll_interval)
+        or poll_interval < 0
+        or poll_interval > threading.TIMEOUT_MAX
+    ):
+        raise ValueError(
+            f"poll_interval must be a finite non-negative number <= {threading.TIMEOUT_MAX}, "
+            f"got {poll_interval!r}"
+        )
+
+
+def _poll_jitter() -> float:
+    """Return a uniform jitter multiplier in `[0.5, 1.5]` without mutating global `random` state."""
+    return 0.5 + secrets.randbelow(1001) / 1000.0
 
 
 #
@@ -1386,7 +1414,7 @@ def _ensure_locktmp_dir(lock_path: Path) -> Path:
     locktmp = _locktmp_dir(lock_path)
     for attempt in range(_LOCKTMP_RACE_RETRIES):
         try:
-            _retry_win_permission(functools.partial(os.mkdir, locktmp))
+            _retry_win_permission(functools.partial(os.mkdir, locktmp, _LOCK_DIR_MODE))
             return locktmp
         except FileExistsError:
             try:
@@ -1422,7 +1450,7 @@ def _ensure_and_pin_locktmp_fd(lock_path: Path) -> tuple[Path, int]:
                 f"lock administration path is not a directory: {locktmp}"
             ) from None
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if exc.errno in _NOFOLLOW_ERRNOS:
                 raise NotADirectoryError(
                     f"lock administration path is not a directory: {locktmp}"
                 ) from exc
@@ -1534,8 +1562,16 @@ def _probe_fs_now(lock_path: Path) -> float:
 
 @contextlib.contextmanager
 def _serialize_in_process_release(lock_path: Path) -> Generator[None, None, None]:
+    global _release_locks_guard, _release_locks_pid
+    pid = os.getpid()
+    if _release_locks_pid != pid:
+        # Guard against native C `fork()` calls that bypass Python's `register_at_fork`.
+        _release_locks_guard = threading.RLock()
+        _RELEASE_LOCKS.clear()
+        _release_locks_pid = pid
+    guard_lock = _release_locks_guard
     key = os.path.normcase(os.path.join(os.path.realpath(lock_path.parent), lock_path.name))
-    with _release_locks_guard:
+    with guard_lock:
         entry = _RELEASE_LOCKS.get(key)
         if entry is None:
             guard = threading.RLock()
@@ -1547,7 +1583,7 @@ def _serialize_in_process_release(lock_path: Path) -> Generator[None, None, None
         with guard:
             yield
     finally:
-        with _release_locks_guard:
+        with guard_lock:
             entry = _RELEASE_LOCKS.get(key)
             if entry is not None and entry[0] is guard:
                 if entry[1] <= 1:
@@ -1576,7 +1612,7 @@ def _touch_dir_nofollow(path: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno in _NOFOLLOW_ERRNOS:
             return False
         try:
             st = os.lstat(path)
@@ -1620,7 +1656,7 @@ def _remove_flat_dir(detached: Path, *, owner_file: str | None = None) -> None:
         except FileNotFoundError:
             return
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if exc.errno in _NOFOLLOW_ERRNOS:
                 raise NotADirectoryError(f"refusing to remove symlink: {detached}") from exc
             raise
         try:
@@ -1772,7 +1808,7 @@ def _read_regular_file_fd(
     except FileNotFoundError:
         return "missing", None, None, f"missing {name}"
     except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
+        if exc.errno in _NOFOLLOW_OR_NONREG_ERRNOS:
             return "error", None, None, f"invalid {name}"
         if exc.errno == errno.ESTALE:
             return "estale", None, None, f"stale file handle for {name}"
@@ -2136,12 +2172,15 @@ def _prune_expired_sidecars(
     *,
     now_s: float | None = None,
     exclude_names: frozenset[str] = _EMPTY_NAMES,
+    max_entries: int | None = _MAX_PRUNE_CANDIDATES_PER_ACQUIRE,
 ) -> bool:
     """
     Prune `.<name>.locktmp/` protocol entries older than `retention_s` (Rule 5):
     `stage-<token>/` (detached via `clean-<id>/` first), `retire-<attempt_id>.json`
     (aged via `max(st_mtime, st_ctime)` on POSIX), and `clean-<id>/`. Non-matching names
     (including NFS `.nfs*`) are ignored and never touched. Never infers liveness.
+    Processes at most `max_entries` expired candidates per call (default 64) so a crash
+    storm cannot stall one acquisition.
     """
     locktmp = _locktmp_dir(lock_path)
     list_status, names = _list_locktmp_entries(locktmp)
@@ -2182,9 +2221,13 @@ def _prune_expired_sidecars(
         return False
 
     resolved_now = now_s if now_s is not None else _probe_fs_now(lock_path)
+    processed = 0
 
     for entry_path, kind, suffix_tok, est_mtime in dir_candidates:
         if (resolved_now - est_mtime) > retention_s:
+            if max_entries is not None and processed >= max_entries:
+                break
+            processed += 1
             with contextlib.suppress(OSError):
                 if _prune_verified_sidecar_dir(
                     lock_path,
@@ -2199,6 +2242,9 @@ def _prune_expired_sidecars(
 
     for name, est in retire_candidates:
         if _retire_receipt_age_s(est, resolved_now) > retention_s:
+            if max_entries is not None and processed >= max_entries:
+                break
+            processed += 1
             with contextlib.suppress(OSError):
                 if _prune_verified_retire_file(
                     lock_path,
@@ -2307,7 +2353,7 @@ def _prepare_stage_dir(
     ).encode("utf-8")
     owner_name = _owner_filename(token)
     candidate = _locktmp_dir(lock_path) / f"stage-{token}"
-    mkdir_op = functools.partial(os.mkdir, candidate)
+    mkdir_op = functools.partial(os.mkdir, candidate, _LOCK_DIR_MODE)
     stage_dir: Path | None = None
     fd = -1
     try:
@@ -2383,7 +2429,7 @@ def _inspect_lock_path_posix(
     except NotADirectoryError:
         return _LockInspection(kind="not_a_dir", detail="lock path is not a directory"), -1
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno in _NOFOLLOW_ERRNOS:
             return _LockInspection(kind="not_a_dir", detail="lock path is a symlink"), -1
         if raise_on_error:
             raise
@@ -2703,7 +2749,7 @@ def _inspect_lock_path_win(lock_path: Path, *, raise_on_error: bool) -> _LockIns
                 if raise_on_error:
                     raise read_error
                 return _win_bad(last_detail)
-            if read_error.errno in {errno.ELOOP, errno.ENOTDIR, errno.EISDIR}:
+            if read_error.errno in _NOFOLLOW_OR_NONREG_ERRNOS:
                 return _win_bad(f"invalid {entry}")
             if raise_on_error:
                 raise read_error
@@ -2816,6 +2862,15 @@ def _parent_is_sticky(lock_path: Path) -> bool:
         return bool(os.stat(lock_path.parent).st_mode & stat.S_ISVTX)
     except OSError:
         return False
+
+
+def _linux_overflow_uid() -> int | None:
+    """Return Linux `/proc/sys/kernel/overflowuid`, or `None` off Linux or if unreadable."""
+    if not sys.platform.startswith("linux"):
+        return None
+    with contextlib.suppress(OSError, ValueError):
+        return int(Path("/proc/sys/kernel/overflowuid").read_text(encoding="ascii").strip())
+    return None
 
 
 _TimeoutVerdict = Literal[
@@ -3249,9 +3304,16 @@ def _reclaim_dead_lock(
         return "failed"
     if (
         sys.platform != "win32"
-        and _is_other_users_lock(inspection, own_uid)
         and own_uid != 0
         and _parent_is_sticky(lock_path)
+        and (
+            _is_other_users_lock(inspection, own_uid)
+            or (
+                own_uid is not None
+                and (overflow_uid := _linux_overflow_uid()) is not None
+                and own_uid == overflow_uid
+            )
+        )
     ):
         return "denied"
     try:
@@ -3698,7 +3760,7 @@ def acquire_mkdir_lock(
                 raise _build_timeout_error(state, insp) from None
             remaining = state.deadline - time.monotonic()
             if remaining > 0 and state.poll_interval > 0:
-                time.sleep(min(state.poll_interval * random.uniform(0.5, 1.5), remaining))
+                time.sleep(min(state.poll_interval * _poll_jitter(), remaining))
     except BaseException as exc:
         if state.rename_attempted and state.stage_stat is not None:
             _rollback_failed_acquire(state, exc)

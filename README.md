@@ -2,7 +2,7 @@
 
 Strif is a zero-dependency library of 49 string, file, and concurrency utilities for
 modern Python (3.11+)—about 2,700 lines of compact core string and atomic-file helpers
-plus ~3,550 lines for the hardened cross-platform `mkdir_lock` module (~6,260 lines
+plus ~3,880 lines for the hardened cross-platform `mkdir_lock` module (~6,580 lines
 total).
 
 It is simply a few functions and tricks that have repeatedly shown value in various
