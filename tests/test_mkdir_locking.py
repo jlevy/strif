@@ -9810,8 +9810,59 @@ def test_linux_smb_transient_non_directory_lstat_is_rechecked(
     assert enotdir_hits == [1]
 
 
-def _always_smb(_path: Path) -> bool:
+def _always_true(_path: Path) -> bool:
     return True
+
+
+def _never_local(_path: Path) -> bool:
+    return False
+
+
+def test_refresh_does_not_list_or_touch_a_local_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only network drives show stale entries. Listing a large local directory is slow."""
+    calls: list[str] = []
+
+    def record(name: str) -> Callable[..., list[str]]:
+        def call(*_args: Any, **_kwargs: Any) -> list[str]:
+            calls.append(name)
+            return []
+
+        return call
+
+    monkeypatch.setattr("os.listdir", record("listdir"))
+    monkeypatch.setattr("os.utime", record("utime"))
+    monkeypatch.setattr(ml, "_is_verified_local_filesystem", _always_true)
+    ml._revalidate_parent_dir(tmp_path)
+    ml._drop_stale_dir_cache(tmp_path, tmp_path / "child")
+    assert calls == []
+    monkeypatch.setattr(ml, "_is_verified_local_filesystem", _never_local)
+    ml._revalidate_parent_dir(tmp_path)
+    assert "listdir" in calls
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux mountinfo")
+def test_mountinfo_carriage_return_cannot_forge_a_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The kernel does not escape `\\r` in mount paths, so it must not start a new line."""
+    forged = b"7 1 0:7 /evil\r42 1 0:9 / /x rw - ext4 forged rw\n"
+    real = b"42 1 0:9 / /mnt rw,relatime shared:1 - 9p host rw\n"
+    real_read_bytes = Path.read_bytes
+
+    def fake_read_bytes(self: Path) -> bytes:
+        if str(self) == "/proc/self/mountinfo":
+            return forged + real
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
+
+    def fake_mount_id(_path: Path) -> str:
+        return "42"
+
+    monkeypatch.setattr(ml, "_linux_mount_id", fake_mount_id)
+    assert ml._linux_mount_fstype(tmp_path) == "9p"
 
 
 @pytest.mark.parametrize("refusal", [errno.ENOTDIR, errno.ENOTEMPTY])
@@ -9840,7 +9891,7 @@ def test_linux_smb_acquire_waits_out_a_cached_non_directory(
             raise OSError(refusal, os.strerror(refusal), str(src), None, str(dst))
         real_rename(src, dst, **kwargs)
 
-    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_smb)
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
     monkeypatch.setattr("os.lstat", stale_lstat)
     monkeypatch.setattr("os.rename", refuse_once)
     with mkdir_lock(lock_path, timeout=5.0):
@@ -9879,7 +9930,7 @@ def test_linux_smb_release_uses_the_direct_unlink_when_renames_are_slow(
             raise OSError(errno.EIO, "Input/output error", str(target))
         real_unlink(target, **kwargs)
 
-    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_smb)
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
     monkeypatch.setattr(ml, "_WIN_RETRY_S", 0.05)
     monkeypatch.setattr("os.rename", slow_refused_rename)
     monkeypatch.setattr("os.unlink", unlink_refused_once)
@@ -10164,6 +10215,7 @@ def _patch_stale_dir(
     timestamp is set, as an NFSv4 client does while a directory delegation hides that another
     mount replaced the directory (strif-67ga). Returns a one-item count of failures.
     """
+    monkeypatch.setattr(ml, "_is_verified_local_filesystem", _never_local)
     failures = [0]
     is_stale = [True]
     real_mkdir, real_rename, real_utime = os.mkdir, os.rename, os.utime
@@ -10244,6 +10296,7 @@ def test_acquire_recovers_from_stale_cached_lock_path(
     A dead holder's `<lock>` that this mount sees as absent, `ESTALE`, or (`None`) empty until
     the parent's timestamp is set (strif-67ga). Without the refresh, acquire times out on a dead lock.
     """
+    monkeypatch.setattr(ml, "_is_verified_local_filesystem", _never_local)
     lock_path = tmp_path / "x.lock"
     code = f"import os, strif; strif.acquire_mkdir_lock({str(lock_path)!r}); os._exit(0)"
     subprocess.run([sys.executable, "-c", code], check=True)
@@ -10373,6 +10426,7 @@ def test_recovers_when_an_existing_locktmp_looks_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     """`mkdir(.locktmp)` says it exists, `lstat` says absent, until the parent is touched."""
+    monkeypatch.setattr(ml, "_is_verified_local_filesystem", _never_local)
     lock_path = tmp_path / "x.lock"
     locktmp = tmp_path / ".x.lock.locktmp"
     held = acquire_mkdir_lock(lock_path) if operation == "release" else None

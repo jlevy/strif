@@ -912,7 +912,9 @@ verify regular-file type without blocking before reading `owner-<token>.json` or
 
 ### 2.3.2 Inspection
 
-Inspection classifies `<lock>/` without mutating any held lock:
+Inspection classifies `<lock>/` without changing the contents of any held lock.
+On a filesystem not verified as local, a waiter may set the timestamps of `<lock>/`,
+`.<name>.locktmp/`, and `<parent>/` to refresh a stale client view:
 
 - **Absent (`ENOENT`):** Unlocked.
 - **Symlink, reparse point, or non-directory:** Fail immediately as not a directory.
@@ -1198,14 +1200,14 @@ pinned-directory-fd and path-based layers:
     after such a contradiction.
   - On Linux `cifs.ko` mounts (`SMB_SUPER_MAGIC`, `CIFS_SUPER_MAGIC`,
     `SMB2_SUPER_MAGIC`), transient `EIO` (`STATUS_SHARING_VIOLATION`) and `ENOTDIR`
-    contended rename collisions are retried (still failing fast on real regular files or
-    symlinks); persistent cross-directory retire-rename `EIO` (when polling waiters hold
-    deferred-close SMB2 read handles under `closetimeo=1`) falls back after 3 retries to
-    token-safe direct `unlink` (`DELETE_ON_CLOSE`) with lost-reply `EIO` reconciliation;
-    mid-inspection synthetic `st_ino` shifts (`noserverino` or
-    `cifs_autodisable_serverino`) never trigger spurious `LockLostError`; and ephemeral
-    Linux CIFS `.__smb*` silly-rename placeholders are ignored during inspection and
-    release cleanup.
+    contended rename collisions are retried (a symlink fails at once, and a real regular
+    file after about 2 s or at the caller’s deadline); persistent cross-directory
+    retire-rename `EIO` (when polling waiters hold deferred-close SMB2 read handles
+    under `closetimeo=1`) falls back after 3 retries to token-safe direct `unlink`
+    (`DELETE_ON_CLOSE`) with lost-reply `EIO` reconciliation; mid-inspection synthetic
+    `st_ino` shifts (`noserverino` or `cifs_autodisable_serverino`) never trigger
+    spurious `LockLostError`; and ephemeral Linux CIFS `.__smb*` silly-rename
+    placeholders are ignored during inspection and release cleanup.
 
 ## Verification Boundary
 

@@ -868,7 +868,9 @@ def _is_linux_smb_silly_rename(name: str, path: Path) -> bool:
 def _read_proc_mountinfo() -> str | None:
     """Read `/proc/self/mountinfo` on Linux, returning `None` if unavailable."""
     try:
-        return Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+        # Decode bytes: text mode would turn a carriage return in a mount path into a newline.
+        raw = Path("/proc/self/mountinfo").read_bytes()
+        return raw.decode("utf-8", errors="replace")
     except OSError:
         return None
 
@@ -907,9 +909,9 @@ def _linux_mount_fstype(path: Path) -> str | None:
         return None
     for line in raw.split("\n"):
         # mount_id parent_id major:minor root mount_point options [opt...] - fstype source opts
-        parts = line.split(" ")
-        if parts[0] == mount_id and "-" in parts[6:]:
-            return parts[parts.index("-", 6) + 1]
+        fields, _, source = line.partition(" - ")
+        if fields.split(" ", 1)[0] == mount_id:
+            return source.split(" ", 1)[0] or None
     return None
 
 
@@ -1949,6 +1951,8 @@ def _revalidate_parent_dir(parent: Path) -> None:
       host makes the change. Listing or `fsync`ing the directory does not help, but setting
       its timestamp does. Lock operations already change the mtime of `parent`.
     """
+    if _is_verified_local_filesystem(parent):
+        return  # Always current, and listing a large directory is slow.
     if sys.platform.startswith("linux"):
         with contextlib.suppress(OSError):
             os.utime(parent)
@@ -1963,6 +1967,8 @@ def _drop_stale_dir_cache(parent: Path, *children: Path) -> None:
     A stale entry can rest on a delegation for the directory itself instead of its parent:
     `lstat(.locktmp)` then succeeds on the old directory, and using it fails with `ENOENT`.
     """
+    if _is_verified_local_filesystem(parent):
+        return
     if sys.platform.startswith("linux"):
         for path in children:
             _touch_dir_nofollow(path)
