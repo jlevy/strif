@@ -3,9 +3,9 @@ type: is
 id: is-01mahmq3bq7t1w9r3qa2fe7aca
 title: 9p mounts are misclassified as verified local, so a cloned host can reclaim a LIVE lock across boots (Q3 / Rule 6.2 violation)
 kind: bug
-status: in_progress
+status: closed
 priority: 1
-version: 4
+version: 5
 delegate: antigravity-72e84a5c@spud10.local
 labels:
   - network-fs
@@ -14,11 +14,15 @@ dependencies: []
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 hold: null
 hold_until: null
-review: pending
-review_changed_at: 2026-12-23T15:25:59.048Z
+review: null
+review_changed_at: 2026-12-23T19:27:27.585Z
 created_at: 2026-12-23T14:26:07.351Z
-updated_at: 2026-12-23T15:25:59.048Z
+updated_at: 2026-12-23T19:27:27.585Z
 started_at: 2026-12-23T15:12:35.804Z
+closed_at: 2026-12-23T19:27:27.585Z
+close_reason: "Fixed in 5ee7042 (PR #24) and live-verified by claude-code@vm in 13/13 multi-host QEMU VM scenarios at c822e72 (including cloned-host-9p and 9p contention with SIGKILLs; PR #25 1c3523c CI green)."
+resolution: null
+duplicate_of: null
 ---
 Reproduced live at bc282ac on Linux 6.8 guests with a QEMU virtio-9p share (9p2000.L).
 Cause: v9fs statfs passes through the server's f_type. findmnt says 9p, but statfs f_type is 0xef53 (ext4 on the host), so _linux_statfs_magic is in _LINUX_LOCAL_FS_MAGICS and _is_verified_local_filesystem returns True. The spec's Rule 6.2 explicitly excludes 9p.
