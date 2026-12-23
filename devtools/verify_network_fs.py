@@ -173,6 +173,7 @@ def run_overlap_oracle(
     hold_seconds: float = 0.004,
     gap_max_seconds: float = 0.006,
     acquire_timeout: float = 60.0,
+    time_limit: float = 300.0,
     fsync: bool = True,
     broken_lock: bool = False,
 ) -> OverlapResult:
@@ -192,7 +193,13 @@ def run_overlap_oracle(
     ]
     ctx = multiprocessing.get_context("spawn")
     with ctx.Pool(processes=processes) as pool:
-        results = pool.map(_overlap_worker, worker_args)
+        results: list[tuple[list[tuple[float, float]], str | None]]
+        pending = pool.map_async(_overlap_worker, worker_args)
+        try:
+            results = pending.get(timeout=time_limit)
+        except multiprocessing.TimeoutError:
+            # A worker can block in the kernel, where the lock timeout cannot reach it.
+            results = [([], f"workers did not finish within {time_limit:g} s")]
 
     per_worker = [intervals for intervals, _ in results]
     errors = [err for _, err in results if err is not None]
