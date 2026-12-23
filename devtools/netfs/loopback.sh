@@ -5,6 +5,7 @@
 #   devtools/netfs/loopback.sh smb
 #   devtools/netfs/loopback.sh nfs up       # or one step: up, test, down
 #   KILL_ROUNDS=50 devtools/netfs/loopback.sh nfs    # more NFSv4.2 kill rounds (default 6)
+#   FUZZ_SECONDS=600 devtools/netfs/loopback.sh nfs  # longer stale-cache search (default 60)
 #   DIR_DELEGATIONS=N devtools/netfs/loopback.sh nfs # turn off NFSv4 directory delegations
 #                                                     (Linux 7.0; lasts until reboot)
 #
@@ -55,6 +56,10 @@ nfs_test() {
         mkdir -p "$base/nfs${v}a/$run-v$v"
         harness --expect-non-local --processes 4 --holds 40 --sigkill-seconds 6 \
             "$base/nfs${v}a/$run-v$v" "$base/nfs${v}b/$run-v$v"
+    done
+    for v in 4 3; do
+        uv run --locked python devtools/netfs/stale_cache_fuzz.py \
+            --seconds "${FUZZ_SECONDS:-60}" "$base/nfs${v}a/$run-v$v" "$base/nfs${v}b/$run-v$v"
     done
     # Races with NFSv4 directory delegations are rare, so repeat the kill test.
     for _ in $(seq "${KILL_ROUNDS:-6}"); do

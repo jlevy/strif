@@ -12,6 +12,7 @@ For what the lock guarantees, see the [lock reference](mkdir-lock-reference.md).
 | --- | --- | --- |
 | `devtools/verify_network_fs.py DIR` | One host, any mounted directory | Python and the mounted drive |
 | `devtools/netfs/loopback.sh nfs` or `smb` | Real kernel NFS or SMB, one host, separate client caches | Linux with sudo and NFS or CIFS support |
+| `devtools/netfs/stale_cache_fuzz.py A B` | One process at a time on two mounts of one directory, to find stale-cache stalls; part of `loopback.sh nfs` | Two mounts with separate caches |
 | `devtools/netfs/multihost_lab.py run all` | Separate machines: remote holders, crashes, reboots, clones, server restarts, partitions | Linux with root and QEMU |
 | `devtools/netfs/lock_witness.py` | Your own machines sharing a real network drive | Two or more hosts and the drive |
 
