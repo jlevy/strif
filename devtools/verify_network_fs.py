@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
+import errno
 import json
 import logging
 import multiprocessing
@@ -40,6 +42,7 @@ import tempfile
 import time
 import traceback
 import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from multiprocessing.process import BaseProcess
 from pathlib import Path
@@ -299,6 +302,65 @@ def _parse_sigkill_logs(
     return completed, overlaps, first_error
 
 
+_TRACED_CALLS = ("mkdir", "rename", "rmdir", "lstat", "listdir", "unlink", "open", "fsync", "utime")
+
+
+@contextlib.contextmanager
+def _trace_os_calls(trace: list[tuple[float, float, str]]) -> Iterator[None]:
+    """Record (start, seconds, description) of the filesystem calls made in this process."""
+    originals = {name: getattr(os, name) for name in _TRACED_CALLS}
+    began = time.monotonic()
+
+    def traced(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            start = time.monotonic()
+            outcome = "ok"
+            try:
+                return original(*args, **kwargs)
+            except OSError as exc:
+                outcome = errno.errorcode.get(exc.errno or 0, "OSError")
+                raise
+            finally:
+                target = Path(args[0]).name if isinstance(args[0], (str, Path)) else ""
+                seconds = time.monotonic() - start
+                trace.append(
+                    (round(start - began, 3), round(seconds, 3), f"{name} {target} {outcome}")
+                )
+
+        return call
+
+    try:
+        for name, original in originals.items():
+            setattr(os, name, traced(name, original))
+        yield
+    finally:
+        for name, original in originals.items():
+            setattr(os, name, original)
+
+
+def _describe_stall(
+    trace: list[tuple[float, float, str]], mounts: list[Path], lock_name: str
+) -> str:
+    """Summarize a failed recovery: its slowest and last calls, and what each mount shows."""
+
+    def listing(path: Path) -> str:
+        try:
+            return str(sorted(os.listdir(path)))
+        except OSError as exc:
+            return errno.errorcode.get(exc.errno or 0, "OSError")
+
+    lines = [f"  recovery made {len(trace)} filesystem calls (start s, seconds, call):"]
+    lines += [f"    slow {call}" for call in sorted(trace, key=lambda c: -c[1])[:6]]
+    lines += [f"    first {call}" for call in trace[:12]]
+    lines += [f"    last {call}" for call in trace[-12:]]
+    for mount in mounts:
+        lines.append(
+            f"  {mount}: lock={listing(mount / lock_name)} "
+            f"locktmp={listing(mount / f'.{lock_name}.locktmp')}"
+        )
+    return "\n".join(lines)
+
+
 def run_sigkill_stress(
     mounts: list[Path],
     *,
@@ -370,6 +432,7 @@ def run_sigkill_stress(
             for _, proc in active:
                 proc.join(timeout=10.0)
                 if proc.is_alive() and proc.pid is not None:
+                    print(f"worker {proc.pid} was still blocked 10 s after the stop signal")
                     try:
                         os.kill(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
@@ -381,16 +444,21 @@ def run_sigkill_stress(
     # Confirm the lock is cleanly acquirable (no wedge) after all kills stop.
     recovery_start = time.monotonic()
     recovery_error: str | None = None
+    trace: list[tuple[float, float, str]] = []
     try:
-        with strif.mkdir_lock(
-            mounts[0] / lock_name,
-            timeout=10.0,
-            poll_interval=0.01,
-            fsync=fsync,
+        with (
+            _trace_os_calls(trace),
+            strif.mkdir_lock(
+                mounts[0] / lock_name,
+                timeout=10.0,
+                poll_interval=0.01,
+                fsync=fsync,
+            ),
         ):
             pass
     except Exception as exc:  # noqa: BLE001
         recovery_error = f"Post-kill recovery failed: {type(exc).__name__}: {exc}"
+        print(_describe_stall(trace, mounts, lock_name), flush=True)
     recovery_ms = (time.monotonic() - recovery_start) * 1000.0
 
     # Clean up locktmp directory left over from killed stagers/retirers.
