@@ -509,17 +509,16 @@ For kernel evidence, the full 8-alternative comparison (including `flufl.lock`,
 operations (`mkdir`, `rename`, `rmdir`), so it works across local and standard network
 filesystems without OS lock daemons:
 
-- **Tested in automated CI (`ci.yml`, `verify-network-fs.yml`):** Local Linux (`ext4`,
-  Python 3.11–3.15, real PID namespaces), macOS (`APFS`), and Windows (`NTFS`), plus
-  live two-client-cache loopback Linux **NFSv4.2**, **NFSv3**, and **SMB 3.0** (both
-  default `serverino` and synthetic-inode `noserverino`, using default caching—not
-  `noac`).
-- **Tested in manual Linux and multi-host VM runs:** `tmpfs`, `overlayfs` (Docker/K8s
-  container rootfs), `btrfs`, `xfs`, and `bindfs` (FUSE passthrough), plus 3-VM QEMU
-  multi-host **NFSv4.2** (kernels 6.8 and 7.0) and **NFSv3**.
-- **Expected to work, not yet live-tested in CI:** **NFSv4.1** (AWS EFS, Azure Files,
-  GCP Filestore), **FAT/exFAT**, VM host shares (`9p`, `virtiofs`), `ZFS`, non-Linux SMB
-  clients (macOS/Windows), and remote cloud-managed filers.
+- **Tested in automated CI (`ci.yml`, `verify-network-fs.yml`):** Linux (`ext4`,
+  `btrfs`, `xfs`, `vfat`, `exfat`, `tmpfs`, and `overlayfs`, as used for Docker/K8s
+  container rootfs), macOS (`APFS`), and Windows (`NTFS`), plus live two-client-cache
+  loopback Linux **NFSv4.2**, **NFSv4.1**, **NFSv3**, and **SMB 3.0** (both default
+  `serverino` and synthetic-inode `noserverino`), all with default caching, not `noac`.
+- **Tested in manual runs:** separate machines (an NFS server and two client VMs)
+  sharing **NFSv4.2**, **NFSv4.1**, **NFSv3**, and **9p**, and `bindfs` (FUSE
+  passthrough).
+- **Expected to work, not yet tested:** cloud-managed filers (AWS EFS, Azure Files, GCP
+  Filestore), `virtiofs`, `ZFS`, and non-Linux SMB clients (macOS/Windows).
 - **Unsupported:** Ad-hoc FUSE mounts over object stores or remote transports
   (`gcsfuse`, `s3fs`, `rclone mount`, `sshfs`).
 
