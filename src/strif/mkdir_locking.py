@@ -860,38 +860,44 @@ def _read_proc_mountinfo() -> str | None:
         return None
 
 
-def _linux_mountinfo_fstypes(path: Path) -> set[str] | None:
+def _linux_mount_id(path: Path) -> str | None:
+    """Return the ID of the mount holding `path`, from `/proc/self/fdinfo`, or `None`."""
+    try:
+        fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | _O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    for line in info.splitlines():
+        key, _, value = line.partition(":")
+        if key == "mnt_id":
+            return value.strip()
+    return None
+
+
+def _linux_mount_fstype(path: Path) -> str | None:
     """
-    Return the set of Linux `/proc/self/mountinfo` filesystem types matching `path`'s
-    `st_dev` (`major:minor`), or `None` if `path` or mountinfo cannot be resolved.
+    Return the filesystem type of the mount holding `path`, or `None` if unresolved.
+
+    Matches `/proc/self/mountinfo` by mount ID, not `st_dev`: btrfs reports a private `st_dev`
+    for each subvolume, which mountinfo does not list.
     """
     if not sys.platform.startswith("linux"):
         return None
-    major_fn = getattr(os, "major", None)
-    minor_fn = getattr(os, "minor", None)
-    if major_fn is None or minor_fn is None:
-        return None
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    target_dev = f"{major_fn(st.st_dev)}:{minor_fn(st.st_dev)}"
+    mount_id = _linux_mount_id(path)
     raw = _read_proc_mountinfo()
-    if raw is None:
+    if mount_id is None or raw is None:
         return None
-    matched: set[str] = set()
     for line in raw.splitlines():
+        # mount_id parent_id major:minor root mount_point options [opt...] - fstype source opts
         parts = line.split(" ")
-        # Format: mount_id parent_id major:minor root mount_point options [opt...] - fstype source super_opts
-        if len(parts) < 9 or parts[2] != target_dev:
-            continue
-        try:
-            sep = parts.index("-", 6)
-        except ValueError:
-            continue
-        if sep + 1 < len(parts) and parts[sep + 1]:
-            matched.add(parts[sep + 1])
-    return matched or None
+        if parts[0] == mount_id and "-" in parts[6:]:
+            return parts[parts.index("-", 6) + 1]
+    return None
 
 
 def _is_verified_local_filesystem(path: Path) -> bool:
@@ -911,8 +917,7 @@ def _is_verified_local_filesystem(path: Path) -> bool:
         fs_magic = _linux_statfs_magic(path)
         if fs_magic not in _LINUX_LOCAL_FS_MAGICS:
             return False
-        fstypes = _linux_mountinfo_fstypes(path)
-        return fstypes is not None and all(ft in _LINUX_LOCAL_FSTYPES for ft in fstypes)
+        return _linux_mount_fstype(path) in _LINUX_LOCAL_FSTYPES
 
     if sys.platform == "darwin":
         libc = _macos_libc()
@@ -1892,6 +1897,22 @@ def _revalidate_parent_dir(parent: Path) -> None:
         os.listdir(parent)
 
 
+def _drop_stale_dir_cache(*dirs: Path) -> None:
+    """
+    Make this NFS client stop trusting cached copies of `dirs` (best effort).
+
+    With NFSv4 directory delegations (Linux 7.0), a client can keep a cached `.locktmp` after
+    another mount of the same export on the same host replaced it. `mkdir(.locktmp)` then
+    fails with `EEXIST`, `lstat` succeeds on the old directory, and every use of it fails with
+    `ENOENT`, for as long as the delegation lasts. `listdir`, `fsync`, forced `statx`, and
+    `rmdir` do not clear this, but setting the directory's timestamp does. Call this only
+    after such a failure: it changes the directory's mtime.
+    """
+    if sys.platform.startswith("linux"):
+        for path in dirs:
+            _touch_dir_nofollow(path)
+
+
 def _lstat_dir_or_recheck_smb(path: Path) -> os.stat_result:
     """
     `os.lstat(path)` with bounded revalidation on Linux CIFS/SMB mounts.
@@ -2030,6 +2051,7 @@ def _probe_fs_now(lock_path: Path) -> float:
                     and attempt + 1 < _LOCKTMP_RACE_RETRIES
                     and lock_path.parent.is_dir()
                 ):
+                    _drop_stale_dir_cache(_locktmp_dir(lock_path))
                     _revalidate_parent_dir(lock_path.parent)
                     _locktmp_retry_backoff(attempt)
                     continue
@@ -2627,6 +2649,7 @@ def _prepare_stage_dir(
                     and attempt + 1 < _LOCKTMP_RACE_RETRIES
                     and lock_path.parent.is_dir()
                 ):
+                    _drop_stale_dir_cache(_locktmp_dir(lock_path))
                     _revalidate_parent_dir(lock_path.parent)
                     _locktmp_retry_backoff(attempt)
                     continue
@@ -3480,6 +3503,9 @@ def _retire_lock(
                     if _is_locktmp_race_error(exc) or (
                         sys.platform == "win32" and isinstance(exc, FileExistsError)
                     ):
+                        # A failed rename also makes an NFS client cache our owner file as
+                        # missing, so refresh <lock> as well as `.locktmp` before looking.
+                        _drop_stale_dir_cache(locktmp, path)
                         # Guard #1 & #4: check lost-reply receipt first, else re-inspect <lock>.
                         if _verify_retire_receipt(locktmp, retire_name, token=token):
                             break

@@ -977,11 +977,12 @@ Evaluate in order:
    - **Verified local-only filesystem:** The lock resides on a filesystem verified to be
      strictly local (non-network, non-shared-VM):
      - **Linux:** Both `statfs` filesystem magic AND the mount’s filesystem type in
-       `/proc/self/mountinfo` (matched by the path’s `st_dev` `major:minor`) MUST belong
-       to a strict local-only allow-list (excluding NFS, CIFS/SMB, FUSE, virtiofs, 9p,
-       overlayfs, shared VM folders, and unknown types), failing closed if mountinfo
-       cannot be resolved. Checking both prevents passthrough filesystems such as `9p`
-       (`v9fs`) from spoofing a local host `statfs` magic (such as `EXT4_SUPER_MAGIC`).
+       `/proc/self/mountinfo` (matched by the path’s mount ID, not `st_dev`, which btrfs
+       subvolumes do not share with mountinfo) MUST belong to a strict local-only
+       allow-list (excluding NFS, CIFS/SMB, FUSE, virtiofs, 9p, overlayfs, shared VM
+       folders, and unknown types), failing closed if mountinfo cannot be resolved.
+       Checking both prevents passthrough filesystems such as `9p` (`v9fs`) from
+       spoofing a local host `statfs` magic (such as `EXT4_SUPER_MAGIC`).
      - **macOS:** `statfs` sets `MNT_LOCAL` and the filesystem type excludes virtual,
        network, and shared-VM types.
      - **Windows:** `GetDriveTypeW` returns `DRIVE_FIXED` on a non-UNC local path.
@@ -1128,6 +1129,12 @@ pinned-directory-fd and path-based layers:
     the parent directory (`os.listdir`) on transient `ENOENT`/`ESTALE`, purge stuck
     stale `.locktmp/` positive dentries via `os.rmdir` on `ESTALE`, and fall back to
     token-safe direct `unlink` if `.locktmp/` remains `ESTALE` during release.
+  - On Linux 7.0, NFSv4 directory delegations let a client keep a stale `.locktmp/`
+    after another mount of the same export on the same host replaced it: `mkdir` returns
+    `EEXIST`, `lstat` succeeds, and every use fails with `ENOENT`. Listing the parent
+    does not clear this.
+    After such a failure, setting the timestamp of `.locktmp/` (and of `<lock>/` during
+    release) does.
   - On Linux `cifs.ko` mounts (`SMB_SUPER_MAGIC`, `CIFS_SUPER_MAGIC`,
     `SMB2_SUPER_MAGIC`), transient `EIO` (`STATUS_SHARING_VIOLATION`) and `ENOTDIR`
     contended rename collisions are retried (still failing fast on real regular files or

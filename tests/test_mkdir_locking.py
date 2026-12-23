@@ -8540,22 +8540,8 @@ def test_q3_cloned_vm_earlier_boot_requires_local_fs_and_token_before_boot_time(
     with monkeypatch.context() as m:
         m.setattr(sys, "platform", "linux")
         magic_box = [0xEF53]  # EXT4_SUPER_MAGIC
-        st_dev = os.stat(tmp_path).st_dev
-        dev_major = os.major(st_dev) if hasattr(os, "major") else 8
-        dev_minor = os.minor(st_dev) if hasattr(os, "minor") else 1
-        if not hasattr(os, "major"):
-
-            def _fake_major(_dev: int) -> int:
-                return dev_major
-
-            def _fake_minor(_dev: int) -> int:
-                return dev_minor
-
-            m.setattr(os, "major", _fake_major, raising=False)
-            m.setattr(os, "minor", _fake_minor, raising=False)
-        dev_str = f"{dev_major}:{dev_minor}"
         mountinfo_box: list[str | None] = [
-            f"29 1 {dev_str} / /my\\040work rw,relatime shared:1 - ext4 /dev/vda1 rw\n"
+            "29 1 254:0 / /my\\040work rw,relatime shared:1 - ext4 /dev/vda1 rw\n"
         ]
 
         def fake_linux_statfs(_path: bytes, buf: Any) -> int:
@@ -8569,14 +8555,19 @@ def test_q3_cloned_vm_earlier_boot_requires_local_fs_and_token_before_boot_time(
 
         m.setattr(ctypes, "CDLL", _fake_cdll)
         m.setattr(ml, "_read_proc_mountinfo", lambda: mountinfo_box[0])
+
+        def fake_mount_id(_path: Path) -> str:
+            return "29"
+
+        m.setattr(ml, "_linux_mount_id", fake_mount_id)
         assert ml._is_verified_local_filesystem(tmp_path) is True
         magic_box[0] = 0x01021994  # TMPFS_MAGIC
-        mountinfo_box[0] = f"30 1 {dev_str} / /tmp rw,nosuid - tmpfs tmpfs rw\n"
+        mountinfo_box[0] = "29 1 254:0 / /tmp rw,nosuid - tmpfs tmpfs rw\n"
         assert ml._is_verified_local_filesystem(tmp_path) is True
         for non_local_magic in (0x6969, 0xFF534D42, 0x65735546, 0x794C7630, 0x01021997):
             # NFS, SMB2, FUSE/virtiofs, overlayfs, 9p -> all fail closed!
             magic_box[0] = non_local_magic
-            mountinfo_box[0] = f"29 1 {dev_str} / / rw - ext4 /dev/vda1 rw\n"
+            mountinfo_box[0] = "29 1 254:0 / / rw - ext4 /dev/vda1 rw\n"
             assert ml._is_verified_local_filesystem(tmp_path) is False
 
         # strif-urp7 regression: passthrough filesystems (e.g. QEMU v9fs/9p) forward host
@@ -8593,26 +8584,25 @@ def test_q3_cloned_vm_earlier_boot_requires_local_fs_and_token_before_boot_time(
             "shiftfs",
         ):
             mountinfo_box[0] = (
-                f"55 29 {dev_str} / /mnt/share rw,relatime shared:4 - {non_local_fstype} share rw\n"
+                f"29 1 254:0 / /mnt/share rw,relatime shared:4 - {non_local_fstype} share rw\n"
             )
             assert ml._is_verified_local_filesystem(tmp_path) is False
 
-        # Missing/unreadable mountinfo, unmatched st_dev, malformed line, or mixed fstypes fail closed.
+        # Missing/unreadable mountinfo, unmatched mount ID, or malformed line fail closed.
         mountinfo_box[0] = None
         assert ml._is_verified_local_filesystem(tmp_path) is False
-        mountinfo_box[0] = f"29 1 {dev_major + 1}:{dev_minor + 1} / / rw - ext4 /dev/vda1 rw\n"
+        mountinfo_box[0] = "30 1 254:0 / / rw - ext4 /dev/vda1 rw\n"
         assert ml._is_verified_local_filesystem(tmp_path) is False
-        mountinfo_box[0] = f"29 1 {dev_str} / / rw no_separator ext4 /dev/vda1 rw\n"
-        assert ml._is_verified_local_filesystem(tmp_path) is False
-        mountinfo_box[0] = (
-            f"29 1 {dev_str} / / rw - ext4 /dev/vda1 rw\n"
-            f"55 29 {dev_str} / /mnt/9p rw - 9p share rw\n"
-        )
+        mountinfo_box[0] = "29 1 254:0 / / rw no_separator ext4 /dev/vda1 rw\n"
         assert ml._is_verified_local_filesystem(tmp_path) is False
 
+        # btrfs: mountinfo lists the superblock's device, never a subvolume's own `st_dev`.
+        magic_box[0] = 0x9123683E
+        mountinfo_box[0] = "29 1 0:99999 / / rw - btrfs /dev/vda1 rw,subvol=/\n"
+        assert ml._is_verified_local_filesystem(tmp_path) is True
+
     if sys.platform.startswith("linux"):
-        live_fstypes = ml._linux_mountinfo_fstypes(tmp_path)
-        assert live_fstypes is not None and len(live_fstypes) >= 1
+        assert ml._linux_mount_fstype(tmp_path)
 
     with monkeypatch.context() as m:
         m.setattr(sys, "platform", "darwin")
@@ -10083,3 +10073,82 @@ def test_commit_rename_transient_enoent_revalidates_and_retries(
         acquire_mkdir_lock(gone_lock, timeout=2.0)
     monkeypatch.setattr("os.rename", real_rename)
     assert gone_calls == [1]
+
+
+def _patch_stale_dir(
+    monkeypatch: pytest.MonkeyPatch, stale: Path, uses: Callable[[str, str], bool]
+) -> list[int]:
+    """
+    Make `mkdir`/`rename` calls selected by `uses(src, dst)` fail with `ENOENT` until `stale`'s
+    timestamp is set, as an NFSv4 client does while a directory delegation hides that another
+    mount replaced the directory (strif-67ga). Returns a one-item count of failures.
+    """
+    failures = [0]
+    is_stale = [True]
+    real_mkdir, real_rename, real_utime = os.mkdir, os.rename, os.utime
+
+    def fail_if_stale(src: Any, dst: Any) -> None:
+        if is_stale[0] and uses(str(src), str(dst)):
+            failures[0] += 1
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(dst))
+
+    def fake_mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
+        fail_if_stale("", path)
+        real_mkdir(path, *args, **kwargs)
+
+    def fake_rename(src: Any, dst: Any) -> None:
+        fail_if_stale(src, dst)
+        real_rename(src, dst)
+
+    def fake_utime(path: Any, *args: Any, **kwargs: Any) -> None:
+        real_utime(path, *args, **kwargs)
+        if Path(path) == stale:
+            is_stale[0] = False
+
+    monkeypatch.setattr(os, "mkdir", fake_mkdir)
+    monkeypatch.setattr(os, "rename", fake_rename)
+    monkeypatch.setattr(os, "utime", fake_utime)
+    monkeypatch.setattr(os, "supports_follow_symlinks", os.supports_follow_symlinks | {fake_utime})
+    return failures
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux NFS client behavior")
+def test_acquire_recovers_from_stale_cached_locktmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = tmp_path / "x.lock"
+    locktmp = tmp_path / ".x.lock.locktmp"
+    locktmp.mkdir()
+    (locktmp / "retire-foreign.json").touch()  # Keeps `.locktmp` from being removed.
+    failures = _patch_stale_dir(
+        monkeypatch, locktmp, lambda _src, dst: Path(dst).name.startswith("stage-")
+    )
+    with mkdir_lock(lock_path, timeout=0.5):
+        assert lock_path.is_dir()
+    assert failures == [1]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux NFS client behavior")
+def test_release_recovers_from_stale_cached_locktmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = tmp_path / "x.lock"
+    held = acquire_mkdir_lock(lock_path)
+    failures = _patch_stale_dir(
+        monkeypatch,
+        tmp_path / ".x.lock.locktmp",
+        lambda _src, dst: Path(dst).name.startswith("retire-"),
+    )
+    # The failed rename also makes the client see <lock> as empty until it is refreshed.
+    refreshed: list[Path] = []
+    real_drop = ml._drop_stale_dir_cache
+
+    def record_drop(*dirs: Path) -> None:
+        refreshed.extend(dirs)
+        real_drop(*dirs)
+
+    monkeypatch.setattr(ml, "_drop_stale_dir_cache", record_drop)
+    assert held.release() is True
+    assert failures == [1]
+    assert lock_path in refreshed
+    assert not lock_path.exists()
