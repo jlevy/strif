@@ -1,0 +1,37 @@
+---
+type: is
+id: is-01mah5wqryhhe001v96p1m2z8h
+title: "Linux local verification: full suite, real PID/user namespaces, Review Q probes, and SIGKILL witness harness"
+kind: task
+status: open
+priority: 1
+version: 2
+labels:
+  - claude-cloud
+  - linux
+dependencies:
+  - type: blocks
+    target: is-01mah5wrh5a825wreenzpbd6nv
+parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
+created_at: 2026-12-23T10:07:03.453Z
+updated_at: 2026-12-23T10:07:04.752Z
+---
+Run the complete strif.mkdir_lock verification pass on Linux local filesystems (ext4, tmpfs, and overlayfs if available) on branch feat/mkdir-lock-v1:
+
+1. Full suite & lint:
+   - `UV_CONFIG_FILE="$PWD/uv.toml" uv lock --check`
+   - `UV_CONFIG_FILE="$PWD/uv.toml" uv run --locked python devtools/lint.py --check`
+   - `UV_CONFIG_FILE="$PWD/uv.toml" uv run --locked pytest -v`
+   - Confirm Linux-specific tests execute (NOT skipped): real nested PID namespace fork/inherit tests (`unshare`), authentic vs bind-mounted `boot_id` tests, `hidepid=2` / `start_ticks` tests, `fsync=True` default tests.
+
+2. Multi-process & multi-thread SIGKILL witness harness:
+   - Run 6-8 concurrent processes (and 4 processes x 4 threads) contending on one lock while randomly sending SIGKILL every 20-200ms, guarded by BOTH a non-blocking kernel `flock` witness AND a `CLOCK_MONOTONIC` hold-interval overlap oracle across ext4, tmpfs, and overlayfs.
+   - Verify 0 exclusion violations, 0 wedges, clean recovery within 10ms after kills stop, and only expected bounded `stage-*`/`retire-*` leftovers.
+
+3. Live Linux verification of Review Q fixes:
+   - Q1: Linux `create_time`-only record (`start_ticks=None`) under forward `btime` step -> `unknown`, NEVER reclaimed.
+   - Q3: `_is_verified_local_filesystem()` returns True on ext4/tmpfs and False on overlayfs/FUSE/network mounts; cloned-VM different `boot_id` with recent token is NEVER reclaimed even on ext4.
+   - Q4: Loopback ext4 power-cut simulation (if root/loopback available) confirming `fsync=True` default avoids 0-byte `owner-<token>.json`.
+   - Q6: tmpfs inode-exhaustion (`ENOSPC`) release fallback succeeds via direct token-named unlink + rmdir.
+   - Q7: Remount / `(st_dev, st_ino)` change during hold still releases cleanly without false `LockLostError`.
+   - Q12/Q13/Q15/Q16: Bounded empty-mountpoint spin (no 100% CPU), `EMFILE` -> `holder_state='unknown'`, prune throttling, and `strace -c` syscall count measurement on an uncontended acquire+release cycle and a contention poll.
