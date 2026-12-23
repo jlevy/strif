@@ -125,6 +125,9 @@ _NOFOLLOW_OR_NONREG_ERRNOS: frozenset[int] = _NOFOLLOW_ERRNOS | frozenset(
     {errno.ENOTDIR, errno.EISDIR}
 )
 _MAX_PRUNE_CANDIDATES_PER_ACQUIRE = 64
+_MAX_PRUNE_EXPIRED_ATTEMPT_MULTIPLIER = 4
+_MAX_PRUNE_SCAN_MULTIPLIER = 16
+_MAX_LAST_PRUNE_ENTRIES = 4096
 _LOCK_DIR_MODE = 0o775
 _STAGE_REFRESH_INTERVAL_S = _SIDECAR_RETENTION_S / 4.0
 _WIN_RETRY_S = 1.0
@@ -158,21 +161,37 @@ _fork_generation: object = object()
 _release_locks_pid: int = os.getpid()
 _release_locks_guard = threading.RLock()
 _RELEASE_LOCKS: dict[str, tuple[threading.RLock, int]] = {}
+_last_prune_pid: int = os.getpid()
+_last_prune_guard = threading.Lock()
+_LAST_PRUNE_MONO: dict[tuple[str, object, int], float] = {}
+
+
+def _clear_identity_cache() -> None:
+    """Clear the per-process constant identity snapshot cache."""
+    global _self_identity_cache
+    _self_identity_cache = None
 
 
 def _after_fork_in_child() -> None:
     """
-    Rotate `_fork_generation` and reset in-process release locks in a forked child.
+    Rotate `_fork_generation` and reset process-local caches and locks in a forked child.
 
     Rotating `_fork_generation` invalidates inherited `MkdirLock` handles even under
     numeric PID collisions (PID 1 forking into a nested PID namespace). Fresh release
-    locks ensure a lock held by another thread at `fork()` time never deadlocks in the child.
+    and prune locks ensure a lock held by another thread at `fork()` time never deadlocks
+    in the child, and clearing `_self_identity_cache` forces the child to recompute its
+    own PID, namespace, and start-time identity.
     """
     global _fork_generation, _release_locks_guard, _release_locks_pid
+    global _last_prune_guard, _last_prune_pid
     _fork_generation = object()
     _release_locks_guard = threading.RLock()
     _RELEASE_LOCKS.clear()
     _release_locks_pid = os.getpid()
+    _last_prune_guard = threading.Lock()
+    _LAST_PRUNE_MONO.clear()
+    _last_prune_pid = os.getpid()
+    _clear_identity_cache()
 
 
 if hasattr(os, "register_at_fork"):
@@ -984,11 +1003,11 @@ def _parse_linux_proc_stat(
 
 
 def _platform_pid_info(
-    pid: int, *, procfs_known_own: bool = False
+    pid: int, *, procfs_known_own: bool = False, need_create_time: bool = True
 ) -> tuple[bool, float | None, int | None] | None:
     """Query platform process state as `(alive, create_time_s, start_ticks)`, or `None`."""
     if sys.platform.startswith("linux"):
-        if not procfs_known_own and not _procfs_is_own_pidns():
+        if not procfs_known_own and not _cached_procfs_is_own_pidns():
             return None
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
@@ -997,6 +1016,8 @@ def _platform_pid_info(
             return None
         except OSError:
             return None
+        if not need_create_time:
+            return _parse_linux_proc_stat(raw, clk_tck=0, boot_time_s=None)
         sysconf = getattr(os, "sysconf", None)
         try:
             clk = int(sysconf("SC_CLK_TCK")) if sysconf is not None else 0
@@ -1102,7 +1123,12 @@ def _pid_identity(
     max_pid = _MAX_WIN_PID if sys.platform == "win32" else _MAX_POSIX_PID
     if pid <= 0 or pid > max_pid:
         return None
-    info = _platform_pid_info(pid)
+    # On Linux, compare `start_ticks` directly without reading `/proc/stat` `btime`; only
+    # compute `create_time` when `expected_start_ticks` is absent and `expected_create_time` is set.
+    need_ct = not sys.platform.startswith("linux") or (
+        expected_start_ticks is None and expected_create_time is not None
+    )
+    info = _platform_pid_info(pid, need_create_time=need_ct)
     if info is None:
         if sys.platform.startswith("linux") or sys.platform == "darwin":
             try:
@@ -1161,35 +1187,121 @@ def _owner_pid_probe_args(owner: dict[str, object]) -> dict[str, Any]:
     }
 
 
-def _build_owner_identity() -> dict[str, object]:
-    """
-    Build the current process's `owner` object with all eight `mkdir_lock/v1.0` keys.
+@dataclass(frozen=True)
+class _LocalProcessIdentity:
+    """Immutable per-process identity fields cached per `(_fork_generation, pid, platform)`."""
 
-    If the OS returns an empty or text-invalid node name, `host` is recorded as `"(none)"`,
-    and any invalid optional field becomes `None` so every written record passes validation.
-    """
-    pid = os.getpid()
-    if sys.platform.startswith("linux") and not _procfs_is_own_pidns():
+    host: str
+    machine_id: str | None
+    boot_id: str | None
+    procfs_own: bool
+    pidns: str | None
+    timens: str | None
+    owner_record: dict[str, object]
+
+
+_self_identity_cache: tuple[tuple[object, int, str], _LocalProcessIdentity] | None = None
+_ORIG_PLATFORM_NODE = platform.node
+_ORIG_OS_OPEN = os.open
+_ORIG_OS_READLINK = os.readlink
+_ORIG_PATH_READ_TEXT = Path.read_text
+_ORIG_LOCAL_MACHINE_ID = _local_machine_id
+_ORIG_LOCAL_BOOT_ID = _local_boot_id
+_ORIG_LOCAL_PIDNS = _local_pidns
+_ORIG_LOCAL_TIMENS = _local_timens
+_ORIG_PROCFS_IS_OWN_PIDNS = _procfs_is_own_pidns
+_ORIG_PROCESS_IDENTITY_TIMES = _process_identity_times
+_ORIG_PLATFORM_PID_INFO = _platform_pid_info
+
+
+def _identity_hooks_unpatched() -> bool:
+    """Return `True` when none of the identity-probing callables have been monkeypatched."""
+    return (
+        platform.node is _ORIG_PLATFORM_NODE
+        and os.open is _ORIG_OS_OPEN
+        and os.readlink is _ORIG_OS_READLINK
+        and Path.read_text is _ORIG_PATH_READ_TEXT
+        and _local_machine_id is _ORIG_LOCAL_MACHINE_ID
+        and _local_boot_id is _ORIG_LOCAL_BOOT_ID
+        and _local_pidns is _ORIG_LOCAL_PIDNS
+        and _local_timens is _ORIG_LOCAL_TIMENS
+        and _procfs_is_own_pidns is _ORIG_PROCFS_IS_OWN_PIDNS
+        and _process_identity_times is _ORIG_PROCESS_IDENTITY_TIMES
+        and _platform_pid_info is _ORIG_PLATFORM_PID_INFO
+    )
+
+
+def _compute_local_process_identity(pid: int) -> _LocalProcessIdentity:
+    """Read this process's constant identity fields once for the current `(fork_gen, pid)`."""
+    linux = sys.platform.startswith("linux")
+    procfs_own = _procfs_is_own_pidns() if linux else True
+    if linux and not procfs_own:
         create_time, start_ticks, pidns = None, None, None
     else:
         create_time, start_ticks = _process_identity_times(pid, procfs_known_own=True)
         pidns = _local_pidns(procfs_known_own=True)
     host = platform.node()
+    machine_id = _local_machine_id()
+    boot_id = _local_boot_id()
+    timens = _local_timens()
     valid_ticks = start_ticks if start_ticks is not None and start_ticks >= 0 else None
     valid_ct = create_time if _is_valid_create_time(create_time) else None
-    if sys.platform.startswith("linux") and valid_ticks is None:
+    if linux and valid_ticks is None:
         # Never emit `create_time` alone on Linux; readers require `start_ticks` for reuse proof.
         valid_ct = None
-    return {
+    owner_record: dict[str, object] = {
         "host": host if _is_text_field(host, allow_empty=False) else _UNKNOWN_HOST_FALLBACK,
         "pid": pid,
-        "machine_id": _optional_text_or_none(_local_machine_id()),
-        "boot_id": _optional_text_or_none(_local_boot_id()),
+        "machine_id": _optional_text_or_none(machine_id),
+        "boot_id": _optional_text_or_none(boot_id),
         "pidns": _optional_text_or_none(pidns),
-        "timens": _optional_text_or_none(_local_timens()),
+        "timens": _optional_text_or_none(timens),
         "start_ticks": valid_ticks,
         "create_time": valid_ct,
     }
+    return _LocalProcessIdentity(
+        host=host,
+        machine_id=machine_id,
+        boot_id=boot_id,
+        procfs_own=procfs_own,
+        pidns=pidns,
+        timens=timens,
+        owner_record=owner_record,
+    )
+
+
+def _get_local_process_identity() -> _LocalProcessIdentity:
+    """Return this process's cached constant identity, recomputing after fork or PID change."""
+    global _self_identity_cache
+    pid = os.getpid()
+    key = (_fork_generation, pid, sys.platform)
+    cached = _self_identity_cache
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    ident = _compute_local_process_identity(pid)
+    _self_identity_cache = (key, ident)
+    return ident
+
+
+def _cached_procfs_is_own_pidns() -> bool:
+    """Return cached `_procfs_is_own_pidns()` when unpatched, else probe directly."""
+    if _identity_hooks_unpatched():
+        return _get_local_process_identity().procfs_own
+    return _procfs_is_own_pidns()
+
+
+def _build_owner_identity() -> dict[str, object]:
+    """
+    Build the current process's `owner` object with all eight `mkdir_lock/v1.0` keys.
+
+    Constant per-process identity fields are cached per `(_fork_generation, os.getpid())`
+    so repeated acquisitions avoid re-reading `/proc` and platform machine/boot IDs. If the
+    OS returns an empty or text-invalid node name, `host` is recorded as `"(none)"`, and any
+    invalid optional field becomes `None` so every written record passes validation.
+    """
+    if _identity_hooks_unpatched():
+        return dict(_get_local_process_identity().owner_record)
+    return dict(_compute_local_process_identity(os.getpid()).owner_record)
 
 
 #
@@ -1280,15 +1392,17 @@ def _probe_owner_liveness(
     Returns `True` (alive/unverified), `False` (strictly proven dead), or `None` (unknown /
     out of scope). Any missing, remote, generic, or mismatched scope fails closed (`None`).
     """
-    local_host = platform.node()
+    cached_ident = _get_local_process_identity() if _identity_hooks_unpatched() else None
+    local_host = cached_ident.host if cached_ident is not None else platform.node()
     if not _is_text_field(local_host, allow_empty=False):
         return None
     host = owner.get("host")
-    machine_id = _local_machine_id()
+    machine_id = cached_ident.machine_id if cached_ident is not None else _local_machine_id()
     if not (isinstance(host, str) and host == local_host and owner.get("machine_id") == machine_id):
         return None
     linux = sys.platform.startswith("linux")
-    cur_pidns, raw_pidns = _local_pidns(), owner.get("pidns")
+    cur_pidns = cached_ident.pidns if cached_ident is not None else _local_pidns()
+    raw_pidns = owner.get("pidns")
     rec_pidns = raw_pidns if isinstance(raw_pidns, str) else None
     if linux:
         if rec_pidns is None or cur_pidns is None or rec_pidns != cur_pidns:
@@ -1300,7 +1414,8 @@ def _probe_owner_liveness(
         if machine_id is None:
             return None
     else:
-        cur_boot, raw_boot = _local_boot_id(), owner.get("boot_id")
+        cur_boot = cached_ident.boot_id if cached_ident is not None else _local_boot_id()
+        raw_boot = owner.get("boot_id")
         rec_boot = raw_boot if isinstance(raw_boot, str) else None
         if cur_boot is None or rec_boot is None:
             return None
@@ -1316,7 +1431,7 @@ def _probe_owner_liveness(
             )
             return False if earlier else None
         if linux:
-            local_timens = _local_timens()
+            local_timens = cached_ident.timens if cached_ident is not None else _local_timens()
             if local_timens is None:
                 return None
             expected_timens = None if local_timens == _TIMENS_UNSUPPORTED else local_timens
@@ -1497,7 +1612,7 @@ class MkdirLock:
 
 @dataclass(frozen=True)
 class _LockInspection:
-    kind: Literal["absent", "empty", "valid", "not_a_dir", "unexpected"]
+    kind: Literal["absent", "empty", "valid", "not_a_dir", "unexpected", "io_error"]
     dev: int = 0
     ino: int = 0
     mtime: float = 0.0
@@ -2048,24 +2163,6 @@ def _prune_verified_retire_file(
     return False
 
 
-def _list_locktmp_entries(locktmp: Path) -> tuple[Literal["ok", "absent", "error"], list[str]]:
-    """List entry names inside `locktmp` without following symlinks or reparse points."""
-    try:
-        st = os.lstat(locktmp)
-    except FileNotFoundError:
-        return "absent", []
-    except OSError:
-        return "error", []
-    if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
-        return "error", []
-    try:
-        return "ok", os.listdir(locktmp)
-    except FileNotFoundError:
-        return "absent", []
-    except OSError:
-        return "error", []
-
-
 def _prune_expired_sidecars(
     lock_path: Path,
     retention_s: float,
@@ -2079,82 +2176,140 @@ def _prune_expired_sidecars(
     `stage-<token>/` (detached via `clean-<id>/` first), `retire-<attempt_id>.json`
     (aged via `max(st_mtime, st_ctime)` on POSIX), and `clean-<id>/`. Non-matching names
     (including NFS `.nfs*`) are ignored and never touched. Never infers liveness.
-    Processes at most `max_entries` expired candidates per call (default 64) so a crash
-    storm cannot stall one acquisition.
+
+    Streams `os.scandir()` without pre-statting the full directory and caps per-call work
+    (`max_entries`, default 64 pruned entries) while advancing past unprunable entries so
+    head-of-line leftovers cannot starve later expired sidecars.
     """
     locktmp = _locktmp_dir(lock_path)
-    list_status, names = _list_locktmp_entries(locktmp)
-    if list_status == "absent":
+    try:
+        st_lt = os.lstat(locktmp)
+    except FileNotFoundError:
         return False
-    if list_status != "ok":
-        log.debug("Could not scan %s for expired lock sidecars", locktmp)
+    except OSError:
+        log.debug("Could not stat %s for expired lock sidecars", locktmp)
+        return False
+    if _is_symlink_or_reparse_point(st_lt) or not stat.S_ISDIR(st_lt.st_mode):
+        log.debug("Refusing to scan non-directory %s for expired lock sidecars", locktmp)
         return False
 
-    dir_candidates: list[tuple[Path, Literal["stage", "clean"], str | None, float]] = []
-    retire_candidates: list[tuple[str, os.stat_result]] = []
     pruned_any = False
+    pruned_count = 0
+    expired_attempts = 0
+    scanned = 0
+    max_expired_attempts = (
+        None if max_entries is None else max_entries * _MAX_PRUNE_EXPIRED_ATTEMPT_MULTIPLIER
+    )
+    max_scanned = (
+        None if max_entries is None else max(1024, max_entries * _MAX_PRUNE_SCAN_MULTIPLIER)
+    )
+    resolved_now: float | None = now_s
 
-    for name in names:
-        if name in exclude_names:
-            continue
-        m_stage = _STAGE_ENTRY_RE.fullmatch(name)
-        m_retire = None if m_stage else _RETIRE_ENTRY_RE.fullmatch(name)
-        m_clean = None if (m_stage or m_retire) else _CLEAN_ENTRY_RE.fullmatch(name)
-        if not (m_stage or m_retire or m_clean):
-            continue
-        entry_path = locktmp / name
-        with contextlib.suppress(OSError):
-            est = os.lstat(entry_path)
-            if _is_symlink_or_reparse_point(est):
-                continue
-            if stat.S_ISDIR(est.st_mode):
-                if m_stage is not None:
-                    dir_candidates.append((entry_path, "stage", m_stage.group(1), est.st_mtime))
-                elif m_clean is not None:
-                    dir_candidates.append((entry_path, "clean", None, est.st_mtime))
-            elif m_retire is not None and stat.S_ISREG(est.st_mode):
-                retire_candidates.append((name, est))
-
-    if not dir_candidates and not retire_candidates:
-        if not names:
-            _try_remove_empty_locktmp(lock_path)
-        return False
-
-    resolved_now = now_s if now_s is not None else _probe_fs_now(lock_path)
-    processed = 0
-
-    for entry_path, kind, suffix_tok, est_mtime in dir_candidates:
-        if (resolved_now - est_mtime) > retention_s:
-            if max_entries is not None and processed >= max_entries:
-                break
-            processed += 1
-            with contextlib.suppress(OSError):
-                if _prune_verified_sidecar_dir(
-                    locktmp,
-                    entry_path,
-                    kind=kind,
-                    suffix_token=suffix_tok,
-                    retention_s=retention_s,
-                    now_s=resolved_now,
-                ):
-                    pruned_any = True
-
-    for name, est in retire_candidates:
-        if _retire_receipt_age_s(est, resolved_now) > retention_s:
-            if max_entries is not None and processed >= max_entries:
-                break
-            processed += 1
-            with contextlib.suppress(OSError):
-                if _prune_verified_retire_file(
-                    locktmp,
-                    name,
-                    retention_s=retention_s,
-                    now_s=resolved_now,
-                ):
-                    pruned_any = True
+    try:
+        with os.scandir(locktmp) as entries:
+            for dir_entry in entries:
+                if max_scanned is not None and scanned >= max_scanned:
+                    break
+                if max_entries is not None and pruned_count >= max_entries:
+                    break
+                if max_expired_attempts is not None and expired_attempts >= max_expired_attempts:
+                    break
+                scanned += 1
+                name = dir_entry.name
+                if name in exclude_names:
+                    continue
+                m_stage = _STAGE_ENTRY_RE.fullmatch(name)
+                m_retire = None if m_stage else _RETIRE_ENTRY_RE.fullmatch(name)
+                m_clean = None if (m_stage or m_retire) else _CLEAN_ENTRY_RE.fullmatch(name)
+                if not (m_stage or m_retire or m_clean):
+                    continue
+                entry_path = locktmp / name
+                try:
+                    est = os.lstat(entry_path)
+                except OSError:
+                    continue
+                if _is_symlink_or_reparse_point(est):
+                    continue
+                if stat.S_ISDIR(est.st_mode) and (m_stage is not None or m_clean is not None):
+                    if resolved_now is None:
+                        resolved_now = _probe_fs_now(lock_path)
+                    if (resolved_now - est.st_mtime) <= retention_s:
+                        continue
+                    expired_attempts += 1
+                    kind: Literal["stage", "clean"] = "stage" if m_stage is not None else "clean"
+                    suffix_tok = m_stage.group(1) if m_stage is not None else None
+                    with contextlib.suppress(OSError):
+                        if _prune_verified_sidecar_dir(
+                            locktmp,
+                            entry_path,
+                            kind=kind,
+                            suffix_token=suffix_tok,
+                            retention_s=retention_s,
+                            now_s=resolved_now,
+                        ):
+                            pruned_any = True
+                            pruned_count += 1
+                elif m_retire is not None and stat.S_ISREG(est.st_mode):
+                    if resolved_now is None:
+                        resolved_now = _probe_fs_now(lock_path)
+                    if _retire_receipt_age_s(est, resolved_now) <= retention_s:
+                        continue
+                    expired_attempts += 1
+                    with contextlib.suppress(OSError):
+                        if _prune_verified_retire_file(
+                            locktmp,
+                            name,
+                            retention_s=retention_s,
+                            now_s=resolved_now,
+                        ):
+                            pruned_any = True
+                            pruned_count += 1
+    except FileNotFoundError:
+        return pruned_any
+    except OSError:
+        log.debug("Could not scan %s for expired lock sidecars", locktmp)
+        return pruned_any
 
     _try_remove_empty_locktmp(lock_path)
     return pruned_any
+
+
+def _maybe_prune_expired_sidecars(state: _AcquireState) -> bool:
+    """
+    Throttle post-commit sidecar pruning to at most once per `retention_s / 4` per
+    `(lock_path, fork_generation, pid)`, and skip pruning on `timeout == 0` try-locks.
+    """
+    global _last_prune_guard, _last_prune_pid
+    if state.timeout == 0:
+        return False
+    pid = os.getpid()
+    if _last_prune_pid != pid:
+        # Guard against native C `fork()` bypassing `os.register_at_fork`.
+        _last_prune_guard = threading.Lock()
+        _LAST_PRUNE_MONO.clear()
+        _last_prune_pid = pid
+    guard = _last_prune_guard
+    interval = state.retention_s / 4.0
+    key = (os.path.normcase(os.fspath(state.path)), _fork_generation, pid)
+    now_mono = time.monotonic()
+    with guard:
+        last = _LAST_PRUNE_MONO.get(key)
+        if last is not None and (now_mono - last) < interval:
+            return False
+        if len(_LAST_PRUNE_MONO) >= _MAX_LAST_PRUNE_ENTRIES:
+            _LAST_PRUNE_MONO.clear()
+        _LAST_PRUNE_MONO[key] = now_mono
+
+    now_s: float | None = None
+    with contextlib.suppress(OSError):
+        now_s = os.lstat(state.path).st_mtime
+    try:
+        return _prune_expired_sidecars(state.path, state.retention_s, now_s=now_s)
+    except BaseException:
+        with guard:
+            if _LAST_PRUNE_MONO.get(key) == now_mono:
+                _LAST_PRUNE_MONO.pop(key, None)
+        raise
 
 
 #
@@ -2321,12 +2476,15 @@ def _inspect_lock_path(
     lock_path: Path, *, raise_on_error: bool = False, target_token: str | None = None
 ) -> _LockInspection:
     """
-    Inspect `lock_path` into `"absent"`, `"not_a_dir"`, `"empty"`, `"valid"`, or `"unexpected"`.
+    Inspect `lock_path` into `"absent"`, `"not_a_dir"`, `"empty"`, `"valid"`, `"unexpected"`,
+    or `"io_error"`.
 
     Unified path-based implementation across POSIX, macOS, and Windows: refuses symlinks
     and reparse points via `os.lstat`, reads `owner-<token>.json` through `_read_regular_file`
     (`O_NOFOLLOW | O_NONBLOCK` on POSIX, `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` on
     Windows), and retries bounded in-flight transitions and Windows `STATUS_DELETE_PENDING`.
+    Operational `OSError`s (`EMFILE`, `EIO`, `EACCES`, `ETIMEDOUT`, etc.) produce `"io_error"`
+    so callers report `holder_state="unknown"` rather than advising deletion of a healthy lock.
     """
     st: os.stat_result | None = None
     for dp_attempt in range(_WIN_DELETE_PENDING_RETRIES):
@@ -2343,7 +2501,7 @@ def _inspect_lock_path(
                 continue
             if raise_on_error:
                 raise
-            return _LockInspection(kind="unexpected", detail=str(exc))
+            return _LockInspection(kind="io_error", detail=str(exc))
         except OSError as exc:
             if exc.errno in _NOFOLLOW_ERRNOS:
                 return _LockInspection(kind="not_a_dir", detail="lock path is a symlink")
@@ -2351,7 +2509,7 @@ def _inspect_lock_path(
                 raise
             if exc.errno == errno.ESTALE:
                 return _LockInspection(kind="absent")
-            return _LockInspection(kind="unexpected", detail=str(exc))
+            return _LockInspection(kind="io_error", detail=str(exc))
     assert st is not None
 
     if _is_symlink_or_reparse_point(st):
@@ -2383,6 +2541,17 @@ def _inspect_lock_path(
             gid=st.st_gid,
         )
 
+    def _io_err(detail: str) -> _LockInspection:
+        return _LockInspection(
+            "io_error",
+            st.st_dev,
+            st.st_ino,
+            st.st_mtime,
+            detail=detail,
+            uid=st.st_uid,
+            gid=st.st_gid,
+        )
+
     last_detail = ""
     for attempt in range(_INSPECT_TRANSITION_RETRIES):
         entries: list[str] | None = None
@@ -2402,7 +2571,7 @@ def _inspect_lock_path(
                     return _LockInspection(kind="absent")
                 if raise_on_error:
                     raise
-                return _bad(str(exc))
+                return _io_err(str(exc))
             except OSError as exc:
                 if not _still_same_dir():
                     return _LockInspection(kind="absent")
@@ -2410,7 +2579,7 @@ def _inspect_lock_path(
                     raise
                 if exc.errno == errno.ESTALE:
                     return _LockInspection(kind="absent")
-                return _bad(str(exc))
+                return _io_err(str(exc))
         assert entries is not None
 
         if not _still_same_dir():
@@ -2484,7 +2653,7 @@ def _inspect_lock_path(
                 continue
             if _try_rmdir_empty_lock(lock_path) or not _still_same_dir():
                 return _LockInspection(kind="absent")
-            return _bad(f"missing {entry}")
+            return _io_err(f"missing {entry}")
         if read_error is not None:
             if not _still_same_dir():
                 return _LockInspection(kind="absent")
@@ -2504,12 +2673,12 @@ def _inspect_lock_path(
                     return _LockInspection(kind="absent")
                 if raise_on_error:
                     raise read_error
-                return _bad(last_detail)
+                return _io_err(last_detail)
             if read_error.errno in _NOFOLLOW_OR_NONREG_ERRNOS:
                 return _bad(f"invalid {entry}")
             if raise_on_error:
                 raise read_error
-            return _bad(str(read_error))
+            return _io_err(str(read_error))
 
         assert raw is not None
         if len(raw) > _MAX_OWNER_BYTES:
@@ -2533,7 +2702,7 @@ def _inspect_lock_path(
             uid=st.st_uid,
             gid=st.st_gid,
         )
-    return _bad(last_detail or "lock directory changed repeatedly during inspection")
+    return _io_err(last_detail or "lock directory changed repeatedly during inspection")
 
 
 #
@@ -2603,7 +2772,7 @@ def _linux_overflow_uid() -> int | None:
 
 
 _TimeoutVerdict = Literal[
-    "self", "running", "unverified", "unknown", "dead", "contended", "invalid"
+    "self", "running", "unverified", "unknown", "dead", "contended", "invalid", "io_error"
 ]
 _HOLDER_STATES: dict[_TimeoutVerdict, LockHolderState] = {
     "self": "running",
@@ -2613,10 +2782,13 @@ _HOLDER_STATES: dict[_TimeoutVerdict, LockHolderState] = {
     "dead": "dead",
     "contended": "contended",
     "invalid": "invalid",
+    "io_error": "unknown",
 }
 
 
 def _judge_holder_at_timeout(insp: _LockInspection, lock_path: Path) -> _TimeoutVerdict:
+    if insp.kind == "io_error":
+        return "io_error"
     if insp.kind in {"unexpected", "not_a_dir"}:
         return "invalid"
     if insp.kind != "valid" or insp.token is None:
@@ -2649,7 +2821,14 @@ def _format_timeout_message(
     reclaim_denied: bool = False,
     last_denied: OSError | None = None,
 ) -> str:
-    if verdict == "invalid":
+    if verdict == "io_error":
+        detail = f"could not inspect lock path: {insp.detail or 'I/O error'}"
+        action = (
+            "the holder state is unknown because reading the lock path failed (do not delete "
+            "the lock without verifying no process holds it): check filesystem health, "
+            "permissions, or open-file limits, then retry"
+        )
+    elif verdict == "invalid":
         detail = insp.detail or "unexpected lock path state"
         action = (
             f"this is not a valid {LOCK_FORMAT_VERSION} lock: stop every process that uses "
@@ -2731,7 +2910,7 @@ def _check_release_inspection(path: Path, insp: _LockInspection, *, token: str) 
         return False
     if insp.kind == "not_a_dir":
         raise NotADirectoryError(f"refusing to release lock path {path}: {insp.detail}")
-    if insp.kind == "unexpected":
+    if insp.kind in {"unexpected", "io_error"}:
         raise OSError(f"refusing to release lock path {path}: {insp.detail}")
     return insp.token == token
 
@@ -3057,7 +3236,7 @@ def _reconcile_lost_rename(
         )
         if insp.kind == "valid":
             return insp if insp.token == token else None
-        if insp.kind != "unexpected" or not same_inode:
+        if insp.kind not in {"unexpected", "io_error"} or not same_inode:
             return None
         if attempt + 1 < _RECONCILE_ATTEMPTS:
             time.sleep(_RECONCILE_POLL_S)
@@ -3087,6 +3266,7 @@ class _AcquireState:
     last_denied: OSError | None = None
     denied_while_absent: bool = False
     retried_after_absent: bool = False
+    retried_after_empty: bool = False
     reclaim_denied_logged: bool = False
     reclaim_denied_token: str | None = None
 
@@ -3152,11 +3332,8 @@ def _finish_acquisition(state: _AcquireState) -> MkdirLock:
     """
     state.stage_consumed = True
     lease = MkdirLock(lock_path=state.path, token=state.token)
-    now_s: float | None = None
-    if _touch_dir_nofollow(state.path):
-        with contextlib.suppress(OSError):
-            now_s = os.lstat(state.path).st_mtime
-    _prune_expired_sidecars(state.path, state.retention_s, now_s=now_s)
+    _touch_dir_nofollow(state.path)
+    _maybe_prune_expired_sidecars(state)
     _try_remove_empty_locktmp(state.path)
     return lease
 
@@ -3255,17 +3432,23 @@ def _try_commit_stage(
 
 def _handle_contention(
     state: _AcquireState, insp: _LockInspection | None
-) -> tuple[Literal["retry_now", "sleep"], _LockInspection]:
+) -> tuple[Literal["committed", "retry_now", "sleep"], _LockInspection]:
     """Handle one contention cycle after `os.rename()` did not commit."""
     assert state.stage_stat is not None
     state.denied_while_absent = False
     if insp is None:
         insp = _inspect_lock_path(state.path)
 
+    if _is_own_committed_inspection(state, insp):
+        # Lost-reply `EEXIST`/`ENOTEMPTY`: our staged rename already committed at `state.path`.
+        state.rename_attempted = True
+        return "committed", insp
+
     if insp.kind == "not_a_dir":
         raise NotADirectoryError(f"{insp.detail}: {state.path}")
 
     if insp.kind == "absent":
+        state.retried_after_empty = False
         if time.monotonic() >= state.deadline:
             raise _build_timeout_error(state, insp) from None
         if not state.retried_after_absent:
@@ -3276,14 +3459,25 @@ def _handle_contention(
     state.retried_after_absent = False
 
     if insp.kind == "empty":
-        # Guard #5 (platform-agnostic): remove unlocked empty `<lock>` and retry rename.
-        _try_rmdir_empty_lock(state.path)
+        # Guard #5 (platform-agnostic): remove unlocked empty `<lock>`. Retry immediately
+        # only when removal succeeded (at most once consecutively before sleeping, matching
+        # the `"absent"` branch); sleep if `rmdir` failed (e.g. `EBUSY` mount point or
+        # Windows open handle) instead of spinning at 100% CPU.
+        removed = _try_rmdir_empty_lock(state.path)
+        if not removed:
+            state.retried_after_empty = False
+            return "sleep", insp
         if time.monotonic() < state.deadline:
-            return "retry_now", insp
+            if not state.retried_after_empty:
+                state.retried_after_empty = True
+                return "retry_now", insp
+            return "sleep", insp
         if state.post_deadline_empty_retries < 1:
             state.post_deadline_empty_retries += 1
             return "retry_now", insp
         return "sleep", insp
+
+    state.retried_after_empty = False
 
     if (
         sys.platform != "win32"
@@ -3297,6 +3491,10 @@ def _handle_contention(
             f"release it while this process waits ({_CROSS_USER_HINT})",
             str(_locktmp_dir(state.path)),
         )
+
+    if insp.kind == "io_error":
+        log.debug("Could not inspect lock path %s: %s", state.path, insp.detail)
+        return "sleep", insp
 
     if insp.kind == "unexpected":
         log.debug("Refusing to reclaim lock path %s: %s", state.path, insp.detail)
@@ -3422,6 +3620,8 @@ def acquire_mkdir_lock(
                 continue
 
             action, insp = _handle_contention(state, insp)
+            if action == "committed":
+                return _finish_acquisition(state)
             if action == "retry_now":
                 continue
             if time.monotonic() >= state.deadline:

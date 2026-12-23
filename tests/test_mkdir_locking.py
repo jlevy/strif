@@ -157,6 +157,8 @@ def fresh_platform_caches() -> Iterator[None]:
         clear = getattr(getattr(ml, name), "cache_clear", None)
         if clear is not None:
             clear()
+    ml._clear_identity_cache()
+    ml._LAST_PRUNE_MONO.clear()
 
 
 def test_mkdir_locking_is_zero_dependency_stdlib_only() -> None:
@@ -1253,7 +1255,7 @@ def test_sidecar_retention_and_scaled_flat_sidecar_pruning(tmp_path: Path) -> No
     symlink_sidecar = locktmp / f"stage-{ml._new_lock_token()}"
     symlink_sidecar.symlink_to(external_target, target_is_directory=True)
 
-    lease = acquire_mkdir_lock(lock_path, timeout=0.0)
+    lease = acquire_mkdir_lock(lock_path, timeout=0.5)
     try:
         assert not expired_stage.exists()
         assert not expired_cleanup.exists()
@@ -1273,6 +1275,7 @@ def test_sidecar_retention_and_scaled_flat_sidecar_pruning(tmp_path: Path) -> No
     _write_owner_record(long_expired, _dead_owner_record(exp_tok, lock_name="resource.lock"))
     os.utime(long_expired, (time.time() - 950, time.time() - 950))
 
+    ml._LAST_PRUNE_MONO.clear()
     with mkdir_lock(lock_path, timeout=600.0):
         assert long_kept.is_dir()
         assert not long_expired.exists()
@@ -1507,9 +1510,10 @@ def test_lease_release_raises_oserror_on_unreadable_lock_and_owner_file(
         owner_file.chmod(0o000)
         try:
             insp = ml._inspect_lock_path(lock_path)
-            assert insp.kind == "unexpected"
-            with pytest.raises(LockTimeoutError, match="Permission denied"):
+            assert insp.kind == "io_error"
+            with pytest.raises(LockTimeoutError, match="Permission denied") as exc_info:
                 acquire_mkdir_lock(lock_path, timeout=0.0)
+            assert exc_info.value.holder_state == "unknown"
             with pytest.raises(PermissionError):
                 lease.release()
         finally:
@@ -1528,9 +1532,10 @@ def test_lease_release_raises_oserror_on_unreadable_lock_and_owner_file(
         monkeypatch.setattr(ml, "_read_regular_file", deny_owner_read)
         try:
             insp = ml._inspect_lock_path(lock_path)
-            assert insp.kind == "unexpected"
-            with pytest.raises(LockTimeoutError, match="simulated Windows EACCES"):
+            assert insp.kind == "io_error"
+            with pytest.raises(LockTimeoutError, match="simulated Windows EACCES") as exc_info:
                 acquire_mkdir_lock(lock_path, timeout=0.0)
+            assert exc_info.value.holder_state == "unknown"
             with pytest.raises(OSError, match="simulated Windows EACCES"):
                 lease.release()
         finally:
@@ -1971,6 +1976,7 @@ def test_post_commit_base_exception_lazy_fs_probe_and_fresh_commit_mtime(
     def interrupt_prune(*_args: object, **_kwargs: object) -> None:
         raise KeyboardInterrupt("simulated interrupt during post-commit prune")
 
+    ml._LAST_PRUNE_MONO.clear()
     monkeypatch.setattr(ml, "_prune_expired_sidecars", interrupt_prune)
     with pytest.raises(KeyboardInterrupt):
         acquire_mkdir_lock(lock_path, timeout=0.5)
@@ -2989,7 +2995,7 @@ def test_format_version_minor_compatibility_and_major_fail_closed(tmp_path: Path
     _write_owner_record(v11_old_stage, dict(v11_rec, token=v11_old_tok))
     os.utime(v11_old_stage, (aged, aged))
 
-    lease11 = acquire_mkdir_lock(v11_lock, timeout=0.0, reclaim_dead=True)
+    lease11 = acquire_mkdir_lock(v11_lock, timeout=0.5, reclaim_dead=True)
     try:
         assert not v11_old_stage.exists()
         assert not v11_locktmp.exists()
@@ -6555,7 +6561,7 @@ def test_astra_handoff_all_four_cases_fixed(
     monkeypatch.setattr(ml, "_release_checked", fail_once_then_succeed)
     monkeypatch.setattr(ml, "_RECONCILE_POLL_S", 0.0)
     with pytest.raises(KeyboardInterrupt):
-        acquire_mkdir_lock(lock2, timeout=0.0)
+        acquire_mkdir_lock(lock2, timeout=0.5)
     monkeypatch.undo()
     assert release_calls == [2]
     assert not lock2.exists()
@@ -8992,3 +8998,320 @@ def test_q11_lock_name_is_informational_on_read_and_renamed_lock_stays_valid(
     reclaimed2 = acquire_mkdir_lock(no_name_lock, timeout=0.0)
     assert reclaimed2.release() is True
     assert list(tmp_path.iterdir()) == []
+
+
+def test_q12_failed_empty_dir_rmdir_sleeps_instead_of_spinning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Review Q12: When an empty `<lock>` directory cannot be replaced by rename nor removed by
+    `rmdir` (e.g. `EBUSY` mount point or Windows open handle), the contention loop sleeps with
+    jitter rather than spinning at 100% CPU.
+    """
+    lock_path = tmp_path / "busy_empty.lock"
+    lock_path.mkdir()
+
+    real_rename = os.rename
+    real_rmdir = os.rmdir
+    rename_attempts = [0]
+    rmdir_attempts = [0]
+
+    def eexist_on_empty_lock(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        if Path(dst) == lock_path:
+            rename_attempts[0] += 1
+            raise OSError(errno.ENOTEMPTY, "simulated unreplaceable empty mount point", str(dst))
+        if src_dir_fd is None and dst_dir_fd is None:
+            real_rename(src, dst)
+        else:
+            real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    def ebusy_on_empty_lock(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> None:
+        if Path(path) == lock_path:
+            rmdir_attempts[0] += 1
+            raise OSError(errno.EBUSY, "Device or resource busy", str(path))
+        if dir_fd is None:
+            real_rmdir(path)
+        else:
+            real_rmdir(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr("os.rename", eexist_on_empty_lock)
+    monkeypatch.setattr("os.rmdir", ebusy_on_empty_lock)
+
+    with pytest.raises(LockTimeoutError) as exc_info:
+        acquire_mkdir_lock(lock_path, timeout=0.08, poll_interval=0.02)
+    assert exc_info.value.holder_state == "contended"
+    # With poll_interval=0.02 (jitter 0.01-0.03s) over 0.08s, attempts stay small (~3-10), never spinning.
+    assert 1 <= rename_attempts[0] <= 15
+    assert 1 <= rmdir_attempts[0] <= 15
+
+    # When rmdir succeeds on an empty `<lock>`, immediate retry still succeeds even at timeout=0.0.
+    monkeypatch.setattr("os.rmdir", real_rmdir)
+    monkeypatch.setattr("os.rename", real_rename)
+    lease = acquire_mkdir_lock(lock_path, timeout=0.0)
+    assert lease.release() is True
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("err_no", "err_msg"),
+    [
+        (errno.EMFILE, "Too many open files"),
+        (errno.EIO, "Input/output error"),
+    ],
+)
+def test_q13_inspection_io_error_reports_unknown_not_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err_no: int, err_msg: str
+) -> None:
+    """
+    Review Q13: Operational `OSError`s (`EMFILE`, `EIO`, etc.) during lock inspection produce
+    `kind="io_error"` and `LockTimeoutError(holder_state="unknown")`, never `holder_state="invalid"`
+    with advice to delete a live lock.
+    """
+    lock_path = tmp_path / f"io_err_{err_no}.lock"
+    holder = acquire_mkdir_lock(lock_path, timeout=0.5)
+    try:
+        owner_file = _owner_file(lock_path, holder.token)
+        real_read = ml._read_regular_file
+        real_listdir = os.listdir
+
+        def fail_read(
+            path: Path, max_bytes: int = ml._MAX_OWNER_BYTES
+        ) -> tuple[Literal["ok", "invalid", "oversized"], bytes | None]:
+            if path == owner_file:
+                raise OSError(err_no, err_msg, str(path))
+            return real_read(path, max_bytes)
+
+        monkeypatch.setattr(ml, "_read_regular_file", fail_read)
+        insp_read = ml._inspect_lock_path(lock_path)
+        assert insp_read.kind == "io_error"
+        assert err_msg in insp_read.detail
+        with pytest.raises(LockTimeoutError) as exc_read:
+            acquire_mkdir_lock(lock_path, timeout=0.0)
+        assert exc_read.value.holder_state == "unknown"
+        assert exc_read.value.holder_token is None
+        msg_read = str(exc_read.value)
+        assert err_msg in msg_read
+        assert "not a valid" not in msg_read
+        assert "stop every process" not in msg_read
+
+        monkeypatch.setattr(ml, "_read_regular_file", real_read)
+
+        def fail_listdir(path: Any = ".") -> list[str]:
+            if not isinstance(path, int) and Path(path) == lock_path:
+                raise OSError(err_no, err_msg, str(path))
+            return real_listdir(path)
+
+        monkeypatch.setattr("os.listdir", fail_listdir)
+        insp_dir = ml._inspect_lock_path(lock_path)
+        assert insp_dir.kind == "io_error"
+        with pytest.raises(LockTimeoutError) as exc_dir:
+            acquire_mkdir_lock(lock_path, timeout=0.0)
+        assert exc_dir.value.holder_state == "unknown"
+        assert exc_dir.value.holder_token is None
+        assert err_msg in str(exc_dir.value)
+        assert "not a valid" not in str(exc_dir.value)
+        monkeypatch.setattr("os.listdir", real_listdir)
+    finally:
+        assert holder.release() is True
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("err_no", [errno.EEXIST, errno.ENOTEMPTY])
+def test_q14_lost_reply_eexist_or_enotempty_completes_own_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    err_no: int,
+) -> None:
+    """
+    Review Q14: If publish `os.rename(stage, lock_path)` actually committed on disk but raised
+    `EEXIST` or `ENOTEMPTY`, `_handle_contention` detects our own token and completes the
+    handoff even at `timeout=0.0` instead of timing out and stranding our lock.
+    """
+    lock_path = tmp_path / "lost_reply_eexist.lock"
+    real_rename = os.rename
+    injected = [False]
+
+    def commit_then_raise(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        if src_dir_fd is None and dst_dir_fd is None:
+            real_rename(src, dst)
+        else:
+            real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if Path(dst) == lock_path and not injected[0]:
+            injected[0] = True
+            if err_no == errno.EEXIST:
+                raise FileExistsError(errno.EEXIST, "File exists", str(dst))
+            raise OSError(errno.ENOTEMPTY, "Directory not empty", str(dst))
+
+    monkeypatch.setattr("os.rename", commit_then_raise)
+    lease = acquire_mkdir_lock(lock_path, timeout=0.0)
+    try:
+        assert injected == [True]
+        assert _owner_file(lock_path, lease.token).is_file()
+    finally:
+        monkeypatch.setattr("os.rename", real_rename)
+        assert lease.release() is True
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_q15_prune_throttled_per_interval_skipped_on_timeout_zero_and_avoids_hol_starvation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Review Q15:
+    1. `timeout == 0` skips sidecar pruning completely.
+    2. `timeout > 0` throttles pruning to at most once per `retention_s / 4` per path/process.
+    3. Streaming `os.scandir()` advances past >64 unprunable expired entries without starving
+       later prunable expired entries.
+    """
+    lock_path = tmp_path / "throttled.lock"
+    prune_calls = [0]
+    real_prune = ml._prune_expired_sidecars
+
+    def spy_prune(
+        path: Path,
+        retention_s: float,
+        *,
+        now_s: float | None = None,
+        exclude_names: frozenset[str] = ml._EMPTY_NAMES,
+        max_entries: int | None = ml._MAX_PRUNE_CANDIDATES_PER_ACQUIRE,
+    ) -> bool:
+        prune_calls[0] += 1
+        return real_prune(
+            path,
+            retention_s,
+            now_s=now_s,
+            exclude_names=exclude_names,
+            max_entries=max_entries,
+        )
+
+    monkeypatch.setattr(ml, "_prune_expired_sidecars", spy_prune)
+
+    # 1. `timeout == 0` never invokes pruning.
+    lease0 = acquire_mkdir_lock(lock_path, timeout=0.0)
+    assert lease0.release() is True
+    assert prune_calls == [0]
+
+    # 2. `timeout > 0` prunes once, throttles within `retention_s / 4`, then prunes again after.
+    fake_mono = [1000.0]
+    monkeypatch.setattr(ml.time, "monotonic", lambda: fake_mono[0])
+
+    lease1 = acquire_mkdir_lock(lock_path, timeout=0.5)
+    assert lease1.release() is True
+    assert prune_calls == [1]
+
+    fake_mono[0] += 10.0  # well inside 300.5 / 4 (~75.1s)
+    lease2 = acquire_mkdir_lock(lock_path, timeout=0.5)
+    assert lease2.release() is True
+    assert prune_calls == [1]
+
+    fake_mono[0] += 100.0  # past retention_s / 4
+    lease3 = acquire_mkdir_lock(lock_path, timeout=0.5)
+    assert lease3.release() is True
+    assert prune_calls == [2]
+
+    # 3. Unprunable expired entries (>64) at head of `.locktmp/` never starve valid expired entries.
+    monkeypatch.undo()
+    hol_lock = tmp_path / "hol.lock"
+    locktmp = _locktmp(hol_lock)
+    locktmp.mkdir()
+    unprunable_count = ml._MAX_PRUNE_CANDIDATES_PER_ACQUIRE + 6
+    prunable_count = 10
+    for i in range(unprunable_count):
+        tok = f"20260101T000000Z-{i:06d}-holbad{i:03d}"
+        stage = locktmp / f"stage-{tok}"
+        stage.mkdir()
+        # Foreign file inside stage-* makes `_prune_verified_sidecar_dir()` refuse to delete it.
+        (stage / "foreign-keep.txt").write_text("keep", encoding="utf-8")
+    for i in range(prunable_count):
+        tok = f"20260101T000000Z-{i:06d}-holok{i:03d}"
+        stage = locktmp / f"stage-{tok}"
+        stage.mkdir()
+        (stage / f"{LOCK_OWNER_FILE_PREFIX}{tok}.json").write_bytes(b"")
+
+    assert ml._prune_expired_sidecars(hol_lock, 300.0, now_s=time.time() + 1000.0) is True
+    remaining_names = sorted(p.name for p in locktmp.iterdir())
+    assert len(remaining_names) == unprunable_count
+    assert all("holbad" in n for n in remaining_names)
+
+
+def test_q16_process_identity_cached_per_fork_generation_and_ticks_skip_btime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Review Q16:
+    1. Constant per-process identity is cached per `(_fork_generation, os.getpid())` across
+       acquisitions and liveness polls, and invalidated on `_after_fork_in_child()`.
+    2. On Linux, comparing `start_ticks` in `_pid_identity()` never reads `/proc/stat` `btime`.
+    """
+    # 1. Verify identity cache reuse and fork invalidation.
+    ml._clear_identity_cache()
+    assert ml._self_identity_cache is None
+    rec1 = ml._build_owner_identity()
+    snap1 = ml._self_identity_cache
+    assert snap1 is not None
+    rec2 = ml._build_owner_identity()
+    assert rec1 == rec2
+    assert ml._self_identity_cache is snap1
+    # Probing owner liveness reuses the exact same cached identity object.
+    assert ml._probe_owner_liveness(rec1) is True
+    assert ml._self_identity_cache is snap1
+    # Simulated fork clears cache and rotates fork generation so the child recomputes.
+    ml._after_fork_in_child()
+    assert ml._self_identity_cache is None
+    rec3 = ml._build_owner_identity()
+    snap3 = ml._self_identity_cache
+    assert snap3 is not None and snap3 is not snap1
+    assert rec3["pid"] == os.getpid()
+
+    # 2. On Linux, `start_ticks` comparison never reads `/proc/stat` `btime`.
+    btime_calls = [0]
+    real_read_text = Path.read_text
+
+    def fake_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        s = self.as_posix()
+        if s == "/proc/4242/stat":
+            return "4242 (worker) S " + " ".join(["0"] * 18) + " 500 0 0"
+        if s == "/proc/stat":
+            btime_calls[0] += 1
+            return "cpu 0 0 0 0\nbtime 1700000000\n"
+        return real_read_text(self, *args, **kwargs)
+
+    def _fake_sysconf(_name: str | int) -> int:
+        return 100
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ml, "_procfs_is_own_pidns", lambda: True)
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    monkeypatch.setattr(os, "sysconf", _fake_sysconf, raising=False)
+
+    assert (
+        ml._pid_identity(4242, expected_create_time=1700000005.0, expected_start_ticks=500)
+        == "verified"
+    )
+    assert (
+        ml._pid_identity(4242, expected_create_time=1700000004.0, expected_start_ticks=499)
+        == "dead"
+    )
+    assert (
+        ml._pid_identity(4242, expected_create_time=1700000010.0, expected_start_ticks=999) is None
+    )
+    assert btime_calls == [0]
+
+    # Only when `expected_start_ticks` is absent and `expected_create_time` is provided do we read `btime`.
+    assert (
+        ml._pid_identity(4242, expected_create_time=1700000005.0, expected_start_ticks=None)
+        == "verified"
+    )
+    assert btime_calls == [1]
