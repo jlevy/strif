@@ -1897,20 +1897,26 @@ def _revalidate_parent_dir(parent: Path) -> None:
         os.listdir(parent)
 
 
-def _drop_stale_dir_cache(*dirs: Path) -> None:
+def _drop_stale_dir_cache(parent: Path, *children: Path) -> None:
     """
-    Make this NFS client stop trusting cached copies of `dirs` (best effort).
+    Make this NFS client stop trusting cached copies of `children` and `parent` (best effort).
 
-    With NFSv4 directory delegations (Linux 7.0), a client can keep a cached `.locktmp` after
-    another mount of the same export on the same host replaced it. `mkdir(.locktmp)` then
-    fails with `EEXIST`, `lstat` succeeds on the old directory, and every use of it fails with
-    `ENOENT`, for as long as the delegation lasts. `listdir`, `fsync`, forced `statx`, and
-    `rmdir` do not clear this, but setting the directory's timestamp does. Call this only
-    after such a failure: it changes the directory's mtime.
+    With NFSv4 directory delegations (Linux 7.0), a client can keep a cached entry after
+    another mount of the same export on the same host replaced it, for as long as the
+    delegation lasts. The entry then contradicts the server: `mkdir(.locktmp)` fails with
+    `EEXIST` but using it fails with `ENOENT`, or `rename(stage, <lock>)` finds a lock that
+    `lstat` reports as absent. Listing or `fsync`ing a directory does not clear this, but
+    setting its timestamp does. A stale entry can rest on a delegation for the directory
+    itself or for its parent, so refresh both.
+
+    Call this only after such a contradiction: it changes mtimes. Lock operations already
+    change the mtime of `parent`.
     """
     if sys.platform.startswith("linux"):
-        for path in dirs:
+        for path in children:
             _touch_dir_nofollow(path)
+        with contextlib.suppress(OSError):
+            os.utime(parent)
 
 
 def _lstat_dir_or_recheck_smb(path: Path) -> os.stat_result:
@@ -2051,7 +2057,7 @@ def _probe_fs_now(lock_path: Path) -> float:
                     and attempt + 1 < _LOCKTMP_RACE_RETRIES
                     and lock_path.parent.is_dir()
                 ):
-                    _drop_stale_dir_cache(_locktmp_dir(lock_path))
+                    _drop_stale_dir_cache(lock_path.parent, _locktmp_dir(lock_path))
                     _revalidate_parent_dir(lock_path.parent)
                     _locktmp_retry_backoff(attempt)
                     continue
@@ -2649,7 +2655,7 @@ def _prepare_stage_dir(
                     and attempt + 1 < _LOCKTMP_RACE_RETRIES
                     and lock_path.parent.is_dir()
                 ):
-                    _drop_stale_dir_cache(_locktmp_dir(lock_path))
+                    _drop_stale_dir_cache(lock_path.parent, _locktmp_dir(lock_path))
                     _revalidate_parent_dir(lock_path.parent)
                     _locktmp_retry_backoff(attempt)
                     continue
@@ -3505,7 +3511,7 @@ def _retire_lock(
                     ):
                         # A failed rename also makes an NFS client cache our owner file as
                         # missing, so refresh <lock> as well as `.locktmp` before looking.
-                        _drop_stale_dir_cache(locktmp, path)
+                        _drop_stale_dir_cache(path.parent, locktmp, path)
                         # Guard #1 & #4: check lost-reply receipt first, else re-inspect <lock>.
                         if _verify_retire_receipt(locktmp, retire_name, token=token):
                             break
@@ -3887,6 +3893,8 @@ def _handle_contention(
         if not state.retried_after_absent:
             state.retried_after_absent = True
             return "retry_now", insp
+        # `rename` found a lock twice in a row that inspection cannot see.
+        _drop_stale_dir_cache(state.path.parent, state.path)
         return "sleep", insp
 
     state.retried_after_absent = False
@@ -3927,6 +3935,7 @@ def _handle_contention(
 
     if insp.kind == "io_error":
         log.debug("Could not inspect lock path %s: %s", state.path, insp.detail)
+        _drop_stale_dir_cache(state.path.parent, state.path)
         return "sleep", insp
 
     if insp.kind == "unexpected":

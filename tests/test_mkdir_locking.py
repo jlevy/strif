@@ -10141,7 +10141,7 @@ def test_release_recovers_from_stale_cached_locktmp(
     )
     # The failed rename also makes the client see <lock> as empty until it is refreshed.
     refreshed: list[Path] = []
-    real_drop = ml._drop_stale_dir_cache
+    real_drop: Callable[..., None] = ml._drop_stale_dir_cache
 
     def record_drop(*dirs: Path) -> None:
         refreshed.extend(dirs)
@@ -10152,3 +10152,35 @@ def test_release_recovers_from_stale_cached_locktmp(
     assert failures == [1]
     assert lock_path in refreshed
     assert not lock_path.exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux NFS client behavior")
+@pytest.mark.parametrize("stale_errno", [errno.ENOENT, errno.ESTALE])
+def test_acquire_recovers_from_stale_cached_lock_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_errno: int
+) -> None:
+    """
+    A dead holder's `<lock>` that this mount sees as absent or `ESTALE` until the parent's
+    timestamp is set (strif-67ga). Without the refresh, acquire times out on a dead lock.
+    """
+    lock_path = tmp_path / "x.lock"
+    code = f"import os, strif; strif.acquire_mkdir_lock({str(lock_path)!r}); os._exit(0)"
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+    is_stale = [True]
+    real_lstat, real_utime = os.lstat, os.utime
+
+    def fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if is_stale[0] and Path(path) == lock_path:
+            raise OSError(stale_errno, os.strerror(stale_errno), str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    def fake_utime(path: Any, *args: Any, **kwargs: Any) -> None:
+        real_utime(path, *args, **kwargs)
+        if Path(path) == tmp_path:
+            is_stale[0] = False
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "utime", fake_utime)
+    with mkdir_lock(lock_path, timeout=2, poll_interval=0.01):
+        assert is_stale == [False]

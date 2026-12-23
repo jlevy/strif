@@ -1129,12 +1129,14 @@ pinned-directory-fd and path-based layers:
     the parent directory (`os.listdir`) on transient `ENOENT`/`ESTALE`, purge stuck
     stale `.locktmp/` positive dentries via `os.rmdir` on `ESTALE`, and fall back to
     token-safe direct `unlink` if `.locktmp/` remains `ESTALE` during release.
-  - On Linux 7.0, NFSv4 directory delegations let a client keep a stale `.locktmp/`
-    after another mount of the same export on the same host replaced it: `mkdir` returns
-    `EEXIST`, `lstat` succeeds, and every use fails with `ENOENT`. Listing the parent
-    does not clear this.
-    After such a failure, setting the timestamp of `.locktmp/` (and of `<lock>/` during
-    release) does.
+  - On Linux 7.0, NFSv4 directory delegations let a client keep a stale entry for
+    `.locktmp/` or `<lock>` after another mount of the same export on the same host
+    replaced it, for as long as the delegation lasts.
+    Using a stale `.locktmp/` fails with `ENOENT` although `mkdir` returns `EEXIST`; a
+    stale `<lock>` reads as absent or `ESTALE` although the publish `rename` finds it
+    taken. Listing the parent does not clear this.
+    Setting the timestamp of the entry and of its parent does, so the library does that
+    after such a contradiction.
   - On Linux `cifs.ko` mounts (`SMB_SUPER_MAGIC`, `CIFS_SUPER_MAGIC`,
     `SMB2_SUPER_MAGIC`), transient `EIO` (`STATUS_SHARING_VIOLATION`) and `ENOTDIR`
     contended rename collisions are retried (still failing fast on real regular files or
