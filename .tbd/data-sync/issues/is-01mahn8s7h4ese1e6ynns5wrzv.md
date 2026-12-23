@@ -1,16 +1,16 @@
 ---
 type: is
 id: is-01mahn8s7h4ese1e6ynns5wrzv
-title: "[bug] NFSv4.2: post-kill acquire timed out after 13 s with no holder left ('contended by another process'); seen once in CI"
+title: "[bug] NFSv4.2 on Linux 7.0: acquire stalls on a stale .locktmp entry (directory delegations) and times out on a free lock"
 kind: bug
 status: open
 priority: 1
-version: 3
+version: 4
 labels: []
 dependencies: []
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 created_at: 2026-12-23T14:35:46.801Z
-updated_at: 2026-12-23T14:58:46.877Z
+updated_at: 2026-12-23T15:05:03.493Z
 ---
 Seen once in CI on real loopback NFSv4.2 with two client caches: run 51357197054, job 158667722659, PR 25 head 90dcaea (src identical to bc282ac).
 
@@ -28,15 +28,17 @@ Next: this session is trying to reproduce it in the VM lab and will add results 
 
 ## Notes
 
-Status 2026-12-23 (replaces the earlier notes here).
+CAUSE FOUND 2026-12-23 (replaces the earlier notes here). CI job 158686905348 on PR 25 (head 9d5ad68, src same as bc282ac) failed with diagnostics on. Runner kernel: 7.0.0-1020-azure, which has NFSv4 directory delegations.
 
-Failed in 2 of 4 CI runs on PR 25 (jobs 158667722659 and 158673377876), and in 0 of the 11 earlier runs checked on PR 24. The lock source is the same in all four and bc282ac. The PR 25 setup script then passed twice unchanged, so the failure is intermittent. Whether the new setup makes it more likely is not known. Cloud provider is ruled out: both AWS and Azure runners have passed.
+What the stuck mount did, over and over for 13 s (1,033 calls, none slow):
+1. os.mkdir(.locktmp) -> EEXIST (it exists on the server)
+2. os.lstat(.locktmp) -> ok, but this is a stale cached copy of an older, deleted .locktmp
+3. os.mkdir(.locktmp/stage-...) -> ENOENT
+4. os.listdir(parent) -> ok. This is _revalidate_parent_dir, and it does not clear the stale entry.
+At the end, that mount showed lock=ESTALE and an old .locktmp listing, while the second mount showed the lock absent. Three workers were also stuck for over 10 s. No overlap: this is a liveness bug, not an exclusion bug.
 
-Evidence from the two failures:
-- Recovery failed after 13.196 s and 13.234 s against a 10 s timeout.
-- In the first, the kill phase overran by about 30 s, which equals three workers hitting the 10 s join limit. Three of the six workers use each mount, so probably one mount stayed stuck for over 40 s while the other worked. This is inferred from timing, not observed.
-- 0 overlaps in both.
+Why refresh fails (inferred): the server lists a read delegation on the parent and on .locktmp for the client, so the client trusts its cache. All four test mounts share one NFS client identity, and a server need not recall a delegation when the change comes from the same client.
 
-Not reproduced in VMs so far: 36 kill bursts on kernel 6.8, 63 on 7.0.
+So one host with two separate mounts of the same export is affected (nosharecache; possibly bind-mounted containers with their own mounts). Whether separate hosts are affected is NOT known; being tested in the VM lab on kernel 7.0.
 
-PR 25 now prints the slowest, first and last filesystem calls plus each mount's view when recovery fails, so the next occurrence should show the cause.
+Not a fix, but worth knowing: rmdir(.locktmp) was tried once at the end and got ENOTEMPTY, so the ESTALE workaround in _ensure_locktmp_dir would not have cleared this. The nfsv4 module has a directory_delegations parameter that could confirm the cause.
