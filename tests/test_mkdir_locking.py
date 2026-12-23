@@ -9516,7 +9516,7 @@ def test_smb_synthetic_inode_change_silly_rename_and_enotdir_resilience(
     1. Mid-inspection synthetic `st_ino` change (`cifs_autodisable_serverino` / `noserverino`)
        must not cause `_inspect_lock_path` to return `"absent"` or `release()` to raise
        `LockLostError`.
-    2. Ephemeral kernel silly-rename files (`.__smb*`, `.nfs*`) inside `<lock>/` must not
+    2. Ephemeral Linux CIFS/SMB silly-rename files (`.__smb*`) inside `<lock>/` must not
        trigger `_ForeignEntriesLeftoverError` on release or `"unexpected"` on inspection.
     3. Transient `NotADirectoryError` (`ENOTDIR`) on Linux SMB `os.rename(stage, lock)` when
        `<lock>` is a real directory or absent retries as contention while real regular files
@@ -9750,3 +9750,180 @@ def test_linux_smb_transient_non_directory_lstat_is_rechecked(
     with pytest.raises(NotADirectoryError):
         acquire_mkdir_lock(lock_path, timeout=5.0)
     assert enotdir_hits == [1]
+
+
+def test_linux_smb_release_rechecks_transient_non_directory_lstat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    `strif-13by`: a single transient non-directory `os.lstat` reading on Linux SMB during
+    `release()` (initial inspection, pre-rename check, or direct-unlink fallback) must be
+    rechecked before raising `NotADirectoryError` and stranding the lock. Real regular files
+    and non-SMB mounts still raise `NotADirectoryError` immediately.
+    """
+    lock_path = tmp_path / "smb_release_non_dir.lock"
+    reg_file = tmp_path / "regular_release"
+    reg_file.write_text("x", encoding="utf-8")
+    real_lstat = os.lstat
+    on_smb = [True]
+    stale_reads = [0]
+
+    def _smb_mount(_p: Path) -> bool:
+        return on_smb[0]
+
+    def stale_lstat(p: os.PathLike[str] | str, *, dir_fd: int | None = None) -> os.stat_result:
+        if Path(p) == lock_path and stale_reads[0] > 0:
+            stale_reads[0] -= 1
+            return real_lstat(reg_file)
+        return real_lstat(p, dir_fd=dir_fd)
+
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _smb_mount)
+
+    # 1. Transient non-dir reading on release() initial inspection recovers cleanly.
+    lease = acquire_mkdir_lock(lock_path, timeout=5.0)
+    monkeypatch.setattr("os.lstat", stale_lstat)
+    stale_reads[0] = 2
+    assert lease.release() is True
+    assert stale_reads == [0]
+    assert not lock_path.exists()
+
+    # 2. Transient non-dir reading on mid-inspection `_lstat_live_dir` calls (#2/#3) and on
+    # pre-rename `lstat` (#4) inside `_retire_lock` must not return False (`LockLostError`) or raise.
+    for target_call in (2, 3, 4):
+        monkeypatch.setattr("os.lstat", real_lstat)
+        lease2 = acquire_mkdir_lock(lock_path, timeout=5.0)
+        calls_seen = [0]
+
+        def stale_on_call(
+            p: os.PathLike[str] | str,
+            *,
+            dir_fd: int | None = None,
+            hit: int = target_call,
+            counter: list[int] = calls_seen,
+        ) -> os.stat_result:
+            if Path(p) == lock_path:
+                counter[0] += 1
+                if counter[0] == hit:
+                    return real_lstat(reg_file)
+            return real_lstat(p, dir_fd=dir_fd)
+
+        monkeypatch.setattr("os.lstat", stale_on_call)
+        assert lease2.release() is True
+        assert calls_seen[0] > target_call
+        assert not lock_path.exists()
+
+    # 3. Transient non-dir reading on `.locktmp/` and syscall ENOTDIR on retire rename/unlink.
+    monkeypatch.setattr("os.lstat", real_lstat)
+    locktmp_path = _locktmp(lock_path)
+    lease_lt = acquire_mkdir_lock(lock_path, timeout=5.0)
+    locktmp_path.mkdir(exist_ok=True)
+    lt_stale = [1]
+
+    def stale_locktmp_lstat(
+        p: os.PathLike[str] | str, *, dir_fd: int | None = None
+    ) -> os.stat_result:
+        if Path(p) == locktmp_path and lt_stale[0] > 0:
+            lt_stale[0] -= 1
+            return real_lstat(reg_file)
+        return real_lstat(p, dir_fd=dir_fd)
+
+    real_rename = os.rename
+    retire_enotdir = [1]
+
+    def enotdir_once_on_retire(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        if Path(src).parent == lock_path and retire_enotdir[0] > 0:
+            retire_enotdir[0] -= 1
+            raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(src), None, str(dst))
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr("os.lstat", stale_locktmp_lstat)
+    monkeypatch.setattr("os.rename", enotdir_once_on_retire)
+    assert lease_lt.release() is True
+    assert lt_stale == [0]
+    assert retire_enotdir == [0]
+    assert not lock_path.exists()
+    monkeypatch.setattr("os.rename", real_rename)
+
+    # 4. Bug 3: lost-reply own-lock commit followed by transient SMB `S_IFREG` inspection
+    # recognizes our own token and commits instead of stranding the lock with timeout=0.
+    monkeypatch.setattr("os.lstat", real_lstat)
+    lost_lock = tmp_path / "smb_lost_reply_non_dir.lock"
+    lost_hits = [0]
+    lost_stale = [0]
+
+    def lost_reply_eexist_then_stale(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        if Path(dst) == lost_lock and lost_hits[0] == 0:
+            lost_hits[0] += 1
+            real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            lost_stale[0] = 2
+            raise FileExistsError(errno.EEXIST, "File exists", str(dst))
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    def stale_lost_lstat(p: os.PathLike[str] | str, *, dir_fd: int | None = None) -> os.stat_result:
+        if Path(p) == lost_lock and lost_stale[0] > 0:
+            lost_stale[0] -= 1
+            return real_lstat(reg_file)
+        return real_lstat(p, dir_fd=dir_fd)
+
+    monkeypatch.setattr("os.rename", lost_reply_eexist_then_stale)
+    monkeypatch.setattr("os.lstat", stale_lost_lstat)
+    with mkdir_lock(lost_lock, timeout=0.0):
+        assert lost_hits == [1]
+        assert lost_stale == [0]
+    assert not lost_lock.exists()
+    monkeypatch.setattr("os.rename", real_rename)
+
+    # 5. Bug 4a: SMB EIO on `os.lstat(path)` BEFORE `os.unlink` inside `_retire_via_direct_unlink`
+    # must NOT arm lost-reply unlink reconciliation or mask an external release (LockLostError).
+    monkeypatch.setattr("os.lstat", real_lstat)
+    masked_lock = tmp_path / "smb_lstat_eio_no_mask.lock"
+    lease_masked = acquire_mkdir_lock(masked_lock, timeout=5.0)
+    owner_name = ml._owner_filename(lease_masked.token)
+    lstat_eio_once = [1]
+
+    def lstat_eio_and_external_release(
+        p: os.PathLike[str] | str, *, dir_fd: int | None = None
+    ) -> os.stat_result:
+        if Path(p) == masked_lock and lstat_eio_once[0] > 0:
+            lstat_eio_once[0] -= 1
+            # Simulate another actor releasing the lock right when our pre-unlink lstat hits EIO.
+            (masked_lock / owner_name).unlink()
+            masked_lock.rmdir()
+            raise OSError(errno.EIO, "Input/output error", str(p))
+        return real_lstat(p, dir_fd=dir_fd)
+
+    monkeypatch.setattr("os.lstat", lstat_eio_and_external_release)
+    assert (
+        ml._retire_via_direct_unlink(
+            masked_lock, owner_name=owner_name, effective_deadline=time.monotonic() + 1.0
+        )
+        is False
+    )
+    assert lstat_eio_once == [0]
+
+    # 6. Real regular file on SMB still raises NotADirectoryError on release_mkdir_lock.
+    monkeypatch.setattr("os.lstat", real_lstat)
+    with pytest.raises(NotADirectoryError):
+        release_mkdir_lock(reg_file, token=lease_lt.token)
+
+    # 7. Off SMB, the first non-dir reading during release() is authoritative.
+    on_smb[0] = False
+    lease3 = acquire_mkdir_lock(lock_path, timeout=5.0)
+    monkeypatch.setattr("os.lstat", stale_lstat)
+    stale_reads[0] = 1
+    with pytest.raises(NotADirectoryError):
+        lease3.release()
+    monkeypatch.setattr("os.lstat", real_lstat)
+    assert release_mkdir_lock(lock_path, token=lease3.token) is True

@@ -780,8 +780,9 @@ def _win_drive_root(path: Path) -> str | None:
     return None
 
 
-def _linux_statfs_magic(path: Path) -> int | None:
-    """Return Linux `struct statfs.f_type` magic for `path`, or `None` if unavailable."""
+@functools.lru_cache(maxsize=1)
+def _linux_statfs_fn() -> Any:
+    """Return cached Linux libc `statfs64`/`statfs` function, or `None` if unavailable."""
     if not sys.platform.startswith("linux"):
         return None
     ct = _import_ctypes()
@@ -798,6 +799,20 @@ def _linux_statfs_magic(path: Path) -> int | None:
             return None
         statfs_fn.argtypes = [ct.c_char_p, ct.c_void_p]
         statfs_fn.restype = ct.c_int
+        return statfs_fn
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _linux_statfs_magic(path: Path) -> int | None:
+    """Return Linux `struct statfs.f_type` magic for `path`, or `None` if unavailable."""
+    statfs_fn = _linux_statfs_fn()
+    if statfs_fn is None:
+        return None
+    ct = _import_ctypes()
+    if ct is None:
+        return None
+    try:
         buf = ct.create_string_buffer(256)
         if statfs_fn(os.fsencode(path), buf) != 0:
             return None
@@ -808,12 +823,14 @@ def _linux_statfs_magic(path: Path) -> int | None:
 
 
 def _is_linux_smb_filesystem(path: Path) -> bool:
-    """Return `True` iff `path` (or its parent) resides on a Linux CIFS/SMB2/SMB3 mount."""
+    """Return `True` iff `path`'s parent directory (or `path`) resides on a Linux CIFS/SMB mount."""
     if not sys.platform.startswith("linux"):
         return False
-    magic = _linux_statfs_magic(path)
+    # Check `path.parent` first: avoids a failing syscall when `path` is absent and never follows
+    # a local symlink at `path` that points onto a remote SMB share.
+    magic = _linux_statfs_magic(path.parent)
     if magic is None:
-        magic = _linux_statfs_magic(path.parent)
+        magic = _linux_statfs_magic(path)
     return magic in _LINUX_SMB_FS_MAGICS
 
 
@@ -1821,6 +1838,42 @@ def _revalidate_parent_dir(parent: Path) -> None:
         os.listdir(parent)
 
 
+def _lstat_dir_or_recheck_smb(path: Path) -> os.stat_result:
+    """
+    `os.lstat(path)` with bounded revalidation on Linux CIFS/SMB mounts.
+
+    When a Samba backing filesystem (like ext4) immediately reuses an unlinked regular
+    file's inode number for a new directory, Linux `cifs.ko` can briefly report `S_IFREG`
+    or `ENOTDIR` before autodisabling `serverino`. Rechecking up to 3 times (~30 ms)
+    clears that transient collision while failing immediately on symlinks, Windows reparse
+    points, and non-SMB paths.
+    """
+    for attempt in range(4):
+        try:
+            st = os.lstat(path)
+        except NotADirectoryError:
+            if attempt < 3 and _is_linux_smb_filesystem(path):
+                time.sleep(_WIN_RETRY_POLL_S)
+                _revalidate_parent_dir(path.parent)
+                continue
+            raise
+        if _is_symlink_or_reparse_point(st) or stat.S_ISDIR(st.st_mode):
+            return st
+        if attempt < 3 and _is_linux_smb_filesystem(path):
+            time.sleep(_WIN_RETRY_POLL_S)
+            _revalidate_parent_dir(path.parent)
+            continue
+        return st
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _require_real_dir(path: Path, message: str) -> None:
+    """Verify `path` is a real directory (not a symlink/reparse point or regular file)."""
+    st = _lstat_dir_or_recheck_smb(path)
+    if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(message)
+
+
 def _ensure_locktmp_dir(lock_path: Path) -> Path:
     """Ensure `<parent>/.<name>.locktmp` exists as a real directory (refusing symlinks/non-dirs)."""
     locktmp = _locktmp_dir(lock_path)
@@ -1830,7 +1883,7 @@ def _ensure_locktmp_dir(lock_path: Path) -> Path:
             return locktmp
         except FileExistsError:
             try:
-                st = _retry_win_permission(functools.partial(os.lstat, locktmp))
+                st = _retry_win_permission(functools.partial(_lstat_dir_or_recheck_smb, locktmp))
             except OSError as exc:
                 if (
                     (_is_locktmp_race_error(exc) or _is_linux_smb_transient_error(exc, lock_path))
@@ -1862,11 +1915,7 @@ def _ensure_locktmp_dir(lock_path: Path) -> Path:
                 _locktmp_retry_backoff(attempt)
                 continue
             raise
-    _revalidate_parent_dir(lock_path.parent)
-    st = _retry_win_permission(functools.partial(os.lstat, locktmp))
-    if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
-        raise NotADirectoryError(f"lock administration path is not a directory: {locktmp}")
-    return locktmp
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _try_remove_empty_locktmp(lock_path: Path) -> None:
@@ -2587,7 +2636,7 @@ def _inspect_lock_path(
     st: os.stat_result | None = None
     for dp_attempt in range(_WIN_DELETE_PENDING_RETRIES):
         try:
-            st = os.lstat(lock_path)
+            st = _lstat_dir_or_recheck_smb(lock_path)
             break
         except FileNotFoundError:
             return _LockInspection(kind="absent")
@@ -2618,8 +2667,10 @@ def _inspect_lock_path(
 
     def _lstat_live_dir() -> os.stat_result | None:
         try:
-            live = os.lstat(lock_path)
+            live = _lstat_dir_or_recheck_smb(lock_path)
         except FileNotFoundError:
+            return None
+        except NotADirectoryError:
             return None
         except OSError:
             if raise_on_error:
@@ -3038,7 +3089,7 @@ def _verify_retire_receipt(locktmp: Path, retire_name: str, *, token: str) -> bo
     """Return `True` if `.<name>.locktmp/<retire_name>` is our lost-reply retirement receipt."""
     for attempt in range(3):
         try:
-            st_lt = os.lstat(locktmp)
+            st_lt = _lstat_dir_or_recheck_smb(locktmp)
         except OSError as exc:
             if _is_linux_smb_transient_error(exc, locktmp) and attempt < 2:
                 _revalidate_parent_dir(locktmp.parent)
@@ -3153,10 +3204,10 @@ def _retire_via_direct_unlink(
     target = path / owner_name
     smb_unlink_eio_attempted = False
     while True:
+        unlink_started = False
         try:
-            st_lock = os.lstat(path)
-            if _is_symlink_or_reparse_point(st_lock) or not stat.S_ISDIR(st_lock.st_mode):
-                raise NotADirectoryError(f"refusing to release lock path {path}: not a directory")
+            _require_real_dir(path, f"refusing to release lock path {path}: not a directory")
+            unlink_started = True
             _retry_win_permission(
                 functools.partial(os.unlink, target),
                 deadline=effective_deadline,
@@ -3170,14 +3221,28 @@ def _retire_via_direct_unlink(
             log.debug("Direct-unlink retire saw FileNotFoundError for %s", target)
             return False
         except OSError as exc:
-            if (
-                _is_linux_smb_transient_error(exc, path)
-                and (remaining := effective_deadline - time.monotonic()) > 0
-            ):
-                smb_unlink_eio_attempted = True
-                _revalidate_parent_dir(path.parent)
-                time.sleep(min(_WIN_RETRY_POLL_S, remaining))
-                continue
+            is_smb_eio = _is_linux_smb_transient_error(exc, path)
+            is_smb_enotdir = (
+                unlink_started
+                and isinstance(exc, NotADirectoryError)
+                and _is_linux_smb_filesystem(path)
+            )
+            if is_smb_eio or is_smb_enotdir:
+                if unlink_started and is_smb_eio:
+                    smb_unlink_eio_attempted = True
+                remaining = effective_deadline - time.monotonic()
+                if remaining > 0:
+                    _revalidate_parent_dir(path.parent)
+                    time.sleep(min(_WIN_RETRY_POLL_S, remaining))
+                    continue
+                if smb_unlink_eio_attempted:
+                    _revalidate_parent_dir(path)
+                    try:
+                        os.lstat(target)
+                    except FileNotFoundError:
+                        break
+                    except OSError:
+                        pass
             raise
     _finalize_lock_dir_after_retire(
         path, owner_name=owner_name, effective_deadline=effective_deadline
@@ -3255,10 +3320,11 @@ def _retire_lock(
                             owner_name=owner_name,
                             effective_deadline=effective_deadline,
                         )
+                    is_smb_eio = _is_linux_smb_transient_error(exc, path)
                     if (
-                        _is_transient_denial(exc) or _is_linux_smb_transient_error(exc, path)
+                        _is_transient_denial(exc) or is_smb_eio
                     ) and time.monotonic() < effective_deadline:
-                        if _is_linux_smb_transient_error(exc, path):
+                        if is_smb_eio:
                             _revalidate_parent_dir(path.parent)
                         else:
                             _try_remove_empty_locktmp(path)
@@ -3277,18 +3343,16 @@ def _retire_lock(
                 # Best-effort timestamp refresh before retire rename so receipts stay fresh.
                 _touch_owner_file_best_effort(path, owner_name)
 
+                rename_started = False
                 try:
                     # Verify neither endpoint became a symlink/reparse point right before rename.
-                    st_lock = os.lstat(path)
-                    if _is_symlink_or_reparse_point(st_lock) or not stat.S_ISDIR(st_lock.st_mode):
-                        raise NotADirectoryError(
-                            f"refusing to release lock path {path}: not a directory"
-                        )
-                    st_lt = os.lstat(locktmp)
-                    if _is_symlink_or_reparse_point(st_lt) or not stat.S_ISDIR(st_lt.st_mode):
-                        raise NotADirectoryError(
-                            f"lock administration path is not a directory: {locktmp}"
-                        )
+                    _require_real_dir(
+                        path, f"refusing to release lock path {path}: not a directory"
+                    )
+                    _require_real_dir(
+                        locktmp, f"lock administration path is not a directory: {locktmp}"
+                    )
+                    rename_started = True
                     os.rename(path / owner_name, locktmp / retire_name)
                 except OSError as exc:
                     if exc.errno in _SPACE_EXHAUSTED_ERRNOS:
@@ -3299,12 +3363,18 @@ def _retire_lock(
                             owner_name=owner_name,
                             effective_deadline=effective_deadline,
                         )
-                    if _is_transient_denial(exc) or _is_linux_smb_transient_error(exc, path):
-                        if exc.errno == errno.EIO:
+                    is_smb_eio = _is_linux_smb_transient_error(exc, path)
+                    is_smb_enotdir = (
+                        rename_started
+                        and isinstance(exc, NotADirectoryError)
+                        and _is_linux_smb_filesystem(path)
+                    )
+                    if _is_transient_denial(exc) or is_smb_eio or is_smb_enotdir:
+                        if is_smb_eio or is_smb_enotdir:
                             _revalidate_parent_dir(locktmp)
                             if _verify_retire_receipt(locktmp, retire_name, token=token):
                                 break
-                        if _is_linux_smb_transient_error(exc, path):
+                        if is_smb_eio:
                             smb_rename_eio_retries += 1
                             if smb_rename_eio_retries >= 3:
                                 # Linux CIFS/SMB3 (`nounix`, `closetimeo=1`) rejects cross-dir
@@ -3316,6 +3386,8 @@ def _retire_lock(
                                     owner_name=owner_name,
                                     effective_deadline=effective_deadline,
                                 )
+                            _revalidate_parent_dir(path.parent)
+                        elif is_smb_enotdir:
                             _revalidate_parent_dir(path.parent)
                         else:
                             _try_remove_empty_locktmp(path)
@@ -3597,27 +3669,6 @@ def _is_own_committed_inspection(state: _AcquireState, insp: _LockInspection) ->
     return insp.kind == "valid" and insp.token == state.token
 
 
-def _confirm_not_a_dir_on_smb(path: Path, insp: _LockInspection) -> _LockInspection:
-    """
-    Re-check an apparent `"not_a_dir"` on Linux CIFS/SMB mounts before failing fast.
-
-    When a Samba backing filesystem (like ext4) immediately reuses an unlinked regular
-    file's inode number for a new directory, Linux `cifs.ko` can briefly report `S_IFREG`
-    or `ENOTDIR` for the reused server inode before autodisabling `serverino`. Revalidating
-    twice over ~20 ms clears that transient collision while still failing fast on real
-    regular files or symlinks.
-    """
-    if insp.kind != "not_a_dir" or not _is_linux_smb_filesystem(path):
-        return insp
-    for _ in range(3):
-        time.sleep(_WIN_RETRY_POLL_S)
-        _revalidate_parent_dir(path.parent)
-        insp = _inspect_lock_path(path)
-        if insp.kind != "not_a_dir":
-            return insp
-    return insp
-
-
 def _try_commit_stage(
     state: _AcquireState,
 ) -> tuple[
@@ -3647,7 +3698,7 @@ def _try_commit_stage(
             # directory-to-directory rename when the target dentry cache is stale or
             # a reused server inode briefly collides with an unlinked regular file.
             _revalidate_parent_dir(state.path.parent)
-            insp = _confirm_not_a_dir_on_smb(state.path, _inspect_lock_path(state.path))
+            insp = _inspect_lock_path(state.path)
             if _is_own_committed_inspection(state, insp):
                 state.rename_attempted = True
                 return "committed", insp
@@ -3671,8 +3722,9 @@ def _try_commit_stage(
             if win_insp.kind == "absent":
                 return "win_absent_sleep", win_insp
             return "contended", win_insp
-        if _is_transient_denial(exc) or _is_linux_smb_transient_error(exc, state.path):
-            if _is_linux_smb_transient_error(exc, state.path):
+        is_smb_eio = _is_linux_smb_transient_error(exc, state.path)
+        if _is_transient_denial(exc) or is_smb_eio:
+            if is_smb_eio:
                 _revalidate_parent_dir(state.path.parent)
             insp = _inspect_lock_path(state.path)
             if _is_own_committed_inspection(state, insp):
@@ -3714,9 +3766,7 @@ def _handle_contention(
         return "committed", insp
 
     if insp.kind == "not_a_dir":
-        insp = _confirm_not_a_dir_on_smb(state.path, insp)
-        if insp.kind == "not_a_dir":
-            raise NotADirectoryError(f"{insp.detail}: {state.path}")
+        raise NotADirectoryError(f"{insp.detail}: {state.path}")
 
     if insp.kind == "absent":
         state.retried_after_empty = False
