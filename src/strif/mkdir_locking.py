@@ -1,19 +1,28 @@
 """
 Zero-dependency, cross-platform advisory directory mutex (`mkdir_lock/v1.0`).
 
-`mkdir_lock()` (or `acquire_mkdir_lock()` with `MkdirLock.release()`) holds an exclusive
-lock at a directory path without OS advisory locks (`flock`/`fcntl`/`LockFileEx`), so it
-behaves the same on local filesystems and is designed for NFSv3/v4 and SMB mounts, where
-those locks can degrade to host-local or wedge. Acquirers stage
-`.<name>.locktmp/stage-<token>/owner-<token>.json` and publish it to `lock_path` in one
-atomic `os.rename()`. Releases and dead-owner reclaims move only `owner-<token>.json` out
-into `.<name>.locktmp/retire-<attempt_id>.json`, remove `<lock>` when empty, and unlink the
-receipt—eliminating ABA races by construction with zero tombstones or hazard guards.
+Designed for everyday lower-bandwidth cross-process file locking in CLIs, developer tools,
+and coding-agent apps, where local disks and virtualized or network-backed mounts
+(VM/container volumes, SMB, FAT/exFAT, default-option NFSv3/v4) routinely sit behind
+ordinary user paths. For hot local state, prefer SQLite (WAL mode), another transactional
+database, or a single-writer daemon; for dedicated host-local regular files, kernel
+advisory locks (`filelock.FileLock`) are faster.
 
-Locks held by a process proven dead on this machine (host name and machine ID) and in this
-PID namespace (in this boot, or—on macOS and Linux's initial PID namespace—in an earlier
-boot) are reclaimed when `reclaim_dead=True`; anything live, remote, or ambiguous fails
-closed. Pass `reclaim_dead=False` for Git-style operator-only mode.
+`mkdir_lock()` (or `acquire_mkdir_lock()` with `MkdirLock.release()`) holds an exclusive
+lock at a directory path without OS advisory locks (`flock`/`fcntl`/`LockFileEx`).
+Acquirers stage `.<name>.locktmp/stage-<token>/owner-<token>.json`, flush it by default
+(`fsync=True`), publish it to `lock_path` in one atomic `os.rename()`, and remove
+`.<name>.locktmp/` whenever empty (zero unlocked clutter). Releases and dead-owner
+reclaims retire only `owner-<token>.json` into `.<name>.locktmp/retire-<attempt_id>.json`
+(falling back to direct token-safe `unlink` if `.locktmp` cannot be created on a full or
+inaccessible filesystem), remove `<lock>` when empty, and unlink the receipt—eliminating
+ABA races by construction with zero tombstones or hazard guards.
+
+Locks held by a process proven dead on this machine (host name and keyed machine ID) and
+in this PID namespace (in this boot, or—on verified local filesystems on macOS and Linux's
+initial PID namespace when the token predates this boot—in an earlier boot) are reclaimed
+when `reclaim_dead=True`; anything live, remote, or ambiguous fails closed. Pass
+`reclaim_dead=False` for Git-style operator-only mode.
 
 Contract in brief (full specification in the reference below):
 
@@ -22,8 +31,9 @@ Contract in brief (full specification in the reference below):
 - Machines sharing a lock directory have unique machine IDs (`/etc/machine-id`, the macOS
   hardware UUID, or the Windows `MachineGuid`; only a keyed hash is recorded), or pass
   `reclaim_dead=False`, which acts on no liveness inference.
-- `fsync` defaults to `False` (matching `strif.atomic_write_text()`); pass `fsync=True`
-  when post-power-loss reboot recovery on delayed-allocation filesystems is required.
+- `fsync` defaults to `True` so a power cut on delayed-allocation filesystems (such as
+  ext4) leaves a complete, reboot-recoverable owner record rather than a zero-length
+  wedge (~1–2 ms on local SSDs); pass `fsync=False` to opt out in fast try-lock loops.
 - The lock belongs to the acquiring process: it is not reentrant, and a forked child
   neither holds nor releases it (even across PID-1 collisions in nested PID namespaces).
 - The parent directory must exist unless `make_parents=True`.
@@ -1458,10 +1468,11 @@ class LockTimeoutError(RuntimeError):
     Attributes:
         lock_path: The absolute lock path that could not be acquired.
         holder_token: The token of the valid lock record observed at timeout, or `None`
-            if the lock path was absent, empty, unexpected, or not readable.
+            if the lock path was absent, empty, unexpected, or unreadable due to an I/O error.
         holder_state: One of `"running"`, `"contended"`, `"unknown"`, `"dead"`, or
             `"invalid"`, so callers can choose between retrying and escalating without
-            parsing the message.
+            parsing the message. Inspection I/O errors (`EMFILE`, `EIO`, `EACCES`, etc.)
+            report `"unknown"`, never `"invalid"`.
     """
 
     def __init__(
@@ -1520,9 +1531,10 @@ class MkdirLock:
     Handle returned by `acquire_mkdir_lock()` for split acquire/release lock flows,
     bound to the acquisition's `token` and the acquiring process.
 
-    A forked child neither holds nor releases its parent's lock, even when a PID-1
-    process forks into a nested PID namespace whose child also has PID 1. For deliberate
-    cross-process operator recovery, call `release_mkdir_lock(lock_path, token=...)`.
+    Public attributes are `lock_path`, `token`, and `released`. A forked child neither
+    holds nor releases its parent's lock, even when a PID-1 process forks into a nested
+    PID namespace whose child also has PID 1. For deliberate cross-process operator
+    recovery, call `release_mkdir_lock(lock_path, token=...)`.
     """
 
     lock_path: Path
@@ -3543,10 +3555,13 @@ def acquire_mkdir_lock(
     """
     Acquire an exclusive directory lock at `lock_path` and return a bound `MkdirLock`.
 
-    Stages `.<name>.locktmp/stage-<token>/owner-<token>.json`, optionally flushes it when
-    `fsync=True`, publishes it to `lock_path` in one atomic `os.rename()` syscall,
-    refreshes `lock_path`'s mtime on commit, prunes expired sidecars, and removes
-    `.<name>.locktmp/` when empty. The lock is not reentrant.
+    Stages `.<name>.locktmp/stage-<token>/owner-<token>.json`, flushes it to storage by
+    default (`fsync=True`), publishes it to `lock_path` in one atomic `os.rename()`,
+    refreshes `lock_path`'s mtime on commit, periodically prunes expired sidecars (skipped
+    when `timeout=0`), and removes `.<name>.locktmp/` whenever empty. The lock is not
+    reentrant. For hot local state, prefer SQLite (WAL mode), another transactional
+    database, or a single-writer daemon; see:
+    https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md
 
     Args:
         lock_path: Target directory path representing the mutex.
@@ -3557,22 +3572,26 @@ def acquire_mkdir_lock(
             0.5x–1.5x). Must be finite and non-negative.
         reclaim_dead: When `True` (default), automatically reclaim a lock whose owner is
             strictly proven dead on this machine and in this PID namespace (in this boot,
-            or in an earlier boot on macOS and Linux's initial PID namespace). Pass
-            `False` for operator-only mode.
+            or in an earlier boot on verified local filesystems on macOS and Linux's
+            initial PID namespace when the token predates this boot). Pass `False` for
+            operator-only mode.
         make_parents: When `True`, create missing parent directories (default `False`).
-        fsync: When `True`, flush `owner-<token>.json` and `stage-<token>/` to storage
-            before committing `os.rename()`. Defaults to `False` (matching
-            `strif.atomic_write_text()`).
+        fsync: When `True` (default), flush `owner-<token>.json` and `stage-<token>/` to
+            storage before committing `os.rename()` so a power cut on delayed-allocation
+            filesystems (such as ext4) cannot leave a zero-length record. Pass `False` to
+            opt out in fast try-lock loops.
 
     Returns:
-        A `MkdirLock` handle bound to this acquisition's `(token, dev, ino)` and process.
+        A `MkdirLock` handle (`lock_path`, `token`, `released`) bound to this acquisition
+        and process.
 
     Raises:
         ValueError: On invalid `lock_path`, `timeout`, or `poll_interval`.
         FileNotFoundError: If `<parent>` does not exist and `make_parents=False`.
         NotADirectoryError: If `lock_path` or `.<name>.locktmp` is a symlink, NTFS
             junction/reparse point, or regular file.
-        LockTimeoutError: If the lock remains contended or unexpected past `timeout`.
+        LockTimeoutError: If the lock remains contended, unreadable, or unexpected past
+            `timeout`.
         PermissionError: On POSIX permission failure or cross-user `.locktmp/` shutout.
         OSError: On other unrecoverable filesystem errors.
     """
@@ -3649,9 +3668,14 @@ def release_mkdir_lock(lock_path: str | os.PathLike[str], *, token: str) -> bool
     `LockTimeoutError.holder_token`) is no longer running. Always pass the token of the
     holder you verified—never a freshly re-read token.
 
-    Moves `owner-<token>.json` out to `.<name>.locktmp/retire-<attempt_id>.json`, removes
-    `<lock_path>` if empty, unlinks the receipt, and removes `.<name>.locktmp/` if empty.
-    Stale, duplicate, or wrong-token calls return `False` without touching any successor.
+    Moves `owner-<token>.json` out to `.<name>.locktmp/retire-<attempt_id>.json` (falling
+    back to direct token-safe `unlink` if `.locktmp` cannot be created due to `ENOSPC`,
+    `EDQUOT`, `EACCES`, or `EPERM`), removes `<lock_path>` if empty, unlinks the receipt,
+    and removes `.<name>.locktmp/` if empty. Stale, duplicate, or wrong-token calls return
+    `False` without touching any successor. If unexpected foreign entries remain inside
+    `<lock_path>`, `owner-<token>.json` is still retired cleanly before raising `OSError`
+    listing the leftovers. Full specification:
+    https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md
 
     Args:
         lock_path: Directory lock path to release.
@@ -3665,7 +3689,8 @@ def release_mkdir_lock(lock_path: str | os.PathLike[str], *, token: str) -> bool
         NotADirectoryError: If `lock_path` or `.<name>.locktmp` is a symlink, reparse
             point, or non-directory.
         PermissionError: On POSIX permission failure after bounded retry.
-        OSError: On other filesystem failures or unexpected content at `lock_path`.
+        OSError: On other filesystem failures, unexpected content, or foreign entries
+            blocking removal of `<lock_path>` after retiring `token`.
     """
     path = _validate_lock_path(lock_path)
     if not _is_valid_token(token):
@@ -3686,10 +3711,16 @@ def mkdir_lock(
     """
     Hold an exclusive advisory directory lock at `lock_path` for the `with` block.
 
-    Yields the bound `MkdirLock`; calling its `release()` early inside the block (or from
-    a signal handler on the same thread) ends the critical section cleanly without causing
+    Built for everyday lower-bandwidth cross-process file locking in CLIs, developer
+    tools, and coding-agent apps across local and shared/virtualized mounts; for hot local
+    state, prefer SQLite (WAL mode) or a transactional database. Yields a `MkdirLock`
+    (`lock_path`, `token`, `released`, `release()`); calling `release()` early inside the
+    block (or from a same-thread signal handler) ends the critical section cleanly without
     a duplicate release or spurious `LockLostError` on block exit. A forked child skips
-    release on block unwind, leaving the parent's lock intact.
+    release on block unwind, leaving the parent's lock intact. If the `with` body raises
+    and release also fails with `OSError`, the body's exception propagates with a recovery
+    note attached via `add_note()`. Full specification:
+    https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md
 
     Args:
         lock_path: Target directory path representing the mutex.
@@ -3699,7 +3730,8 @@ def mkdir_lock(
         reclaim_dead: Whether to automatically reclaim proven-dead local holders
             (default `True`). Pass `False` for operator-only mode.
         make_parents: Whether to create missing parent directories (default `False`).
-        fsync: Whether to flush staged files/directories before committing (default `False`).
+        fsync: Whether to flush staged files/directories before committing (default
+            `True` for ext4 power-cut safety; pass `False` to opt out in try-lock loops).
 
     Raises:
         ValueError: On invalid `lock_path`, `timeout`, or `poll_interval`.
