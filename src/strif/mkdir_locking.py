@@ -30,10 +30,13 @@ Contract in brief (full specification in the reference below):
   on a setgid, non-sticky parent directory (or an equivalent POSIX/NFSv4 ACL).
 - Machines sharing a lock directory have unique machine IDs (`/etc/machine-id`, the macOS
   hardware UUID, or the Windows `MachineGuid`; only a keyed hash is recorded), or pass
-  `reclaim_dead=False`, which acts on no liveness inference. Cold-booted VM/container
-  clones with distinct kernel `boot_id`s fail closed on shared mounts (including `9p` and
-  FUSE), whereas live RAM-snapshot-cloned VMs or `CRIU` restores sharing a mount under the
-  same `boot_id` still require unique machine IDs or `reclaim_dead=False`.
+  `reclaim_dead=False`, which acts on no liveness inference. Cold-booted Linux and macOS
+  VM/container clones with distinct kernel `boot_id` UUIDs fail closed on shared mounts
+  (including `9p` and FUSE); Windows VMs (which lack a kernel boot UUID) and live
+  RAM-snapshot-cloned VMs or `CRIU` restores sharing a mount under the same `boot_id`
+  require unique machine IDs (or hostnames) or `reclaim_dead=False`. Hostname and machine
+  ID are read live on each acquire/reclaim probe so processes running before a snapshot
+  pick up rotated identities immediately.
 - `fsync` defaults to `True` so a power cut on delayed-allocation filesystems (such as
   ext4) leaves a complete, reboot-recoverable owner record rather than a zero-length
   wedge (~1–2 ms on local SSDs); pass `fsync=False` to opt out in fast try-lock loops.
@@ -65,6 +68,7 @@ import os
 import platform
 import re
 import secrets
+import socket
 import stat
 import struct
 import sys
@@ -176,7 +180,7 @@ _release_locks_pid: int = os.getpid()
 _release_locks_guard = threading.RLock()
 _RELEASE_LOCKS: dict[str, tuple[threading.RLock, int]] = {}
 _last_prune_pid: int = os.getpid()
-_last_prune_guard = threading.Lock()
+_last_prune_guard = threading.RLock()
 _LAST_PRUNE_MONO: dict[tuple[str, object, int], float] = {}
 
 
@@ -202,7 +206,7 @@ def _after_fork_in_child() -> None:
     _release_locks_guard = threading.RLock()
     _RELEASE_LOCKS.clear()
     _release_locks_pid = os.getpid()
-    _last_prune_guard = threading.Lock()
+    _last_prune_guard = threading.RLock()
     _LAST_PRUNE_MONO.clear()
     _last_prune_pid = os.getpid()
     _clear_identity_cache()
@@ -756,9 +760,13 @@ def _hash_machine_id(platform_id: bytes) -> str:
     return digest.hex()[:_MACHINE_ID_HEX_CHARS]
 
 
-@functools.lru_cache(maxsize=1)
 def _local_machine_id() -> str | None:
-    """Return this machine's keyed `machine_id`, or `None` if unavailable."""
+    """
+    Return this machine's keyed `machine_id`, or `None` if unavailable.
+
+    Read live rather than cached per process so daemons running across a VM snapshot
+    restore immediately pick up a rotated `/etc/machine-id` / `MachineGuid`.
+    """
     platform_id = _platform_machine_id()
     return _hash_machine_id(platform_id) if platform_id else None
 
@@ -1315,15 +1323,24 @@ def _owner_pid_probe_args(owner: dict[str, object]) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class _LocalProcessIdentity:
-    """Immutable per-process identity fields cached per `(_fork_generation, pid, platform)`."""
+    """
+    Truly immutable per-process identity fields cached per `(_fork_generation, pid, platform)`.
 
-    host: str
-    machine_id: str | None
+    Mutable host fields (`host`, `machine_id`) are deliberately NOT cached here so
+    processes running across a VM snapshot restore or hostname change pick up rotated
+    identities immediately.
+    """
+
+    pid: int
     boot_id: str | None
+    boot_id_field: str | None
     procfs_own: bool
     pidns: str | None
+    pidns_field: str | None
     timens: str | None
-    owner_record: dict[str, object]
+    timens_field: str | None
+    start_ticks: int | None
+    create_time: float | None
 
 
 _self_identity_cache: tuple[tuple[object, int, str], _LocalProcessIdentity] | None = None
@@ -1331,7 +1348,6 @@ _ORIG_PLATFORM_NODE = platform.node
 _ORIG_OS_OPEN = os.open
 _ORIG_OS_READLINK = os.readlink
 _ORIG_PATH_READ_TEXT = Path.read_text
-_ORIG_LOCAL_MACHINE_ID = _local_machine_id
 _ORIG_LOCAL_BOOT_ID = _local_boot_id
 _ORIG_LOCAL_PIDNS = _local_pidns
 _ORIG_LOCAL_TIMENS = _local_timens
@@ -1340,14 +1356,29 @@ _ORIG_PROCESS_IDENTITY_TIMES = _process_identity_times
 _ORIG_PLATFORM_PID_INFO = _platform_pid_info
 
 
+def _local_host() -> str:
+    """
+    Return this machine's current node name without Python's `platform._uname_cache`.
+
+    `platform.node()` caches `uname()` for the lifetime of the process, so a process
+    running before a VM snapshot or hostname change would keep the old hostname forever.
+    Calling `os.uname().nodename` (POSIX) or `socket.gethostname()` (Windows) reads the
+    live kernel hostname while honoring `platform.node` monkeypatches in tests.
+    """
+    if platform.node is not _ORIG_PLATFORM_NODE:
+        return platform.node()
+    uname_fn = getattr(os, "uname", None)
+    if uname_fn is not None:
+        return str(uname_fn().nodename)
+    return socket.gethostname()
+
+
 def _identity_hooks_unpatched() -> bool:
-    """Return `True` when none of the identity-probing callables have been monkeypatched."""
+    """Return `True` when none of the cached identity-probing callables are monkeypatched."""
     return (
-        platform.node is _ORIG_PLATFORM_NODE
-        and os.open is _ORIG_OS_OPEN
+        os.open is _ORIG_OS_OPEN
         and os.readlink is _ORIG_OS_READLINK
         and Path.read_text is _ORIG_PATH_READ_TEXT
-        and _local_machine_id is _ORIG_LOCAL_MACHINE_ID
         and _local_boot_id is _ORIG_LOCAL_BOOT_ID
         and _local_pidns is _ORIG_LOCAL_PIDNS
         and _local_timens is _ORIG_LOCAL_TIMENS
@@ -1366,8 +1397,6 @@ def _compute_local_process_identity(pid: int) -> _LocalProcessIdentity:
     else:
         create_time, start_ticks = _process_identity_times(pid, procfs_known_own=True)
         pidns = _local_pidns(procfs_known_own=True)
-    host = platform.node()
-    machine_id = _local_machine_id()
     boot_id = _local_boot_id()
     timens = _local_timens()
     valid_ticks = start_ticks if start_ticks is not None and start_ticks >= 0 else None
@@ -1375,24 +1404,17 @@ def _compute_local_process_identity(pid: int) -> _LocalProcessIdentity:
     if linux and valid_ticks is None:
         # Never emit `create_time` alone on Linux; readers require `start_ticks` for reuse proof.
         valid_ct = None
-    owner_record: dict[str, object] = {
-        "host": host if _is_text_field(host, allow_empty=False) else _UNKNOWN_HOST_FALLBACK,
-        "pid": pid,
-        "machine_id": _optional_text_or_none(machine_id),
-        "boot_id": _optional_text_or_none(boot_id),
-        "pidns": _optional_text_or_none(pidns),
-        "timens": _optional_text_or_none(timens),
-        "start_ticks": valid_ticks,
-        "create_time": valid_ct,
-    }
     return _LocalProcessIdentity(
-        host=host,
-        machine_id=machine_id,
+        pid=pid,
         boot_id=boot_id,
+        boot_id_field=_optional_text_or_none(boot_id),
         procfs_own=procfs_own,
         pidns=pidns,
+        pidns_field=_optional_text_or_none(pidns),
         timens=timens,
-        owner_record=owner_record,
+        timens_field=_optional_text_or_none(timens),
+        start_ticks=valid_ticks,
+        create_time=valid_ct,
     )
 
 
@@ -1420,14 +1442,30 @@ def _build_owner_identity() -> dict[str, object]:
     """
     Build the current process's `owner` object with all eight `mkdir_lock/v1.0` keys.
 
-    Constant per-process identity fields are cached per `(_fork_generation, os.getpid())`
-    so repeated acquisitions avoid re-reading `/proc` and platform machine/boot IDs. If the
-    OS returns an empty or text-invalid node name, `host` is recorded as `"(none)"`, and any
-    invalid optional field becomes `None` so every written record passes validation.
+    Process-constant fields (`boot_id`, `pidns`, `timens`, `start_ticks`, `create_time`)
+    are cached per `(_fork_generation, os.getpid())`, while `host` and `machine_id` are
+    read live so processes running across a VM snapshot restore or hostname change pick up
+    rotated identities immediately. If the OS returns an empty or text-invalid node name,
+    `host` is recorded as `"(none)"`, and any invalid optional field becomes `None` so every
+    written record passes validation.
     """
-    if _identity_hooks_unpatched():
-        return dict(_get_local_process_identity().owner_record)
-    return dict(_compute_local_process_identity(os.getpid()).owner_record)
+    ident = (
+        _get_local_process_identity()
+        if _identity_hooks_unpatched()
+        else _compute_local_process_identity(os.getpid())
+    )
+    host = _local_host()
+    machine_id = _local_machine_id()
+    return {
+        "host": host if _is_text_field(host, allow_empty=False) else _UNKNOWN_HOST_FALLBACK,
+        "pid": ident.pid,
+        "machine_id": _optional_text_or_none(machine_id),
+        "boot_id": ident.boot_id_field,
+        "pidns": ident.pidns_field,
+        "timens": ident.timens_field,
+        "start_ticks": ident.start_ticks,
+        "create_time": ident.create_time,
+    }
 
 
 #
@@ -1519,11 +1557,11 @@ def _probe_owner_liveness(
     out of scope). Any missing, remote, generic, or mismatched scope fails closed (`None`).
     """
     cached_ident = _get_local_process_identity() if _identity_hooks_unpatched() else None
-    local_host = cached_ident.host if cached_ident is not None else platform.node()
+    local_host = _local_host()
     if not _is_text_field(local_host, allow_empty=False):
         return None
     host = owner.get("host")
-    machine_id = cached_ident.machine_id if cached_ident is not None else _local_machine_id()
+    machine_id = _local_machine_id()
     if not (isinstance(host, str) and host == local_host and owner.get("machine_id") == machine_id):
         return None
     linux = sys.platform.startswith("linux")
@@ -2512,7 +2550,7 @@ def _maybe_prune_expired_sidecars(state: _AcquireState) -> bool:
     pid = os.getpid()
     if _last_prune_pid != pid:
         # Guard against native C `fork()` bypassing `os.register_at_fork`.
-        _last_prune_guard = threading.Lock()
+        _last_prune_guard = threading.RLock()
         _LAST_PRUNE_MONO.clear()
         _last_prune_pid = pid
     guard = _last_prune_guard
@@ -3715,6 +3753,7 @@ class _AcquireState:
     retried_after_absent: bool = False
     retried_after_empty: bool = False
     rename_enoent_retries: int = 0
+    restage_retries: int = 0
     reclaim_denied_logged: bool = False
     reclaim_denied_token: str | None = None
 
@@ -3852,7 +3891,6 @@ def _try_commit_stage(
         state.rename_attempted = False
         raise
     except NotADirectoryError as exc:
-        state.rename_attempted = False
         if _is_linux_smb_filesystem(state.path):
             # Linux CIFS/SMB3 (`cifs_rename2`) can return `ENOTDIR` on a contended
             # directory-to-directory rename when the target dentry cache is stale or
@@ -3863,8 +3901,11 @@ def _try_commit_stage(
                 state.rename_attempted = True
                 return "committed", insp
             if insp.kind != "not_a_dir":
+                state.rename_attempted = False
                 state.last_denied = exc
                 return "contended", insp
+        if state.stage_dir.exists():
+            state.rename_attempted = False
         raise
     except OSError as exc:
         if isinstance(exc, FileExistsError) or exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
@@ -3918,6 +3959,7 @@ def _handle_contention(
     assert state.stage_stat is not None
     state.denied_while_absent = False
     state.rename_enoent_retries = 0
+    state.restage_retries = 0
     if insp is None:
         insp = _inspect_lock_path(state.path)
 
@@ -4048,12 +4090,14 @@ def acquire_mkdir_lock(
         reclaim_dead: When `True` (default), automatically reclaim a lock whose owner is
             strictly proven dead on this machine and in this PID namespace (in this boot,
             or in an earlier boot on verified local filesystems on macOS and Linux's
-            initial PID namespace when the token predates this boot). Cold-booted VM or
-            container clones with distinct kernel `boot_id`s fail closed on shared mounts,
-            but live RAM-snapshot-cloned VMs or `CRIU` restores sharing a mount under an
-            identical `boot_id` must use unique machine IDs or pass `reclaim_dead=False`.
-            Object-store (`gcsfuse`, `s3fs`, `rclone mount`) and SFTP (`sshfs`) FUSE mounts
-            are unsupported. Pass `False` for operator-only mode.
+            initial PID namespace when the token predates this boot). Cold-booted Linux
+            and macOS VM or container clones with distinct kernel `boot_id` UUIDs fail
+            closed on shared mounts; Windows VMs (which lack a kernel boot UUID) and live
+            RAM-snapshot-cloned VMs or `CRIU` restores sharing a mount under an identical
+            `boot_id` must use unique machine IDs (or hostnames) or pass
+            `reclaim_dead=False`. Object-store (`gcsfuse`, `s3fs`, `rclone mount`) and
+            SFTP (`sshfs`) FUSE mounts are unsupported. Pass `False` for operator-only
+            mode.
         make_parents: When `True`, create missing parent directories (default `False`).
         fsync: When `True` (default), flush `owner-<token>.json` and `stage-<token>/` to
             storage before committing `os.rename()` so a power cut on delayed-allocation
@@ -4098,16 +4142,22 @@ def acquire_mkdir_lock(
     try:
         while True:
             if not _ensure_fresh_stage(state):
-                if time.monotonic() >= state.deadline:
+                if (remaining := state.deadline - time.monotonic()) <= 0:
                     raise _build_timeout_error(state, None) from None
+                if state.restage_retries > 0:
+                    time.sleep(min(_WIN_RETRY_POLL_S, remaining))
+                state.restage_retries += 1
                 continue
 
             outcome, insp = _try_commit_stage(state)
             if outcome == "committed":
                 return _finish_acquisition(state)
             if outcome == "restage":
-                if time.monotonic() >= state.deadline:
+                if (remaining := state.deadline - time.monotonic()) <= 0:
                     raise _build_timeout_error(state, None) from None
+                if state.restage_retries > 0:
+                    time.sleep(min(_WIN_RETRY_POLL_S, remaining))
+                state.restage_retries += 1
                 continue
             if outcome == "retry_now":
                 continue
@@ -4207,10 +4257,11 @@ def mkdir_lock(
             `LockTimeoutError`.
         poll_interval: Mean seconds to sleep between contention retries.
         reclaim_dead: Whether to automatically reclaim proven-dead local holders
-            (default `True`). Pass `False` for operator-only mode, or whenever live
-            RAM-snapshot-cloned VMs / `CRIU` restores share a mount under the same
-            `boot_id` without unique machine IDs. Object-store (`gcsfuse`, `s3fs`,
-            `rclone mount`) and SFTP (`sshfs`) FUSE mounts are unsupported.
+            (default `True`). Pass `False` for operator-only mode, or whenever Windows
+            VM clones without `sysprep` or live RAM-snapshot-cloned VMs / `CRIU` restores
+            share a mount without unique machine IDs (or hostnames). Object-store
+            (`gcsfuse`, `s3fs`, `rclone mount`) and SFTP (`sshfs`) FUSE mounts are
+            unsupported.
         make_parents: Whether to create missing parent directories (default `False`).
         fsync: Whether to flush staged files/directories before committing (default
             `True` for ext4 power-cut safety; pass `False` to opt out in try-lock loops).
@@ -4232,11 +4283,6 @@ def mkdir_lock(
         make_parents=make_parents,
         fsync=fsync,
     )
-    lost_message = (
-        f"lock {lease.lock_path} was no longer held by this acquisition at release "
-        f"(token={lease.token}): another process released or reclaimed it, or it was "
-        f"removed by hand, so the critical section may not have been exclusive"
-    )
     try:
         yield lease
     except BaseException as body_exc:
@@ -4256,7 +4302,19 @@ def mkdir_lock(
             )
         else:
             if not released:
-                log.warning("%s", lost_message)
+                log.warning(
+                    "lock %s was no longer held by this acquisition at release "
+                    "(token=%s): another process released or reclaimed it, or it was "
+                    "removed by hand, so the critical section may not have been exclusive",
+                    lease.lock_path,
+                    lease.token,
+                )
         raise
     if not lease._release_for_context_exit():  # pyright: ignore[reportPrivateUsage]
-        raise LockLostError(lost_message, lock_path=lease.lock_path, token=lease.token)
+        raise LockLostError(
+            f"lock {lease.lock_path} was no longer held by this acquisition at release "
+            f"(token={lease.token}): another process released or reclaimed it, or it was "
+            f"removed by hand, so the critical section may not have been exclusive",
+            lock_path=lease.lock_path,
+            token=lease.token,
+        )

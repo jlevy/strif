@@ -502,12 +502,14 @@ For kernel evidence, the full 8-alternative comparison (including `flufl.lock`,
   Crashed holders on another host (or across container restarts) stay fail-closed until
   you confirm the holder is gone and run
   `release_mkdir_lock(lock_path, token="<holder_token>")`—never `rm -r` `<lock_path>`.
-  Cold-booted VM and container clones (distinct kernel `boot_id`s) fail closed on shared
-  mounts including NFS, SMB, `9p`, and FUSE; however, if **live RAM-snapshot-cloned
-  microVMs or checkpoint/restore (`CRIU`) restores** run concurrently against a shared
-  mount with an identical hostname, machine ID, and `boot_id`, ensure unique machine IDs
-  or pass `reclaim_dead=False` (otherwise same-boot liveness cannot distinguish the two
-  clones).
+  Cold-booted Linux and macOS VM/container clones (distinct kernel `boot_id` UUIDs) fail
+  closed on shared mounts including NFS, SMB, `9p`, and FUSE; however, **Windows VMs**
+  (which lack a kernel boot UUID—run `sysprep` so each clone has a unique `MachineGuid`)
+  and **live RAM-snapshot-cloned microVMs or checkpoint/restore (`CRIU`) restores**
+  running concurrently against a shared mount under an identical `boot_id` require
+  unique machine IDs (or hostnames) or `reclaim_dead=False`. Hostname and machine ID are
+  read live on each acquire/reclaim probe so processes already running before a snapshot
+  pick up rotated identities immediately.
 - **Process and user boundaries:** Not **reentrant** (one process or thread cannot
   acquire the same lock twice concurrently); forked children never hold or release a
   parent’s lock. Processes sharing a lock must run as the same user, or share a group
@@ -515,12 +517,12 @@ For kernel evidence, the full 8-alternative comparison (including `flufl.lock`,
   `/tmp` block peers from removing each other’s entries) or an equivalent ACL.
 - **Timeouts and verification boundary:** `timeout` bounds the contention loop (with
   jittered `poll_interval`), not a blocked kernel or network syscall; branch on
-  `LockTimeoutError.holder_state`. CI verifies local Linux (ext4, real PID
-  namespaces), macOS (APFS), and Windows (NTFS), plus live two-client-cache
-  loopback Linux default-option NFSv4.2, NFSv3, and SMB 3.0 (including `noserverino`
-  synthetic inodes) via `.github/workflows/verify-network-fs.yml`. Independent
-  multi-host network mounts (such as AWS EFS, GCP Filestore, or macOS/Windows SMB
-  clients) sit outside single-host loopback CI.
+  `LockTimeoutError.holder_state`. CI verifies local Linux (ext4, real PID namespaces),
+  macOS (APFS), and Windows (NTFS), plus live two-client-cache loopback Linux
+  default-option NFSv4.2, NFSv3, and SMB 3.0 (including `noserverino` synthetic inodes)
+  via `.github/workflows/verify-network-fs.yml`. Independent multi-host network mounts
+  (such as AWS EFS, GCP Filestore, or macOS/Windows SMB clients) sit outside single-host
+  loopback CI.
 - **Exclusive ownership:** `mkdir_lock()` exclusively owns `lock_path` and
   `.<name>.locktmp/`; never create or delete files inside them by hand.
 

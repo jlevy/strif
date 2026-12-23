@@ -449,14 +449,18 @@ runs).
   Because `mkdir_lock/v1.x` ignores unknown JSON keys, an explicit-only extension
   remains possible in a future `v1.x` minor release if a genuinely fenced runtime needs
   it.
-- **Unique machine IDs and cloned images:** Cloned VMs, container images, CI runners,
-  and microVM sandboxes routinely share a baked `/etc/machine-id` and identical hostname
-  while booting independently with distinct kernel `boot_id`s. Restricting earlier-boot
-  reclaim to verified local-only filesystems plus the 60-second boot-time margin
-  prevents live clones on a shared mount from reclaiming each other’s locks across
-  different `boot_id`s. Within the same boot identity (such as snapshot-cloned microVMs
-  or checkpoint/restore (`CRIU`) restores), unique machine IDs are still required unless
-  callers pass `reclaim_dead=False`.
+- **Unique machine IDs and cloned images:** Cloned Linux and macOS VMs, container
+  images, CI runners, and microVM sandboxes routinely share a baked `/etc/machine-id`
+  and identical hostname while booting independently with distinct kernel `boot_id`
+  UUIDs. Restricting earlier-boot reclaim to verified local-only filesystems plus the
+  60-second boot-time margin prevents live Linux/macOS clones on a shared mount from
+  reclaiming each other’s locks across different `boot_id`s. Windows lacks a kernel boot
+  UUID (run `sysprep` so cloned Windows VMs on SMB have unique `MachineGuid`s), and
+  within the same boot identity (such as live RAM-snapshot-cloned microVMs or
+  checkpoint/restore (`CRIU`) restores), unique machine IDs or hostnames are still
+  required unless callers pass `reclaim_dead=False`. Both hostname and machine ID are
+  read live on each acquire/reclaim probe (never cached for the process lifetime) so
+  processes already running before a snapshot immediately pick up rotated identities.
 - **Containers and WSL2:** Non-initial Linux PID namespace numbers are recycled across
   boots, so Linux earlier-boot proof is restricted to `pid:[4026531836]`. On WSL2, the
   host is the WSL utility VM (`vmIdleTimeout` / `wsl --shutdown`), and idle
@@ -1090,10 +1094,14 @@ pinned-directory-fd and path-based layers:
   `retention_s / 4` per lock path per process, is skipped for `timeout=0`, and processes
   at most 64 expired candidates per pass so crash leftovers do not slow steady-state
   acquisitions.
-- **Per-fork cached owner identity:** Constant process identity fields (`host`,
-  `machine_id`, `boot_id`, `pidns`, `timens`, and own start metadata) are cached per
-  fork generation, and Linux liveness compares `start_ticks` before reading `/proc/stat`
-  `btime`, avoiding repeated `/proc` scans on every contention poll.
+- **Per-fork cached owner identity:** Truly process-constant identity fields (`boot_id`,
+  `pidns`, `timens`, and own start metadata) are cached per fork generation, while
+  `host` (via live `os.uname().nodename` / `socket.gethostname()`, bypassing Python’s
+  cached `platform.node()`) and `machine_id` are read live on each acquire/reclaim probe
+  so processes running across a VM snapshot restore or hostname change immediately pick
+  up rotated identities.
+  Linux liveness compares `start_ticks` before reading `/proc/stat` `btime`, avoiding
+  repeated `/proc` scans on every contention poll.
 - **Windows liveness (`SYNCHRONIZE`):** `OpenProcess` requests
   `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE` first (falling back to
   `PROCESS_QUERY_LIMITED_INFORMATION` on `ERROR_ACCESS_DENIED`), checking
@@ -1155,27 +1163,28 @@ pinned-directory-fd and path-based layers:
 
 - **Local OS CI (`ci.yml`):** Linux (ext4; Python 3.11–3.15), macOS (APFS), and Windows
   (NTFS). [`tests/test_mkdir_locking.py`](../tests/test_mkdir_locking.py) runs
-  multi-thread and multi-process counter oracles, real dead-owner reclaim, real Linux PID
-  namespaces via `unshare` (`STRIF_REQUIRE_NAMESPACE_TESTS=1`), independent machine-ID
-  cross-checks (`/etc/machine-id`, `ioreg`, `reg query`), fork-into-new-PID-1 ownership
-  checks, and deterministic fault-injection replays (lost NFSv3 `RENAME`, `ESTALE`, stale
-  directory views, one wrong answer at each release step, `.locktmp` vanish races,
-  empty-`<lock>` races, Linux SMB `EIO`/`ENOTDIR`/`.__smb*`/synthetic-`st_ino` shifts, NFS
-  close-time flush errors, post-commit interrupts). Time namespaces are tested with
-  synthetic values only.
+  multi-thread and multi-process counter oracles, real dead-owner reclaim, real Linux
+  PID namespaces via `unshare` (`STRIF_REQUIRE_NAMESPACE_TESTS=1`), independent
+  machine-ID cross-checks (`/etc/machine-id`, `ioreg`, `reg query`), fork-into-new-PID-1
+  ownership checks, and deterministic fault-injection replays (lost NFSv3 `RENAME`,
+  `ESTALE`, stale directory views, one wrong answer at each release step, `.locktmp`
+  vanish races, empty-`<lock>` races, Linux SMB
+  `EIO`/`ENOTDIR`/`.__smb*`/synthetic-`st_ino` shifts, NFS close-time flush errors,
+  post-commit interrupts).
+  Time namespaces are tested with synthetic values only.
 - **Live-executed network-filesystem CI (`verify-network-fs.yml`):** Runs on PRs
   touching lock or harness files, on a weekly schedule, and as a pre-release gate in
   `publish.yml` without slowing down everyday `ci.yml` runs.
   On Ubuntu 24.04 against real Linux kernel `nfsd` and Samba 4.19,
   [`devtools/verify_network_fs.py`](../devtools/verify_network_fs.py) verifies four live
   mounts with distinct kernel superblocks:
-  - **Default-option NFSv4.2** across two client caches (`nosharecache`; one host, so the
-    server sees a single NFSv4 client; default `acdirmin`/`acregmin` — *not* `noac`): negative broken-lock probe,
-    multi-process `CLOCK_MONOTONIC` overlap oracle (`160/160` holds, `0` overlaps),
-    `SIGKILL` crash-recovery stress (`350+` holds, `45+` kills, `0` overlaps, ~7–8 ms
-    recovery), non-local Q3 / foreign-sibling Q5 / operator-release invariants (~6.8 ms
-    uncontended cycle), and the targeted lock pytest suite on live NFSv4.2 (`215`
-    passed, `5` local-only skipped, `0` failed).
+  - **Default-option NFSv4.2** across two client caches (`nosharecache`; one host, so
+    the server sees a single NFSv4 client; default `acdirmin`/`acregmin` — *not*
+    `noac`): negative broken-lock probe, multi-process `CLOCK_MONOTONIC` overlap oracle
+    (`160/160` holds, `0` overlaps), `SIGKILL` crash-recovery stress (`350+` holds,
+    `45+` kills, `0` overlaps, ~7–8 ms recovery), non-local Q3 / foreign-sibling Q5 /
+    operator-release invariants (~6.8 ms uncontended cycle), and the targeted lock
+    pytest suite on live NFSv4.2 (`215` passed, `5` local-only skipped, `0` failed).
   - **Default-option NFSv3** across two independent client caches (`nosharecache`):
     overlap oracle (`160/160` holds, `0` overlaps), `SIGKILL` stress (`460+` holds,
     `45+` kills, `0` overlaps, ~7 ms recovery), and invariants (~5.7 ms uncontended
@@ -1187,13 +1196,14 @@ pinned-directory-fd and path-based layers:
   - **SMB 3.0 with `noserverino`** (synthetic client-side inode numbers): overlap oracle
     (`100/100` holds, `0` overlaps), `SIGKILL` stress (`220+` holds, `30+` kills, `0`
     overlaps, ~12 ms recovery), and invariants (~10.0 ms uncontended cycle).
-- **Manual btrfs and xfs pass (2026-12-23, kernel 6.18; not CI):** On loop mounts of each,
-  the lock pytest suite passed (260 passed, 6 skipped) and `verify_network_fs.py` found
-  `0` overlaps (btrfs 316 holds, 31 kills; xfs 343 holds, 31 kills).
-- **Manual stale-cache search on real NFSv4.2 (2026-12-23, Linux 7.0 virtual machine; not
-  CI):** Two mounts of one export on one host, one lock operation at a time, with process
-  deaths at each stage. Without the stale-view recovery, acquire stalled within about ten
-  operations; with it, 1,869 operations completed.
+- **Manual btrfs and xfs pass (2026-12-23, kernel 6.18; not CI):** On loop mounts of
+  each, the lock pytest suite passed (260 passed, 6 skipped) and `verify_network_fs.py`
+  found `0` overlaps (btrfs 316 holds, 31 kills; xfs 343 holds, 31 kills).
+- **Manual stale-cache search on real NFSv4.2 (2026-12-23, Linux 7.0 virtual machine;
+  not CI):** Two mounts of one export on one host, one lock operation at a time, with
+  process deaths at each stage.
+  Without the stale-view recovery, acquire stalled within about ten operations; with it,
+  1,869 operations completed.
 - **Manual single-host Linux pass (2026-12-23, commit `06f24ee`, kernel 6.18, x86_64,
   Python 3.13; not CI):** Run on local and FUSE mounts only; no cloud or multi-host
   network drive was available.

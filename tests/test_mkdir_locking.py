@@ -153,7 +153,7 @@ def fresh_platform_caches() -> Iterator[None]:
     every later test, so a test's outcome could depend on which tests ran before it.
     """
     yield
-    for name in ("_local_boot_id", "_local_machine_id", "_win_kernel32", "_macos_libc"):
+    for name in ("_local_boot_id", "_win_kernel32", "_macos_libc"):
         clear = getattr(getattr(ml, name), "cache_clear", None)
         if clear is not None:
             clear()
@@ -2278,6 +2278,7 @@ def test_linux_dual_unknown_pidns_fails_closed_without_probing_pid(
         return False
 
     monkeypatch.setattr(sys, "platform", "darwin")
+    owner_obj["machine_id"] = ml._local_machine_id()
     monkeypatch.setattr(ml, "_probe_local_pid", _record_probe)
     assert ml._probe_owner_liveness(owner_obj) is False
     assert non_linux_probed == [2147483647]
@@ -10320,3 +10321,109 @@ def test_recovers_when_an_existing_locktmp_looks_absent(
     assert held.release() is True
     assert is_stale == [False]
     assert not lock_path.exists()
+
+
+def test_live_host_and_machine_id_reflect_post_snapshot_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    strif-2on4 regression: a running process (and any forked child) picks up a rotated
+    hostname and machine ID immediately without clearing `_self_identity_cache`.
+    """
+    ml._clear_identity_cache()
+    raw_id = [b"0123456789abcdef0123456789abcdef"]
+    host_name = ["pre-snapshot.example"]
+
+    def fake_platform_machine_id() -> bytes:
+        return raw_id[0]
+
+    monkeypatch.setattr(ml, "_platform_machine_id", fake_platform_machine_id)
+    if hasattr(os, "uname"):
+
+        def fake_uname() -> SimpleNamespace:
+            return SimpleNamespace(nodename=host_name[0])
+
+        monkeypatch.setattr(os, "uname", fake_uname)
+    else:
+
+        def fake_gethostname() -> str:
+            return host_name[0]
+
+        monkeypatch.setattr(ml.socket, "gethostname", fake_gethostname)
+
+    before = ml._build_owner_identity()
+    snap = ml._self_identity_cache
+    assert snap is not None
+    assert before["host"] == "pre-snapshot.example"
+    assert before["machine_id"] == ml._hash_machine_id(raw_id[0])
+    assert ml._probe_owner_liveness(before) is True
+
+    # Simulate VM snapshot restore rotating `/etc/machine-id` and hostname in place.
+    raw_id[0] = b"fedcba9876543210fedcba9876543210"
+    host_name[0] = "post-snapshot-clone.example"
+    after = ml._build_owner_identity()
+    # Process-constant identity snapshot stayed cached, while host and machine_id updated live.
+    assert ml._self_identity_cache is snap
+    assert after["host"] == "post-snapshot-clone.example"
+    assert after["machine_id"] == ml._hash_machine_id(raw_id[0])
+    assert after["machine_id"] != before["machine_id"]
+    # Pre-snapshot holder now fails closed as unknown rather than matching this clone.
+    assert ml._probe_owner_liveness(before) is None
+    assert ml._probe_owner_liveness(after) is True
+
+
+def test_fqkj_enotdir_after_committed_rename_restage_sleep_and_reentrant_prune_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    strif-fqkj regressions:
+    - X10: `NotADirectoryError` raised after `os.rename(stage, lock)` already committed rolls back.
+    - X14: Repeated restaging sleeps instead of spinning without bound.
+    - X15: `_last_prune_guard` is reentrant (safe if re-entered from a same-thread signal handler).
+    """
+    # X15: _last_prune_guard is reentrant on the same thread.
+    with ml._last_prune_guard:
+        with ml._last_prune_guard:
+            pass
+
+    # X10: ENOTDIR raised after os.rename actually moved stage -> lock triggers outer rollback.
+    lock_path = tmp_path / "enotdir_committed.lock"
+    real_rename = os.rename
+
+    def commit_then_enotdir(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst) == lock_path:
+            real_rename(src, dst, *args, **kwargs)
+            raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(dst))
+        real_rename(src, dst, *args, **kwargs)
+
+    def not_smb(_p: Path) -> bool:
+        return False
+
+    monkeypatch.setattr("os.rename", commit_then_enotdir)
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", not_smb)
+    with pytest.raises(NotADirectoryError):
+        acquire_mkdir_lock(lock_path, timeout=1.0)
+    monkeypatch.setattr("os.rename", real_rename)
+    assert not lock_path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+    # X14: Repeated restaging sleeps after the first immediate retry instead of spinning.
+    spin_lock = tmp_path / "restage_spin.lock"
+    sleeps: list[float] = []
+    stage_attempts = [0]
+    real_sleep = time.sleep
+
+    def always_vanish(_state: Any) -> bool:
+        stage_attempts[0] += 1
+        return False
+
+    def record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        real_sleep(seconds)
+
+    monkeypatch.setattr(ml, "_ensure_fresh_stage", always_vanish)
+    monkeypatch.setattr(ml.time, "sleep", record_sleep)
+    with pytest.raises(LockTimeoutError):
+        acquire_mkdir_lock(spin_lock, timeout=0.06)
+    assert len(sleeps) >= 1
+    assert stage_attempts[0] < 30
