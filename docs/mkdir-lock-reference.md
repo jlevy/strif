@@ -21,10 +21,14 @@ should not get lost in the protocol details:
 2. **OS advisory locks (`flock`, `fcntl`, `LockFileEx`) generally do not work reliably
    on network drives:** They silently degrade to host-local locks, wedge when a client
    crashes, or break across mounts.
-3. **Ad-hoc FUSE mounts over object stores or remote transports (`gcsfuse`, `s3fs`,
-   `rclone mount`, `sshfs`) are generally unreliable for file locking** and should be
-   avoided for lock paths (use native conditional writes on object storage, or a real
-   local/NFS/SMB volume or database).
+3. **FUSE mounts over object stores or remote transports (`gcsfuse`, `s3fs`,
+   `rclone mount`, `sshfs`) are not built for concurrent POSIX I/O or file locking:**
+   They funnel POSIX metadata calls through a userspace daemon over non-POSIX HTTP or
+   SFTP transports, where missing atomic directory semantics, stale caches, and
+   transport stalls cause hangs and races under real concurrent workloads even without
+   locks. They are fine for light single-client access, not for production concurrency or
+   lock paths (use native conditional writes on object storage, or a real local/NFS/SMB
+   volume or database).
 4. **Atomic directory operations (`strif.mkdir_lock`) cover the common ground cleanly:**
    `strif.mkdir_lock` provides a drop-in zero-dependency mutex for everyday
    lower-bandwidth cross-process locking (CLIs, developer tools, coding-agent apps)
