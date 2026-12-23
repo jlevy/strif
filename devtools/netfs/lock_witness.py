@@ -225,6 +225,15 @@ def cmd_work(args: argparse.Namespace) -> int:
     for pid in workers:
         with contextlib.suppress(ChildProcessError):
             os.waitpid(pid, 0)
+    if not args.broken_lock:
+        # Only this host can reclaim a worker that died holding the lock near the end, and
+        # the other hosts may be waiting for it.
+        try:
+            with strif.mkdir_lock(args.lock, timeout=args.timeout, poll_interval=0.02):
+                pass
+        except Exception as exc:  # noqa: BLE001
+            with errors.open("a", encoding="utf-8") as fh:
+                fh.write(f"final acquire: {type(exc).__name__}: {exc}\n")
     lines = errors.read_text(encoding="utf-8").splitlines() if errors.exists() else []
     print(json.dumps({"host": args.name, "fstype": fstype, "kills": kills, "errors": lines[:5]}))
     return 1 if lines else 0

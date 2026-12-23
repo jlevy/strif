@@ -5,6 +5,8 @@
 #   devtools/netfs/loopback.sh smb
 #   devtools/netfs/loopback.sh nfs up       # or one step: up, test, down
 #   KILL_ROUNDS=50 devtools/netfs/loopback.sh nfs    # more NFSv4.2 kill rounds (default 6)
+#   DIR_DELEGATIONS=N devtools/netfs/loopback.sh nfs # turn off NFSv4 directory delegations
+#                                                     (Linux 7.0; lasts until reboot)
 #
 # Each filesystem is mounted twice with separate client caches. Both mounts are on one
 # host; use multihost_lab.py for tests that need separate hosts.
@@ -33,6 +35,10 @@ nfs_up() {
         sudo tee "$exports" >/dev/null
     sudo systemctl start rpcbind rpc-statd nfs-server
     sudo exportfs -ra
+    if [ -n "${DIR_DELEGATIONS:-}" ]; then
+        sudo modprobe nfsv4
+        echo "$DIR_DELEGATIONS" | sudo tee /sys/module/nfsv4/parameters/directory_delegations
+    fi
     # Default caching (not noac). nosharecache gives the second mount its own client cache.
     for v in 4.2 3; do
         sudo mount -t nfs -o "vers=$v" "127.0.0.1:$base/nfs-export" "$base/nfs${v%%.*}a"
