@@ -202,6 +202,7 @@ _PINNED_DIR_HANDLES = bool(
 # Scoped process-liveness constants (Linux / macOS / Windows).
 _CREATE_TIME_TOLERANCE_S = 1.0
 _BOOT_FALLBACK_TOLERANCE_S = 5
+_EARLIER_BOOT_MARGIN_S = 60.0
 _BOOT_PREFIX = "boot:"
 # Case-insensitive hyphenated RFC 4122 UUID for exact kernel boot IDs (Linux / macOS).
 _EXACT_BOOT_ID_RE = re.compile(
@@ -210,6 +211,39 @@ _EXACT_BOOT_ID_RE = re.compile(
 # Generic node names shared by unrelated machines (never qualify for earlier-boot proof).
 _GENERIC_HOST_NAMES = frozenset(
     {"localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6", "(none)"}
+)
+# Strict allow-lists of verified local, non-shared filesystems for earlier-boot reclaim (Rule 6.2).
+# Shared/virtualized mounts (NFS, SMB/CIFS, FUSE, virtiofs, 9p, overlayfs, Ceph, etc.) are excluded.
+_LINUX_LOCAL_FS_MAGICS: frozenset[int] = frozenset(
+    {
+        0xEF53,  # ext2 / ext3 / ext4
+        0x58465342,  # xfs
+        0x9123683E,  # btrfs
+        0x01021994,  # tmpfs
+        0x2FC12FC1,  # zfs
+        0xF2F52010,  # f2fs
+        0xCA451A4E,  # bcachefs
+        0x52654973,  # reiserfs
+        0x3153464A,  # jfs
+        0x3434,  # nilfs2
+        0x42535041,  # apfs
+    }
+)
+_MACOS_MNT_LOCAL = 0x0000_1000
+_MACOS_STATFS64_SIZE = 2168
+_MACOS_STATFS64_FLAGS_OFFSET = 64
+_MACOS_STATFS64_FSTYPE_OFFSET = 72
+_MACOS_STATFS64_FSTYPE_LEN = 16
+_MACOS_LOCAL_FS_TYPES: frozenset[bytes] = frozenset(
+    {b"apfs", b"hfs", b"ufs", b"msdos", b"exfat", b"tmpfs"}
+)
+_WIN_DRIVE_FIXED = 3
+_WIN_ERROR_DIR_NOT_EMPTY = 145
+_SPACE_EXHAUSTED_ERRNOS: frozenset[int] = frozenset(
+    e for e in (errno.ENOSPC, getattr(errno, "EDQUOT", None)) if e is not None
+)
+_LOCKTMP_FALLBACK_ERRNOS: frozenset[int] = _SPACE_EXHAUSTED_ERRNOS | frozenset(
+    {errno.EACCES, errno.EPERM}
 )
 _MAX_POSIX_PID = 0x7FFF_FFFF
 _MAX_WIN_PID = 0xFFFF_FFFF
@@ -292,6 +326,18 @@ def _new_lock_token() -> str:
             digits.append(_BASE36_CHARS[rem])
         b36 = "".join(reversed(digits))
     return f"{now:%Y%m%dT%H%M%SZ}-{now.microsecond:06d}-{b36}"
+
+
+def _parse_token_timestamp_utc(token: str) -> float | None:
+    """Parse the UTC Unix timestamp embedded in a normative lock token, or `None`."""
+    if not _is_valid_token(token):
+        return None
+    try:
+        dt = datetime.strptime(token[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        usec = int(token[17:23])
+    except ValueError:
+        return None
+    return dt.timestamp() + usec / 1_000_000.0
 
 
 #
@@ -393,6 +439,9 @@ def _win_kernel32() -> Any | None:
         k32.CloseHandle.restype = ct.c_int
         k32.FlushFileBuffers.argtypes = [ct.c_void_p]
         k32.FlushFileBuffers.restype = ct.c_int
+        if hasattr(k32, "GetDriveTypeW"):
+            k32.GetDriveTypeW.argtypes = [ct.c_wchar_p]
+            k32.GetDriveTypeW.restype = ct.c_uint32
         return k32
     except (OSError, AttributeError):
         return None
@@ -650,12 +699,152 @@ def _boot_ids_match(recorded: str | None, current: str | None) -> bool:
     return False
 
 
+def _win_drive_root(path: Path) -> str | None:
+    """Return `'<DRIVE>:\\'` for a local Windows drive path, rejecting UNC/network paths."""
+    raw = os.fspath(path)
+    upper = raw.upper()
+    if upper.startswith(("\\\\?\\UNC\\", "\\\\.\\UNC\\", "//?/UNC/", "//./UNC/")):
+        return None
+    if raw.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+        raw = raw[4:]
+    if raw.startswith(("\\\\", "//")):
+        return None
+    if len(raw) >= 2 and raw[0].isascii() and raw[0].isalpha() and raw[1] == ":":
+        if len(raw) == 2 or raw[2] in {"\\", "/"}:
+            return f"{raw[0].upper()}:\\"
+    return None
+
+
+def _is_verified_local_filesystem(path: Path) -> bool:
+    """
+    Return `True` iff `path` is proven to reside on a local, non-shared filesystem.
+
+    Used to gate earlier-boot reclaim (Rule 6.2): cloned VMs sharing a baked machine ID
+    (e.g. `/etc/machine-id`) can only collide across boots on a shared/network mount.
+    Fails closed (`False`) on any unrecognized filesystem type or OS error.
+    """
+    ct = _import_ctypes()
+    if ct is None:
+        return False
+
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ct.CDLL(None, use_errno=True)
+            statfs_fn = (
+                getattr(libc, "statfs64", None)
+                if ct.sizeof(ct.c_void_p) == 4
+                else getattr(libc, "statfs", None)
+            ) or getattr(libc, "statfs", None)
+            if statfs_fn is None:
+                return False
+            statfs_fn.argtypes = [ct.c_char_p, ct.c_void_p]
+            statfs_fn.restype = ct.c_int
+            buf = ct.create_string_buffer(256)
+            if statfs_fn(os.fsencode(path), buf) != 0:
+                return False
+            # `struct statfs.f_type` is the first field (`__fsword_t`, word-sized) on all Linux ABIs.
+            fs_magic = int(ct.c_ulong.from_buffer(buf).value)
+            return fs_magic in _LINUX_LOCAL_FS_MAGICS
+        except (OSError, AttributeError, ValueError):
+            return False
+
+    if sys.platform == "darwin":
+        libc = _macos_libc()
+        if libc is None:
+            return False
+        try:
+            # Prefer 64-bit-inode statfs (`statfs$INODE64` on x86_64, `statfs64`/`statfs` on arm64).
+            statfs_fn = (
+                getattr(libc, "statfs$INODE64", None)
+                or getattr(libc, "statfs64", None)
+                or getattr(libc, "statfs", None)
+            )
+            if statfs_fn is None:
+                return False
+            statfs_fn.argtypes = [ct.c_char_p, ct.c_void_p]
+            statfs_fn.restype = ct.c_int
+            buf = ct.create_string_buffer(_MACOS_STATFS64_SIZE)
+            if statfs_fn(os.fsencode(path), buf) != 0:
+                return False
+            f_flags = struct.unpack_from("@I", buf, _MACOS_STATFS64_FLAGS_OFFSET)[0]
+            if not (f_flags & _MACOS_MNT_LOCAL):
+                return False
+            raw_fstype = buf.raw[
+                _MACOS_STATFS64_FSTYPE_OFFSET : _MACOS_STATFS64_FSTYPE_OFFSET
+                + _MACOS_STATFS64_FSTYPE_LEN
+            ]
+            fstype = raw_fstype.split(b"\x00", 1)[0].lower()
+            return fstype in _MACOS_LOCAL_FS_TYPES
+        except (OSError, AttributeError, ValueError, struct.error):
+            return False
+
+    if sys.platform == "win32":
+        root = _win_drive_root(path)
+        if root is None:
+            return False
+        k32 = _win_kernel32()
+        if k32 is None or not hasattr(k32, "GetDriveTypeW"):
+            return False
+        try:
+            return int(k32.GetDriveTypeW(root)) == _WIN_DRIVE_FIXED
+        except (OSError, AttributeError, ValueError):
+            return False
+
+    return False
+
+
+def _get_current_boot_time_utc() -> float | None:
+    """Return this host's current boot time as UTC Unix seconds, or `None` if unavailable."""
+    if sys.platform.startswith("linux"):
+        btime = _linux_boot_time_s()
+        return float(btime) if btime is not None else None
+
+    if sys.platform == "darwin":
+        ct = _import_ctypes()
+        libc = _macos_libc()
+        if ct is None or libc is None:
+            return None
+        tv_size = struct.calcsize("@li")
+        buf_size = max(16, tv_size)
+        tv = ct.create_string_buffer(buf_size)
+        sz = ct.c_size_t(buf_size)
+        if (
+            libc.sysctlbyname(b"kern.boottime", tv, ct.byref(sz), None, 0) == 0
+            and sz.value >= tv_size
+        ):
+            sec, usec = struct.unpack_from("@li", tv, 0)
+            if sec > 0 and 0 <= usec < 1_000_000:
+                return float(sec) + float(usec) / 1_000_000.0
+        return None
+
+    if sys.platform == "win32":
+        k32 = _win_kernel32()
+        if k32 is not None:
+            with contextlib.suppress(OSError, AttributeError):
+                return time.time() - float(k32.GetTickCount64()) / 1000.0
+
+    return None
+
+
 def _is_earlier_boot_of_this_machine(
-    host: str, machine_id: str | None, pidns: str | None, recorded: str, current: str
+    host: str,
+    machine_id: str | None,
+    pidns: str | None,
+    recorded: str,
+    current: str,
+    *,
+    lock_path: Path | None = None,
+    token: str | None = None,
 ) -> bool:
     """
     Return `True` if a record matching this host, machine ID, and PID namespace (initial
     only on Linux) was written in an earlier boot of this machine (Rule 6.2).
+
+    To stop cloned VMs with a baked machine ID (`/etc/machine-id`) from reclaiming each
+    other's live locks on shared mounts, earlier-boot deadness additionally requires BOTH:
+    1. `lock_path` resides on a verified local, non-shared filesystem, AND
+    2. the lock token's embedded UTC acquisition timestamp strictly precedes this machine's
+       current boot time by at least `_EARLIER_BOOT_MARGIN_S` (60 s).
     """
     if (
         not _is_text_field(host, allow_empty=False)
@@ -667,7 +856,17 @@ def _is_earlier_boot_of_this_machine(
         return False
     if not (_is_exact_boot_id(recorded) and _is_exact_boot_id(current)):
         return False
-    return recorded.lower() != current.lower()
+    if recorded.lower() == current.lower():
+        return False
+    if lock_path is None or not _is_verified_local_filesystem(lock_path):
+        return False
+    if token is None:
+        return False
+    token_utc = _parse_token_timestamp_utc(token)
+    my_boot_time = _get_current_boot_time_utc()
+    if token_utc is None or my_boot_time is None:
+        return False
+    return token_utc < (my_boot_time - _EARLIER_BOOT_MARGIN_S)
 
 
 def _nstgid_names_only(status: str, pid: int) -> bool | None:
@@ -897,11 +1096,16 @@ def _pid_identity(
             return "verified"
         return "dead" if expected_start_ticks < actual_ticks else None
     if expected_create_time is not None and actual_ct is not None:
+        if abs(expected_create_time - actual_ct) <= _CREATE_TIME_TOLERANCE_S:
+            return "verified"
+        if sys.platform.startswith("linux"):
+            # On Linux `actual_ct = btime + start_ticks / CLK_TCK`, and `/proc/stat` `btime`
+            # shifts with forward NTP/wall-clock steps. Without `start_ticks`, a `create_time`
+            # mismatch can never prove a live Linux process dead; fail closed (`None` / unknown).
+            return None
         if expected_create_time < actual_ct - _CREATE_TIME_TOLERANCE_S:
             return "dead"
-        if expected_create_time > actual_ct + _CREATE_TIME_TOLERANCE_S:
-            return None
-        return "verified"
+        return None
     return "unverified"
 
 
@@ -944,6 +1148,11 @@ def _build_owner_identity() -> dict[str, object]:
         create_time, start_ticks = _process_identity_times(pid, procfs_known_own=True)
         pidns = _local_pidns(procfs_known_own=True)
     host = platform.node()
+    valid_ticks = start_ticks if start_ticks is not None and start_ticks >= 0 else None
+    valid_ct = create_time if _is_valid_create_time(create_time) else None
+    if sys.platform.startswith("linux") and valid_ticks is None:
+        # Never emit `create_time` alone on Linux; readers require `start_ticks` for reuse proof.
+        valid_ct = None
     return {
         "host": host if _is_text_field(host, allow_empty=False) else _UNKNOWN_HOST_FALLBACK,
         "pid": pid,
@@ -951,8 +1160,8 @@ def _build_owner_identity() -> dict[str, object]:
         "boot_id": _optional_text_or_none(_local_boot_id()),
         "pidns": _optional_text_or_none(pidns),
         "timens": _optional_text_or_none(_local_timens()),
-        "start_ticks": start_ticks if start_ticks is not None and start_ticks >= 0 else None,
-        "create_time": create_time if _is_valid_create_time(create_time) else None,
+        "start_ticks": valid_ticks,
+        "create_time": valid_ct,
     }
 
 
@@ -1032,7 +1241,12 @@ def _validate_owner(raw_owner: object) -> dict[str, object] | None:
     return owner
 
 
-def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
+def _probe_owner_liveness(
+    owner: dict[str, object],
+    *,
+    lock_path: Path | None = None,
+    token: str | None = None,
+) -> bool | None:
     """
     Evaluate scoped local process liveness (Rule 6) for a validated `"owner"` object.
 
@@ -1065,7 +1279,13 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
             return None
         if not _boot_ids_match(rec_boot, cur_boot):
             earlier = _is_earlier_boot_of_this_machine(
-                host, machine_id, cur_pidns, rec_boot, cur_boot
+                host,
+                machine_id,
+                cur_pidns,
+                rec_boot,
+                cur_boot,
+                lock_path=lock_path,
+                token=token,
             )
             return False if earlier else None
         if linux:
@@ -1148,6 +1368,10 @@ class LockLostError(RuntimeError):
         return rebuild, self.args, self.__dict__
 
 
+class _ForeignEntriesLeftoverError(OSError):
+    """Owner record was retired cleanly, but foreign entries prevented removing `<lock>`."""
+
+
 @dataclass(frozen=True)
 class MkdirLock:
     """
@@ -1210,12 +1434,18 @@ class MkdirLock:
         with self._lock:
             if self._released:
                 return False
-            released = _release_checked(
-                self.lock_path,
-                token=self.token,
-                expected_dev=self.dev,
-                expected_ino=self.ino,
-            )
+            try:
+                released = _release_checked(
+                    self.lock_path,
+                    token=self.token,
+                    expected_dev=self.dev,
+                    expected_ino=self.ino,
+                )
+            except _ForeignEntriesLeftoverError:
+                # Ownership was retired cleanly; only directory removal was blocked by foreign files.
+                object.__setattr__(self, "_released_by_handle", True)
+                object.__setattr__(self, "_released", True)
+                raise
             if released:
                 object.__setattr__(self, "_released_by_handle", True)
             object.__setattr__(self, "_released", True)
@@ -1234,12 +1464,17 @@ class MkdirLock:
         with self._lock:
             if self._released:
                 return self._released_by_handle
-            released = _release_checked(
-                self.lock_path,
-                token=self.token,
-                expected_dev=self.dev,
-                expected_ino=self.ino,
-            )
+            try:
+                released = _release_checked(
+                    self.lock_path,
+                    token=self.token,
+                    expected_dev=self.dev,
+                    expected_ino=self.ino,
+                )
+            except _ForeignEntriesLeftoverError:
+                object.__setattr__(self, "_released_by_handle", True)
+                object.__setattr__(self, "_released", True)
+                raise
             if released:
                 object.__setattr__(self, "_released_by_handle", True)
             object.__setattr__(self, "_released", True)
@@ -2340,7 +2575,7 @@ class _StageVanishedError(Exception):
 
 
 def _prepare_stage_dir(
-    lock_path: Path, token: str, *, fsync: bool = False
+    lock_path: Path, token: str, *, fsync: bool = True
 ) -> tuple[Path, os.stat_result]:
     encoded = json.dumps(
         {
@@ -2420,7 +2655,11 @@ def _prepare_stage_dir(
 
 
 def _inspect_lock_path_posix(
-    lock_path: Path, *, raise_on_error: bool, keep_fd: bool
+    lock_path: Path,
+    *,
+    raise_on_error: bool,
+    keep_fd: bool,
+    target_token: str | None = None,
 ) -> tuple[_LockInspection, int]:
     try:
         dir_fd = _open_dir_nofollow(lock_path)
@@ -2508,9 +2747,19 @@ def _inspect_lock_path_posix(
                     -1,
                 )
             if len(entries) > 1:
-                return _bad(f"lock directory contains {len(entries)} entries"), -1
-
-            entry = entries[0]
+                if target_token is not None:
+                    target_name = _owner_filename(target_token)
+                    if target_name in entries:
+                        entry = target_name
+                    else:
+                        other_owners = [n for n in entries if _OWNER_FILE_RE.fullmatch(n)]
+                        if other_owners:
+                            return _LockInspection(kind="absent"), -1
+                        return _bad(f"lock directory contains {len(entries)} entries"), -1
+                else:
+                    return _bad(f"lock directory contains {len(entries)} entries"), -1
+            else:
+                entry = entries[0]
             m = _OWNER_FILE_RE.fullmatch(entry)
             if m is None:
                 return _bad(f"unexpected entry {entry!r} in lock directory"), -1
@@ -2590,7 +2839,9 @@ def _inspect_lock_path_posix(
             _close_dir_fd()
 
 
-def _inspect_lock_path_win(lock_path: Path, *, raise_on_error: bool) -> _LockInspection:
+def _inspect_lock_path_win(
+    lock_path: Path, *, raise_on_error: bool, target_token: str | None = None
+) -> _LockInspection:
     st: os.stat_result | None = None
     for dp_attempt in range(_WIN_DELETE_PENDING_RETRIES):
         try:
@@ -2680,9 +2931,19 @@ def _inspect_lock_path_win(lock_path: Path, *, raise_on_error: bool) -> _LockIns
                 gid=st.st_gid,
             )
         if len(entries_win) > 1:
-            return _win_bad(f"lock directory contains {len(entries_win)} entries")
-
-        entry = entries_win[0]
+            if target_token is not None:
+                target_name = _owner_filename(target_token)
+                if target_name in entries_win:
+                    entry = target_name
+                else:
+                    other_owners = [n for n in entries_win if _OWNER_FILE_RE.fullmatch(n)]
+                    if other_owners:
+                        return _LockInspection(kind="absent")
+                    return _win_bad(f"lock directory contains {len(entries_win)} entries")
+            else:
+                return _win_bad(f"lock directory contains {len(entries_win)} entries")
+        else:
+            entry = entries_win[0]
         m = _OWNER_FILE_RE.fullmatch(entry)
         if m is None:
             return _win_bad(f"unexpected entry {entry!r} in lock directory")
@@ -2786,7 +3047,11 @@ def _inspect_lock_path_win(lock_path: Path, *, raise_on_error: bool) -> _LockIns
 
 
 def _inspect_lock_path_pinned(
-    lock_path: Path, *, raise_on_error: bool = False, keep_fd: bool = False
+    lock_path: Path,
+    *,
+    raise_on_error: bool = False,
+    keep_fd: bool = False,
+    target_token: str | None = None,
 ) -> tuple[_LockInspection, int]:
     """
     Inspect `lock_path` into `"absent"`, `"not_a_dir"`, `"empty"`, `"valid"`, or `"unexpected"`.
@@ -2796,12 +3061,24 @@ def _inspect_lock_path_pinned(
     `(inspection, -1)`.
     """
     if _PINNED_DIR_HANDLES:
-        return _inspect_lock_path_posix(lock_path, raise_on_error=raise_on_error, keep_fd=keep_fd)
-    return _inspect_lock_path_win(lock_path, raise_on_error=raise_on_error), -1
+        return _inspect_lock_path_posix(
+            lock_path,
+            raise_on_error=raise_on_error,
+            keep_fd=keep_fd,
+            target_token=target_token,
+        )
+    return (
+        _inspect_lock_path_win(lock_path, raise_on_error=raise_on_error, target_token=target_token),
+        -1,
+    )
 
 
-def _inspect_lock_path(lock_path: Path, *, raise_on_error: bool = False) -> _LockInspection:
-    insp, dir_fd = _inspect_lock_path_pinned(lock_path, raise_on_error=raise_on_error)
+def _inspect_lock_path(
+    lock_path: Path, *, raise_on_error: bool = False, target_token: str | None = None
+) -> _LockInspection:
+    insp, dir_fd = _inspect_lock_path_pinned(
+        lock_path, raise_on_error=raise_on_error, target_token=target_token
+    )
     if dir_fd >= 0:
         os.close(dir_fd)
     return insp
@@ -2887,7 +3164,7 @@ _HOLDER_STATES: dict[_TimeoutVerdict, LockHolderState] = {
 }
 
 
-def _judge_holder_at_timeout(insp: _LockInspection) -> _TimeoutVerdict:
+def _judge_holder_at_timeout(insp: _LockInspection, lock_path: Path) -> _TimeoutVerdict:
     if insp.kind in {"unexpected", "not_a_dir"}:
         return "invalid"
     if insp.kind != "valid" or insp.token is None:
@@ -2895,7 +3172,7 @@ def _judge_holder_at_timeout(insp: _LockInspection) -> _TimeoutVerdict:
     owner = insp.owner
     if owner is None:
         return "unknown"
-    liveness = _probe_owner_liveness(owner)
+    liveness = _probe_owner_liveness(owner, lock_path=lock_path, token=insp.token)
     if liveness is None:
         return "unknown"
     if liveness is False:
@@ -3087,6 +3364,94 @@ def _unlink_retire_receipt(locktmp: Path, retire_name: str, *, locktmp_fd: int) 
         _retry_win_permission(functools.partial(os.unlink, locktmp / retire_name))
 
 
+def _finalize_lock_dir_after_retire(
+    path: Path, *, owner_name: str, effective_deadline: float
+) -> None:
+    """
+    Remove `<lock>` after retiring `owner-<token>.json`, raising `_ForeignEntriesLeftoverError`
+    if `<lock>` cannot be removed solely because unexpected foreign entries remain inside it.
+    """
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, OSError):
+        return
+    if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        if sys.platform == "win32":
+            _retry_win_permission(
+                functools.partial(os.rmdir, path),
+                deadline=min(effective_deadline, time.monotonic() + 0.1),
+            )
+        else:
+            os.rmdir(path)
+        return
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        is_not_empty = (
+            exc.errno in {errno.ENOTEMPTY, errno.EEXIST}
+            or getattr(exc, "winerror", None) == _WIN_ERROR_DIR_NOT_EMPTY
+        )
+        if not is_not_empty:
+            return
+        try:
+            entries = os.listdir(path)
+        except OSError:
+            return
+        if not entries:
+            with contextlib.suppress(OSError):
+                os.rmdir(path)
+            return
+        if any(_OWNER_FILE_RE.fullmatch(name) is not None for name in entries):
+            # A successor legitimately acquired `<lock>` right after our retirement.
+            return
+        shown = sorted(entries)
+        listed = ", ".join(repr(n) for n in shown[:10])
+        if len(shown) > 10:
+            listed += f" (+{len(shown) - 10} more)"
+        raise _ForeignEntriesLeftoverError(
+            exc.errno,
+            f"released lock {path} (retired {owner_name}), but could not remove {path} "
+            f"because unexpected foreign entries remain: {listed}",
+            str(path),
+        ) from exc
+
+
+def _retire_via_direct_unlink(
+    path: Path,
+    *,
+    owner_name: str,
+    lock_fd: int,
+    effective_deadline: float,
+) -> bool:
+    """
+    Degraded full-filesystem / inaccessible-`.locktmp` release fallback: directly unlink
+    our exact token-named `<lock>/owner-<token>.json`, then attempt `rmdir(<lock>)`.
+    """
+    try:
+        if _PINNED_DIR_HANDLES and lock_fd >= 0:
+            os.unlink(owner_name, dir_fd=lock_fd)
+        else:
+            st_lock = os.lstat(path)
+            if _is_symlink_or_reparse_point(st_lock) or not stat.S_ISDIR(st_lock.st_mode):
+                raise NotADirectoryError(f"refusing to release lock path {path}: not a directory")
+            _retry_win_permission(
+                functools.partial(os.unlink, path / owner_name),
+                deadline=effective_deadline,
+            )
+    except FileNotFoundError:
+        return False
+    finally:
+        if lock_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
+    _finalize_lock_dir_after_retire(
+        path, owner_name=owner_name, effective_deadline=effective_deadline
+    )
+    return True
+
+
 def _retire_lock(
     path: Path,
     *,
@@ -3102,6 +3467,8 @@ def _retire_lock(
     Moves `<lock>/owner-<token>.json` to `.<name>.locktmp/retire-<attempt_id>.json`, closes
     `lock_fd` before calling `os.rmdir(<lock>)`, unlinks the receipt, closes `locktmp_fd`
     before trying `os.rmdir(.<name>.locktmp)`, and returns `True` iff this caller won.
+    Falls back to direct token-safe `unlink` + `rmdir` if `.<name>.locktmp/` cannot be
+    created or entered due to `ENOSPC`/`EDQUOT`/`EACCES`/`EPERM`.
     """
     with _serialize_in_process_release(path):
         now_mono = time.monotonic()
@@ -3145,11 +3512,13 @@ def _retire_lock(
                 _close_fds()
                 if _PINNED_DIR_HANDLES:
                     insp, lock_fd = _inspect_lock_path_pinned(
-                        path, raise_on_error=True, keep_fd=True
+                        path, raise_on_error=True, keep_fd=True, target_token=token
                     )
                 else:
                     insp = _retry_win_permission(
-                        functools.partial(_inspect_lock_path, path, raise_on_error=True),
+                        functools.partial(
+                            _inspect_lock_path, path, raise_on_error=True, target_token=token
+                        ),
                         deadline=effective_deadline,
                     )
                 if not _still_ours(insp):
@@ -3164,6 +3533,15 @@ def _retire_lock(
                     else:
                         locktmp = _ensure_locktmp_dir(path)
                 except OSError as exc:
+                    if exc.errno in _SPACE_EXHAUSTED_ERRNOS:
+                        fd_for_unlink = lock_fd
+                        lock_fd = -1
+                        return _retire_via_direct_unlink(
+                            path,
+                            owner_name=owner_name,
+                            lock_fd=fd_for_unlink,
+                            effective_deadline=effective_deadline,
+                        )
                     if _is_transient_denial(exc) and time.monotonic() < effective_deadline:
                         _close_fds()
                         _try_remove_empty_locktmp(path)
@@ -3171,6 +3549,15 @@ def _retire_lock(
                             min(_WIN_RETRY_POLL_S, max(0.0, effective_deadline - time.monotonic()))
                         )
                         continue
+                    if exc.errno in _LOCKTMP_FALLBACK_ERRNOS:
+                        fd_for_unlink = lock_fd
+                        lock_fd = -1
+                        return _retire_via_direct_unlink(
+                            path,
+                            owner_name=owner_name,
+                            lock_fd=fd_for_unlink,
+                            effective_deadline=effective_deadline,
+                        )
                     raise
 
                 # Best-effort timestamp refresh before retire rename so receipts stay fresh.
@@ -3205,6 +3592,25 @@ def _retire_lock(
                             )
                         os.rename(path / owner_name, locktmp / retire_name)
                 except OSError as exc:
+                    if exc.errno in _SPACE_EXHAUSTED_ERRNOS:
+                        if _verify_retire_receipt(path, locktmp, retire_name, token=token):
+                            if locktmp_fd >= 0:
+                                fd_c = locktmp_fd
+                                locktmp_fd = -1
+                                os.close(fd_c)
+                            break
+                        if locktmp_fd >= 0:
+                            fd_c = locktmp_fd
+                            locktmp_fd = -1
+                            os.close(fd_c)
+                        fd_for_unlink = lock_fd
+                        lock_fd = -1
+                        return _retire_via_direct_unlink(
+                            path,
+                            owner_name=owner_name,
+                            lock_fd=fd_for_unlink,
+                            effective_deadline=effective_deadline,
+                        )
                     if _is_transient_denial(exc):
                         if (remaining := effective_deadline - time.monotonic()) <= 0:
                             raise
@@ -3223,7 +3629,7 @@ def _retire_lock(
                                 os.close(fd_c)
                             break
                         _close_fds()
-                        fresh = _inspect_lock_path(path, raise_on_error=True)
+                        fresh = _inspect_lock_path(path, raise_on_error=True, target_token=token)
                         if _still_ours(fresh):
                             vanish_retries += 1
                             if vanish_retries >= _LOCKTMP_RACE_RETRIES:
@@ -3244,12 +3650,13 @@ def _retire_lock(
                 fd_c = lock_fd
                 lock_fd = -1
                 os.close(fd_c)
-            _try_rmdir_empty_lock(
-                path,
-                retry_win_deadline=min(effective_deadline, time.monotonic() + 0.1)
-                if sys.platform == "win32"
-                else None,
-            )
+            leftover_error: _ForeignEntriesLeftoverError | None = None
+            try:
+                _finalize_lock_dir_after_retire(
+                    path, owner_name=owner_name, effective_deadline=effective_deadline
+                )
+            except _ForeignEntriesLeftoverError as exc:
+                leftover_error = exc
 
             # Step 8 (Guard #8): unlink receipt via `locktmp_fd`, then close `locktmp_fd`
             # BEFORE `_try_remove_empty_locktmp(path)`.
@@ -3259,6 +3666,8 @@ def _retire_lock(
                 locktmp_fd = -1
                 os.close(fd_c)
             _try_remove_empty_locktmp(path)
+            if leftover_error is not None:
+                raise leftover_error
             return True
         finally:
             _close_fds()
@@ -3440,7 +3849,7 @@ def _ensure_fresh_stage(state: _AcquireState) -> bool:
 def _build_timeout_error(state: _AcquireState, insp: _LockInspection | None) -> LockTimeoutError:
     if insp is None:
         insp = _inspect_lock_path(state.path)
-    verdict = _judge_holder_at_timeout(insp)
+    verdict = _judge_holder_at_timeout(insp, state.path)
     return LockTimeoutError(
         _format_timeout_message(
             state.path,
@@ -3635,7 +4044,11 @@ def _handle_contention(
         log.debug("Refusing to reclaim lock path %s: %s", state.path, insp.detail)
         return "sleep", insp
 
-    if state.reclaim_dead and insp.owner is not None and _probe_owner_liveness(insp.owner) is False:
+    if (
+        state.reclaim_dead
+        and insp.owner is not None
+        and _probe_owner_liveness(insp.owner, lock_path=state.path, token=insp.token) is False
+    ):
         outcome = _reclaim_dead_lock(
             state.path,
             insp,
@@ -3669,7 +4082,7 @@ def acquire_mkdir_lock(
     poll_interval: float = DEFAULT_LOCK_POLL_INTERVAL_S,
     reclaim_dead: bool = True,
     make_parents: bool = False,
-    fsync: bool = False,
+    fsync: bool = True,
 ) -> MkdirLock:
     """
     Acquire an exclusive directory lock at `lock_path` and return a bound `MkdirLock`.
@@ -3813,7 +4226,7 @@ def mkdir_lock(
     poll_interval: float = DEFAULT_LOCK_POLL_INTERVAL_S,
     reclaim_dead: bool = True,
     make_parents: bool = False,
-    fsync: bool = False,
+    fsync: bool = True,
 ) -> Generator[MkdirLock, None, None]:
     """
     Hold an exclusive advisory directory lock at `lock_path` for the `with` block.
@@ -3857,7 +4270,7 @@ def mkdir_lock(
     )
     try:
         yield lease
-    except BaseException:
+    except BaseException as body_exc:
         try:
             released = lease._release_for_context_exit()  # pyright: ignore[reportPrivateUsage]
         except OSError as exc:
@@ -3866,6 +4279,11 @@ def mkdir_lock(
                 lease.lock_path,
                 exc,
                 exc_info=True,
+            )
+            body_exc.add_note(
+                f"failed to release lock {lease.lock_path} (token={lease.token}) after the "
+                f"exception above ({exc}); if the lock remains held, release it with "
+                f"release_mkdir_lock({str(lease.lock_path)!r}, token={lease.token!r})"
             )
         else:
             if not released:

@@ -18,6 +18,7 @@ import random
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -906,7 +907,7 @@ def test_windows_inspect_transient_oserror_race_and_owner_size_cap(
 def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> None:
     """Verify real stdlib process liveness (self, exited child, zombie, recycled, EPERM, scope)."""
     lock_path = tmp_path / "scoped.lock"
-    my_create_time, _ = ml._process_identity_times(os.getpid())
+    my_create_time, my_start_ticks = ml._process_identity_times(os.getpid())
     assert my_create_time is not None
     assert ml._local_boot_id() is not None
     assert ml._probe_local_pid(os.getpid(), expected_create_time=my_create_time) is True
@@ -1012,27 +1013,73 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
         acquire_mkdir_lock(lock_path, timeout=0.0)
     assert _operator_release(lock_path) is True
 
-    # 5. Recycled PID (live PID with mismatched create_time) -> proven dead -> reclaimed.
-    _write_owner_record(
-        lock_path,
-        {
-            "format": LOCK_FORMAT_VERSION,
-            "token": _tok("recycled-pid-1"),
-            "lock_name": lock_path.name,
-            "owner": {
-                "host": platform.node(),
-                "boot_id": ml._local_boot_id(),
-                "pidns": ml._local_pidns(),
-                "timens": ml._local_timens() or None,
-                "machine_id": ml._local_machine_id(),
-                "pid": os.getpid(),
-                "create_time": my_create_time - 30.0,
-                "start_ticks": None,
+    # 5. Recycled PID: on Linux `start_ticks` proves reuse (while `create_time`-only fails closed
+    #    as unknown due to NTP `btime` shifts); on macOS/Windows `create_time` proves reuse.
+    if sys.platform.startswith("linux"):
+        _write_owner_record(
+            lock_path,
+            {
+                "format": LOCK_FORMAT_VERSION,
+                "token": _tok("recycled-pid-ct-only"),
+                "lock_name": lock_path.name,
+                "owner": {
+                    "host": platform.node(),
+                    "boot_id": ml._local_boot_id(),
+                    "pidns": ml._local_pidns(),
+                    "timens": ml._local_timens() or None,
+                    "machine_id": ml._local_machine_id(),
+                    "pid": os.getpid(),
+                    "create_time": my_create_time - 30.0,
+                    "start_ticks": None,
+                },
             },
-        },
-    )
-    lease = acquire_mkdir_lock(lock_path, timeout=0.0)
-    assert lease.release() is True
+        )
+        with pytest.raises(LockTimeoutError) as ct_only_exc:
+            acquire_mkdir_lock(lock_path, timeout=0.0)
+        assert ct_only_exc.value.holder_state == "unknown"
+        assert _operator_release(lock_path) is True
+        if my_start_ticks is not None and my_start_ticks > 0:
+            _write_owner_record(
+                lock_path,
+                {
+                    "format": LOCK_FORMAT_VERSION,
+                    "token": _tok("recycled-pid-ticks"),
+                    "lock_name": lock_path.name,
+                    "owner": {
+                        "host": platform.node(),
+                        "boot_id": ml._local_boot_id(),
+                        "pidns": ml._local_pidns(),
+                        "timens": ml._local_timens() or None,
+                        "machine_id": ml._local_machine_id(),
+                        "pid": os.getpid(),
+                        "create_time": my_create_time - 30.0,
+                        "start_ticks": my_start_ticks - 1,
+                    },
+                },
+            )
+            lease = acquire_mkdir_lock(lock_path, timeout=0.0)
+            assert lease.release() is True
+    else:
+        _write_owner_record(
+            lock_path,
+            {
+                "format": LOCK_FORMAT_VERSION,
+                "token": _tok("recycled-pid-1"),
+                "lock_name": lock_path.name,
+                "owner": {
+                    "host": platform.node(),
+                    "boot_id": ml._local_boot_id(),
+                    "pidns": ml._local_pidns(),
+                    "timens": ml._local_timens() or None,
+                    "machine_id": ml._local_machine_id(),
+                    "pid": os.getpid(),
+                    "create_time": my_create_time - 30.0,
+                    "start_ticks": None,
+                },
+            },
+        )
+        lease = acquire_mkdir_lock(lock_path, timeout=0.0)
+        assert lease.release() is True
 
     # 6. Other-user live PID (PID 1 on POSIX, EPERM) -> fail-closed alive (True).
     if sys.platform in {"darwin", "linux"}:
@@ -2451,6 +2498,7 @@ def test_non_self_release_propagates_oserror_on_unwritable_parent_or_erofs(
         owner_p = _write_owner_record(
             ro_lock, _dead_owner_record(_tok("ro-parent-tok"), lock_name=ro_lock.name)
         )
+        ro_lock.chmod(0o555)
         ro_parent.chmod(0o555)
         try:
             with pytest.raises(OSError):
@@ -2458,6 +2506,7 @@ def test_non_self_release_propagates_oserror_on_unwritable_parent_or_erofs(
             assert owner_p.is_file()
         finally:
             ro_parent.chmod(0o755)
+            ro_lock.chmod(0o755)
         assert _operator_release(ro_lock) is True
         assert not ro_lock.exists()
 
@@ -3576,28 +3625,28 @@ def test_mkdir_lock_context_propagates_release_oserror_and_preserves_body_except
     lock_path = tmp_path / "g2.lock"
     real_rename = os.rename
 
-    # 1. Normal exit + single-shot ENOSPC on retirement rename -> OSError propagates (no silent stranded lock).
-    enospc_once = [False]
+    # 1. Normal exit + single-shot EIO on retirement rename -> OSError propagates (no silent stranded lock).
+    eio_once = [False]
 
-    def fail_retire_enospc(
+    def fail_retire_eio(
         src: os.PathLike[str] | str,
         dst: os.PathLike[str] | str,
         *,
         src_dir_fd: int | None = None,
         dst_dir_fd: int | None = None,
     ) -> None:
-        if Path(dst).name.startswith("retire-") and not enospc_once[0]:
-            enospc_once[0] = True
-            raise OSError(errno.ENOSPC, "No space left on device")
+        if Path(dst).name.startswith("retire-") and not eio_once[0]:
+            eio_once[0] = True
+            raise OSError(errno.EIO, "Input/output error")
         real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-    monkeypatch.setattr("os.rename", fail_retire_enospc)
+    monkeypatch.setattr("os.rename", fail_retire_eio)
     with pytest.raises(OSError) as normal_exc, mkdir_lock(lock_path, timeout=0.5):
         assert lock_path.is_dir()
     monkeypatch.setattr("os.rename", real_rename)
 
-    assert normal_exc.value.errno == errno.ENOSPC
-    assert enospc_once[0] is True
+    assert normal_exc.value.errno == errno.EIO
+    assert eio_once[0] is True
     assert lock_path.is_dir()
     assert _operator_release(lock_path) is True
     assert not lock_path.exists()
@@ -3631,35 +3680,43 @@ def test_mkdir_lock_context_propagates_release_oserror_and_preserves_body_except
             assert _operator_release(ro_lock) is True
         assert not ro_lock.exists()
 
-    # 3. Body raises RuntimeError("boom") + retirement rename fails with ENOSPC -> body exception preserved & warning logged.
-    enospc_once[0] = False
-    monkeypatch.setattr("os.rename", fail_retire_enospc)
+    # 3. Body raises RuntimeError("boom") + retirement rename fails with EIO -> body exception
+    #    preserved, warning logged, AND recovery note attached via __notes__ (Review Q6).
+    eio_once[0] = False
+    captured_token = [""]
+    monkeypatch.setattr("os.rename", fail_retire_eio)
     with (
         caplog.at_level(logging.WARNING, logger="strif.mkdir_locking"),
-        pytest.raises(RuntimeError, match="boom"),
-        mkdir_lock(lock_path, timeout=0.5),
+        pytest.raises(RuntimeError, match="boom") as body_exc_info,
+        mkdir_lock(lock_path, timeout=0.5) as held_lease,
     ):
+        captured_token[0] = held_lease.token
         raise RuntimeError("boom")
     monkeypatch.setattr("os.rename", real_rename)
 
-    assert enospc_once[0] is True
+    assert eio_once[0] is True
     assert any(
         "Failed to release directory lock" in rec.getMessage()
         and str(lock_path) in rec.getMessage()
         for rec in caplog.records
     )
+    notes = getattr(body_exc_info.value, "__notes__", [])
+    assert any(
+        str(lock_path) in note and captured_token[0] in note and "release_mkdir_lock(" in note
+        for note in notes
+    ), notes
     assert lock_path.is_dir()
     assert _operator_release(lock_path) is True
     assert not lock_path.exists()
 
     # 4. Split acquire_mkdir_lock() / lock.release() allows exact-owner retry after transient release OSError.
     lease = acquire_mkdir_lock(lock_path, timeout=0.5)
-    enospc_once[0] = False
-    monkeypatch.setattr("os.rename", fail_retire_enospc)
+    eio_once[0] = False
+    monkeypatch.setattr("os.rename", fail_retire_eio)
     with pytest.raises(OSError) as split_exc:
         lease.release()
     monkeypatch.setattr("os.rename", real_rename)
-    assert split_exc.value.errno == errno.ENOSPC
+    assert split_exc.value.errno == errno.EIO
     assert lock_path.is_dir()
     assert lease.release() is True
     assert list(tmp_path.iterdir()) == []
@@ -5019,6 +5076,17 @@ def test_contender_fails_fast_on_another_users_lock(
 
 
 _EARLIER_BOOT_ID = "00000000-0000-4000-8000-000000000000"
+_EARLIER_BOOT_TOKEN = "20000101T000000Z-000000-earlierboot1"
+
+
+def _always_local_fs(_path: Path) -> bool:
+    return True
+
+
+def _earlier_boot_tok(suffix: str) -> str:
+    """Return a valid lock token with a UTC timestamp strictly before any modern host's boot."""
+    cleaned = re.sub(r"[^0-9a-z]", "", suffix.lower())[:24] or "old"
+    return f"20000101T000000Z-000000-{cleaned}"
 
 
 @pytest.mark.skipif(
@@ -5027,7 +5095,7 @@ _EARLIER_BOOT_ID = "00000000-0000-4000-8000-000000000000"
 def test_owner_from_an_earlier_boot_of_this_host_is_reclaimed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Same host and initial PID namespace, another exact boot id: every such owner has exited."""
+    """Same host, verified local FS, earlier token timestamp, and initial PID ns: owner exited."""
     lock_path = tmp_path / "reboot.lock"
     if sys.platform.startswith("linux"):
         # The rule holds only in the initial PID namespace; pin it so the test means the same
@@ -5036,7 +5104,8 @@ def test_owner_from_an_earlier_boot_of_this_host_is_reclaimed(
             return ml._INITIAL_PIDNS
 
         monkeypatch.setattr(ml, "_local_pidns", initial_pidns)
-    # A PID that is alive now: the boot rule decides without probing it.
+    # A PID that is alive now: the boot rule decides without probing it, when the lock is on a
+    # verified local FS and its token timestamp strictly precedes this host's boot time.
     live_pid_overrides: dict[str, object] = {
         "boot_id": _EARLIER_BOOT_ID,
         "pid": os.getpid(),
@@ -5046,9 +5115,14 @@ def test_owner_from_an_earlier_boot_of_this_host_is_reclaimed(
     _write_owner_record(
         lock_path,
         _dead_owner_record(
-            _tok("reboot"), lock_name=lock_path.name, owner_overrides=live_pid_overrides
+            _earlier_boot_tok("reboot"),
+            lock_name=lock_path.name,
+            owner_overrides=live_pid_overrides,
         ),
     )
+    if not ml._is_verified_local_filesystem(lock_path):
+        # e.g., test suite running inside a container overlayfs root.
+        monkeypatch.setattr(ml, "_is_verified_local_filesystem", _always_local_fs)
     lease = acquire_mkdir_lock(lock_path, timeout=0.0)
     assert lease.release() is True
 
@@ -5061,7 +5135,9 @@ def test_owner_from_an_earlier_boot_of_this_host_is_reclaimed(
     ]:
         _write_owner_record(
             lock_path,
-            _dead_owner_record(_tok(label), lock_name=lock_path.name, owner_overrides=overrides),
+            _dead_owner_record(
+                _earlier_boot_tok(label), lock_name=lock_path.name, owner_overrides=overrides
+            ),
         )
         with pytest.raises(LockTimeoutError):
             acquire_mkdir_lock(lock_path, timeout=0.0)
@@ -5076,7 +5152,7 @@ def test_owner_from_an_earlier_boot_of_this_host_is_reclaimed(
         _write_owner_record(
             lock_path,
             _dead_owner_record(
-                _tok("reboot-unknown-machine"),
+                _earlier_boot_tok("reboot-unknown-machine"),
                 lock_name=lock_path.name,
                 owner_overrides={**live_pid_overrides, "machine_id": None},
             ),
@@ -5090,7 +5166,7 @@ def test_owner_from_an_earlier_boot_of_this_host_is_reclaimed(
     _write_owner_record(
         lock_path,
         _dead_owner_record(
-            _tok("reboot-generic-host"),
+            _earlier_boot_tok("reboot-generic-host"),
             lock_name=lock_path.name,
             owner_overrides={**live_pid_overrides, "host": "localhost"},
         ),
@@ -5119,6 +5195,7 @@ _CONTAINER_PIDNS = "pid:[4026532305]"
     ],
 )
 def test_earlier_boot_rule_decision_table(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     label: str,
     platform_name: str,
@@ -5141,6 +5218,8 @@ def test_earlier_boot_rule_decision_table(
     monkeypatch.setattr(ml, "_local_boot_id", lambda: "11111111-2222-4333-8444-555555555555")
     monkeypatch.setattr(ml, "_local_pidns", pidns)
     monkeypatch.setattr(ml, "_probe_local_pid", probe_must_not_run)
+    monkeypatch.setattr(ml, "_is_verified_local_filesystem", _always_local_fs)
+    monkeypatch.setattr(ml, "_get_current_boot_time_utc", lambda: 1_700_000_000.0)
     owner: dict[str, object] = {
         "pid": 4242,
         "host": "worker-01.example",
@@ -5151,7 +5230,9 @@ def test_earlier_boot_rule_decision_table(
         "create_time": None,
         "start_ticks": None,
     }
-    assert ml._probe_owner_liveness(owner) is expected
+    assert (
+        ml._probe_owner_liveness(owner, lock_path=tmp_path, token=_EARLIER_BOOT_TOKEN) is expected
+    )
 
 
 _LINUX_BOOT_ID = "0f1e2d3c-4b5a-4697-8a8b-9c0d1e2f3a4b"
@@ -5186,6 +5267,7 @@ _MACOS_BOOT_ID = _LINUX_BOOT_ID.upper()
     ],
 )
 def test_earlier_boot_rule_takes_only_rfc4122_boot_uuids(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     label: str,
     platform_name: str,
@@ -5217,6 +5299,8 @@ def test_earlier_boot_rule_takes_only_rfc4122_boot_uuids(
     monkeypatch.setattr(ml, "_local_pidns", pidns)
     monkeypatch.setattr(ml, "_local_timens", lambda: ml._TIMENS_UNSUPPORTED if linux else None)
     monkeypatch.setattr(ml, "_probe_local_pid", record_probe)
+    monkeypatch.setattr(ml, "_is_verified_local_filesystem", _always_local_fs)
+    monkeypatch.setattr(ml, "_get_current_boot_time_utc", lambda: 1_700_000_000.0)
     owner: dict[str, object] = {
         "pid": 4242,
         "host": "worker-01.example",
@@ -5227,7 +5311,7 @@ def test_earlier_boot_rule_takes_only_rfc4122_boot_uuids(
         "create_time": None,
         "start_ticks": None,
     }
-    verdict = ml._probe_owner_liveness(owner)
+    verdict = ml._probe_owner_liveness(owner, lock_path=tmp_path, token=_EARLIER_BOOT_TOKEN)
     if expected == "probe":
         assert verdict is True
         assert probed == [4242]
@@ -5240,11 +5324,12 @@ def test_earlier_boot_rule_takes_only_rfc4122_boot_uuids(
     (ml._local_boot_id() or "boot:").startswith("boot:"), reason="needs an exact kernel boot id"
 )
 def test_this_boot_written_another_way_never_proves_a_live_owner_dead(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     This process's own record is alive in either RFC 4122 hex case, unknown in any non-UUID
-    form, and dead only for a different RFC 4122 UUID.
+    form, and dead only for a different RFC 4122 UUID with an earlier-boot token on local FS.
     """
     current = ml._local_boot_id()
     assert isinstance(current, str)
@@ -5258,22 +5343,49 @@ def test_this_boot_written_another_way_never_proves_a_live_owner_dead(
     # A known machine id and a specific host name, so that only the boot id decides.
     monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
     monkeypatch.setattr(platform, "node", lambda: "worker-01.example")
+    if not ml._is_verified_local_filesystem(tmp_path):
+        monkeypatch.setattr(ml, "_is_verified_local_filesystem", _always_local_fs)
     owner = ml._build_owner_identity()
     assert owner["boot_id"] == current
-    assert ml._probe_owner_liveness(owner) is True
+    assert ml._probe_owner_liveness(owner, lock_path=tmp_path, token=_EARLIER_BOOT_TOKEN) is True
     # Case-only rewrite still matches the current boot and probes alive.
-    assert ml._probe_owner_liveness({**owner, "boot_id": current.swapcase()}) is True
+    assert (
+        ml._probe_owner_liveness(
+            {**owner, "boot_id": current.swapcase()},
+            lock_path=tmp_path,
+            token=_EARLIER_BOOT_TOKEN,
+        )
+        is True
+    )
     non_uuid_rewrites = {
         current.replace("-", ""),
         f"{{{current}}}",
         "btime:1766150796",
     } - {current}
     for rewritten in sorted(non_uuid_rewrites):
-        assert ml._probe_owner_liveness({**owner, "boot_id": rewritten}) is None, rewritten
-    # Another boot in RFC 4122 UUID form (either case) proves that the owner exited.
+        assert (
+            ml._probe_owner_liveness(
+                {**owner, "boot_id": rewritten},
+                lock_path=tmp_path,
+                token=_EARLIER_BOOT_TOKEN,
+            )
+            is None
+        ), rewritten
+    # Another boot in RFC 4122 UUID form (either case) proves that the owner exited when the token
+    # precedes this boot on a verified local filesystem.
     other = "00000000-0000-4000-8000-000000000000"
-    assert ml._probe_owner_liveness({**owner, "boot_id": other}) is False
-    assert ml._probe_owner_liveness({**owner, "boot_id": other.upper()}) is False
+    assert (
+        ml._probe_owner_liveness(
+            {**owner, "boot_id": other}, lock_path=tmp_path, token=_EARLIER_BOOT_TOKEN
+        )
+        is False
+    )
+    assert (
+        ml._probe_owner_liveness(
+            {**owner, "boot_id": other.upper()}, lock_path=tmp_path, token=_EARLIER_BOOT_TOKEN
+        )
+        is False
+    )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no exact boot id")
@@ -5298,16 +5410,24 @@ def test_local_boot_id_is_in_the_canonical_form_rule_6_2_takes() -> None:
     ],
 )
 def test_earlier_boot_rule_needs_a_specific_host_name(
-    monkeypatch: pytest.MonkeyPatch, host: str, expected: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str, expected: bool
 ) -> None:
     """
     Review N5: an empty host, and the generic names that unrelated machines share (among
     them `(none)`, the kernel's default node name), never prove an earlier boot.
     """
     monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ml, "_is_verified_local_filesystem", _always_local_fs)
+    monkeypatch.setattr(ml, "_get_current_boot_time_utc", lambda: 1_700_000_000.0)
     assert (
         ml._is_earlier_boot_of_this_machine(
-            host, "a" * 32, ml._INITIAL_PIDNS, _EARLIER_BOOT_ID, _LINUX_BOOT_ID
+            host,
+            "a" * 32,
+            ml._INITIAL_PIDNS,
+            _EARLIER_BOOT_ID,
+            _LINUX_BOOT_ID,
+            lock_path=tmp_path,
+            token=_EARLIER_BOOT_TOKEN,
         )
         is expected
     )
@@ -5333,7 +5453,9 @@ def test_earlier_boot_rule_needs_a_specific_host_name(
         "create_time": None,
         "start_ticks": None,
     }
-    assert ml._probe_owner_liveness(owner) is (False if expected else None)
+    assert ml._probe_owner_liveness(owner, lock_path=tmp_path, token=_EARLIER_BOOT_TOKEN) is (
+        False if expected else None
+    )
 
 
 def test_container_still_reclaims_a_dead_owner_of_its_own_boot(
@@ -5407,9 +5529,11 @@ _NS_CONTENDER_SCRIPT = (
     "        except (OSError, subprocess.CalledProcessError) as exc:\n"
     "            print(repr(exc), file=sys.stderr)\n"
     "            sys.exit(77)\n"
+    "import time\n"
     "import strif.mkdir_locking as ml\n"
     "if trust_bind_boot:\n"
     "    ml._linux_boot_id_is_authentic = lambda _path: True\n"
+    "    ml._get_current_boot_time_utc = lambda: time.time() + 120.0\n"
     "from strif import LockTimeoutError, acquire_mkdir_lock\n"
     "try:\n"
     "    acquire_mkdir_lock(lock, timeout=1.0, poll_interval=0.02).release()\n"
@@ -5824,7 +5948,7 @@ def test_text_grammar_is_a_fixed_list_of_code_points() -> None:
 def test_record_is_durable_before_the_commit_rename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Default `fsync=False` skips flushes; `fsync=True` flushes record (and dir on POSIX) before commit."""
+    """Default `fsync=True` flushes record (and dir on POSIX) before commit; `fsync=False` opts out."""
     lock_path = tmp_path / "durable.lock"
     events: list[str] = []
     real_flush = ml._fsync_if_supported
@@ -5841,14 +5965,8 @@ def test_record_is_durable_before_the_commit_rename(
 
     monkeypatch.setattr(ml, "_fsync_if_supported", spy_flush)
     monkeypatch.setattr(os, "rename", spy_rename)
-    # Default fsync=False performs zero fsync calls before commit.
+    # Default fsync=True flushes owner file (and stage dir on POSIX) strictly before commit.
     with mkdir_lock(lock_path):
-        pass
-    assert events == ["commit"]
-
-    # Opt-in fsync=True flushes owner file (and stage dir on POSIX) strictly before commit.
-    events.clear()
-    with mkdir_lock(lock_path, fsync=True):
         pass
     expected = (
         ["flush-file", "commit"]
@@ -5856,6 +5974,12 @@ def test_record_is_durable_before_the_commit_rename(
         else ["flush-file", "flush-dir", "commit"]
     )
     assert events == expected
+
+    # Explicit opt-out fsync=False performs zero fsync calls before commit.
+    events.clear()
+    with mkdir_lock(lock_path, fsync=False):
+        pass
+    assert events == ["commit"]
 
     # Under fsync=True, a filesystem without flush support still locks; a failed flush fails acquire.
     def unsupported_fsync(_fd: int) -> None:
@@ -6074,8 +6198,8 @@ def test_public_function_signatures_and_trimmed_exports() -> None:
     ]
     assert list(inspect.signature(acquire_mkdir_lock).parameters) == expected_acquire_params
     assert list(inspect.signature(mkdir_lock).parameters) == expected_acquire_params
-    assert inspect.signature(acquire_mkdir_lock).parameters["fsync"].default is False
-    assert inspect.signature(mkdir_lock).parameters["fsync"].default is False
+    assert inspect.signature(acquire_mkdir_lock).parameters["fsync"].default is True
+    assert inspect.signature(mkdir_lock).parameters["fsync"].default is True
     for absent in (
         "LOCK_QUARANTINE_RETENTION_S",
         "LOCK_INFO_FILE_NAME",
@@ -8494,4 +8618,482 @@ def test_sticky_parent_reclaim_fails_closed_when_own_uid_equals_linux_overflowui
     mapped_insp = dataclasses.replace(insp, uid=1000)
     assert ml._reclaim_dead_lock(lock_path, mapped_insp, own_uid=1000) == "reclaimed"
     assert not lock_path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+#
+# ---- Review Q1, Q3, Q5, Q6 Regression Tests ----
+
+
+def test_q1_linux_create_time_only_never_judges_live_holder_dead_after_btime_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Review Q1: On Linux, a record with `create_time` and `start_ticks=None` may confirm a live
+    process within tolerance or return `None` (`unknown`), NEVER `False` (`dead`), because
+    `/proc/stat` `btime` shifts with forward NTP/wall-clock steps. Our own Linux writer never
+    emits `create_time` without `start_ticks`.
+    """
+    lock_path = tmp_path / "q1_btime_step.lock"
+    real_read_text = Path.read_text
+    btime_box = [1000]
+    proc_stat_line = "4242 (worker) S " + " ".join(["0"] * 18) + " 500 0 0"
+
+    def fake_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        s = self.as_posix()
+        if s == "/proc/stat":
+            return f"cpu  0 0 0 0\nbtime {btime_box[0]}\n"
+        if s == "/proc/4242/stat":
+            return proc_stat_line
+        return real_read_text(self, *args, **kwargs)
+
+    def _fake_sysconf(_name: str | int) -> int:
+        return 100
+
+    def _initial_pidns(**_kw: bool) -> str:
+        return cast(str, ml._INITIAL_PIDNS)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "node", lambda: "worker-q1.example")
+    monkeypatch.setattr(ml, "_procfs_is_own_pidns", lambda: True)
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: _LINUX_BOOT_ID)
+    monkeypatch.setattr(ml, "_local_pidns", _initial_pidns)
+    monkeypatch.setattr(ml, "_local_timens", lambda: ml._TIMENS_UNSUPPORTED)
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    monkeypatch.setattr(os, "sysconf", _fake_sysconf, raising=False)
+
+    # Recorded create_time at pre-step btime=1000 + 500/100 = 1005.0, with start_ticks=None.
+    owner: dict[str, object] = {
+        "host": "worker-q1.example",
+        "pid": 4242,
+        "machine_id": "a" * 32,
+        "boot_id": _LINUX_BOOT_ID,
+        "pidns": ml._INITIAL_PIDNS,
+        "timens": None,
+        "start_ticks": None,
+        "create_time": 1005.0,
+    }
+    tok = ml._new_lock_token()
+    _write_owner_record(
+        lock_path,
+        {"format": LOCK_FORMAT_VERSION, "lock_name": lock_path.name, "token": tok, "owner": owner},
+    )
+
+    # 1. Before forward clock step: create_time matches -> alive (True) and holder_state="running".
+    assert ml._probe_owner_liveness(owner, lock_path=lock_path, token=tok) is True
+    with pytest.raises(LockTimeoutError) as before_exc:
+        acquire_mkdir_lock(lock_path, timeout=0.0)
+    assert before_exc.value.holder_state == "running"
+
+    # 2. Forward +2s btime step: live holder MUST be unknown (None), NEVER reclaimed as dead!
+    btime_box[0] = 1002
+    assert ml._probe_owner_liveness(owner, lock_path=lock_path, token=tok) is None
+    with pytest.raises(LockTimeoutError) as after_exc:
+        acquire_mkdir_lock(lock_path, timeout=0.0)
+    assert after_exc.value.holder_state == "unknown"
+    assert _owner_file(lock_path, tok).is_file()
+
+    # 3. Our own Linux writer never emits `create_time` when `start_ticks` is None.
+    def _ct_without_ticks(_pid: int, **_kw: bool) -> tuple[float | None, int | None]:
+        return 1005.0, None
+
+    monkeypatch.setattr(ml, "_process_identity_times", _ct_without_ticks)
+    own = ml._build_owner_identity()
+    assert own["start_ticks"] is None
+    assert own["create_time"] is None
+
+    assert release_mkdir_lock(lock_path, token=tok) is True
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_q3_cloned_vm_earlier_boot_requires_local_fs_and_token_before_boot_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Review Q3: Earlier-boot reclaim requires BOTH a verified local non-shared filesystem AND a
+    token timestamp strictly before `my_boot_time - 60s`, preventing cloned VMs with a baked
+    machine ID from taking each other's live locks.
+    """
+    # 1. Token timestamp parsing & Windows drive-root validation.
+    parsed = ml._parse_token_timestamp_utc("20200102T030405Z-500000-abc123")
+    assert parsed is not None
+    assert abs(parsed - 1577934245.5) < 1e-6
+    assert ml._parse_token_timestamp_utc("not-a-token") is None
+    assert ml._parse_token_timestamp_utc("20200230T000000Z-000000-badcal") is None
+
+    assert ml._win_drive_root(Path(r"C:\work\app.lock")) == "C:\\"
+    assert ml._win_drive_root(Path(r"\\?\D:\work\app.lock")) == "D:\\"
+    assert ml._win_drive_root(Path(r"\\server\share\app.lock")) is None
+    assert ml._win_drive_root(Path(r"\\?\UNC\server\share\app.lock")) is None
+
+    # 2. Live host boot-time helper returns a plausible Unix timestamp < now on Linux/macOS/Windows.
+    live_boot = ml._get_current_boot_time_utc()
+    assert live_boot is not None and 0 < live_boot <= time.time() + 1.0
+
+    # 3. Platform local-FS verifier unit checks (Linux statfs, macOS statfs, Windows GetDriveTypeW).
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "linux")
+        magic_box = [0xEF53]  # EXT4_SUPER_MAGIC
+
+        def fake_linux_statfs(_path: bytes, buf: Any) -> int:
+            ctypes.c_ulong.from_buffer(buf).value = magic_box[0]
+            return 0
+
+        fake_linux_libc = SimpleNamespace(statfs=fake_linux_statfs, statfs64=fake_linux_statfs)
+
+        def _fake_cdll(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+            return fake_linux_libc
+
+        m.setattr(ctypes, "CDLL", _fake_cdll)
+        assert ml._is_verified_local_filesystem(tmp_path) is True
+        magic_box[0] = 0x01021994  # TMPFS_MAGIC
+        assert ml._is_verified_local_filesystem(tmp_path) is True
+        for non_local_magic in (0x6969, 0xFF534D42, 0x65735546, 0x794C7630, 0x01021997):
+            # NFS, SMB2, FUSE/virtiofs, overlayfs, 9p -> all fail closed!
+            magic_box[0] = non_local_magic
+            assert ml._is_verified_local_filesystem(tmp_path) is False
+
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "darwin")
+        flags_box = [ml._MACOS_MNT_LOCAL]
+        fstype_box = [b"apfs"]
+
+        def fake_macos_statfs(_path: bytes, buf: Any) -> int:
+            struct.pack_into("@I", buf, ml._MACOS_STATFS64_FLAGS_OFFSET, flags_box[0])
+            ft = fstype_box[0].ljust(ml._MACOS_STATFS64_FSTYPE_LEN, b"\x00")
+            buf[
+                ml._MACOS_STATFS64_FSTYPE_OFFSET : ml._MACOS_STATFS64_FSTYPE_OFFSET
+                + ml._MACOS_STATFS64_FSTYPE_LEN
+            ] = ft
+            return 0
+
+        fake_mac_libc = SimpleNamespace(statfs64=fake_macos_statfs)
+        m.setattr(ml, "_macos_libc", lambda: fake_mac_libc)
+        assert ml._is_verified_local_filesystem(tmp_path) is True
+        flags_box[0] = 0  # not MNT_LOCAL
+        assert ml._is_verified_local_filesystem(tmp_path) is False
+        flags_box[0] = ml._MACOS_MNT_LOCAL
+        fstype_box[0] = b"smbfs"
+        assert ml._is_verified_local_filesystem(tmp_path) is False
+        fstype_box[0] = b"macfuse"
+        assert ml._is_verified_local_filesystem(tmp_path) is False
+
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "win32")
+        drive_type_box = [ml._WIN_DRIVE_FIXED]
+
+        def _fake_drive_type(_root: str) -> int:
+            return drive_type_box[0]
+
+        fake_k32 = SimpleNamespace(GetDriveTypeW=_fake_drive_type)
+        m.setattr(ml, "_win_kernel32", lambda: fake_k32)
+        assert ml._is_verified_local_filesystem(Path(r"C:\work\a.lock")) is True
+        assert ml._is_verified_local_filesystem(Path(r"\\server\share\a.lock")) is False
+        drive_type_box[0] = 4  # DRIVE_REMOTE
+        assert ml._is_verified_local_filesystem(Path(r"Z:\work\a.lock")) is False
+
+    # 4. End-to-end acquisition matrix: cloned VM vs non-local FS vs genuine earlier boot + 60s edge.
+    lock_path = tmp_path / "q3_clone.lock"
+    boot_time = 1_700_000_000.0
+    local_fs_box = [True]
+
+    def _no_pidns(**_kw: bool) -> None:
+        return None
+
+    def _check_local_fs(_path: Path) -> bool:
+        return local_fs_box[0]
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "node", lambda: "clone-vm.example")
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: "a" * 32)
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: _MACOS_BOOT_ID)
+    monkeypatch.setattr(ml, "_local_pidns", _no_pidns)
+    monkeypatch.setattr(ml, "_is_verified_local_filesystem", _check_local_fs)
+    monkeypatch.setattr(ml, "_get_current_boot_time_utc", lambda: boot_time)
+
+    def _tok_at(unix_s: float, tag: str) -> str:
+        from datetime import UTC, datetime
+
+        dt = datetime.fromtimestamp(unix_s, tz=UTC)
+        return f"{dt:%Y%m%dT%H%M%SZ}-{dt.microsecond:06d}-{tag}"
+
+    owner_diff_boot: dict[str, object] = {
+        "host": "clone-vm.example",
+        "pid": os.getpid(),
+        "machine_id": "a" * 32,
+        "boot_id": _EARLIER_BOOT_ID,
+        "pidns": None,
+        "timens": None,
+        "start_ticks": None,
+        "create_time": None,
+    }
+
+    # (a) Cloned VM: different boot_id + recent token (within 60s or after boot) on local FS -> unknown!
+    for label, ts in (("afterboot", boot_time + 10.0), ("margin59", boot_time - 59.0)):
+        tok = _tok_at(ts, label)
+        _write_owner_record(
+            lock_path,
+            {
+                "format": LOCK_FORMAT_VERSION,
+                "lock_name": lock_path.name,
+                "token": tok,
+                "owner": owner_diff_boot,
+            },
+        )
+        assert ml._probe_owner_liveness(owner_diff_boot, lock_path=lock_path, token=tok) is None
+        with pytest.raises(LockTimeoutError) as exc_info:
+            acquire_mkdir_lock(lock_path, timeout=0.0)
+        assert exc_info.value.holder_state == "unknown"
+        assert release_mkdir_lock(lock_path, token=tok) is True
+
+    # (b) Non-local FS: different boot_id + old token (< boot_time - 60s) -> unknown (NOT reclaimed)!
+    local_fs_box[0] = False
+    old_tok = _tok_at(boot_time - 61.0, "oldnonlocal")
+    _write_owner_record(
+        lock_path,
+        {
+            "format": LOCK_FORMAT_VERSION,
+            "lock_name": lock_path.name,
+            "token": old_tok,
+            "owner": owner_diff_boot,
+        },
+    )
+    assert ml._probe_owner_liveness(owner_diff_boot, lock_path=lock_path, token=old_tok) is None
+    with pytest.raises(LockTimeoutError) as exc_info:
+        acquire_mkdir_lock(lock_path, timeout=0.0)
+    assert exc_info.value.holder_state == "unknown"
+
+    # (c) Verified local FS + old token (< boot_time - 60s) -> proven dead & reclaimed!
+    local_fs_box[0] = True
+    assert ml._probe_owner_liveness(owner_diff_boot, lock_path=lock_path, token=old_tok) is False
+    lease = acquire_mkdir_lock(lock_path, timeout=0.0)
+    assert lease.release() is True
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "foreign_name",
+    [".DS_Store", "Thumbs.db", ".nfs000000000001", "foreign.tmp"],
+)
+def test_q5_release_retires_owner_despite_foreign_sibling_entries(
+    tmp_path: Path, foreign_name: str
+) -> None:
+    """
+    Review Q5: Foreign entries inside `<lock>/` must never prevent retiring `owner-<token>.json`.
+    Release retires the token record, marks the handle released, cleans `.locktmp/`, and raises
+    a clear `OSError` naming the remaining foreign entry so transient junk self-heals.
+    """
+    # 1. Split MkdirLock.release() retires owner file and marks handle released despite foreign entry.
+    lock_a = tmp_path / f"split_{foreign_name.lstrip('.')}.lock"
+    lease = acquire_mkdir_lock(lock_a, timeout=0.5)
+    foreign_path = lock_a / foreign_name
+    foreign_path.write_bytes(b"junk")
+
+    with pytest.raises(OSError) as exc_info:
+        lease.release()
+    assert foreign_name in str(exc_info.value)
+    assert "retired" in str(exc_info.value)
+    assert lease.released is True
+    assert not _owner_file(lock_a, lease.token).exists()
+    assert not _locktmp(lock_a).exists()
+    # Second release call returns False (already released) rather than re-failing.
+    assert lease.release() is False
+
+    # Once the foreign entry vanishes (e.g. transient .nfs*), empty <lock> self-heals on acquire.
+    foreign_path.unlink()
+    reacquired = acquire_mkdir_lock(lock_a, timeout=0.5)
+    assert reacquired.release() is True
+
+    # 2. Operator release_mkdir_lock(token=...) also retires owner file despite foreign sibling.
+    lock_b = tmp_path / f"op_{foreign_name.lstrip('.')}.lock"
+    held = acquire_mkdir_lock(lock_b, timeout=0.5)
+    op_foreign = lock_b / foreign_name
+    op_foreign.write_bytes(b"junk")
+
+    with pytest.raises(OSError) as op_exc:
+        release_mkdir_lock(lock_b, token=held.token)
+    assert foreign_name in str(op_exc.value)
+    assert not _owner_file(lock_b, held.token).exists()
+    assert not _locktmp(lock_b).exists()
+    op_foreign.unlink()
+    lock_b.rmdir()
+
+    # 3. Context manager normal exit retires owner file, marks released, and raises OSError.
+    lock_c = tmp_path / f"ctx_{foreign_name.lstrip('.')}.lock"
+    seen_lease: list[MkdirLock] = []
+    with pytest.raises(OSError) as ctx_exc:
+        with mkdir_lock(lock_c, timeout=0.5) as ctx_lease:
+            seen_lease.append(ctx_lease)
+            (lock_c / foreign_name).write_bytes(b"junk")
+    assert foreign_name in str(ctx_exc.value)
+    assert seen_lease[0].released is True
+    assert not _owner_file(lock_c, seen_lease[0].token).exists()
+    (lock_c / foreign_name).unlink()
+    lock_c.rmdir()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_q5_release_handles_appledouble_sibling_entry(tmp_path: Path) -> None:
+    """
+    Review Q5: AppleDouble `._*` siblings never block retiring `owner-<token>.json`. On macOS,
+    `rmdir()` removes orphaned `._*` entries automatically (self-healing to `True`); on other
+    filesystems, release retires the owner record, marks the handle released, and raises `OSError`.
+    """
+    lock_path = tmp_path / "appledouble.lock"
+    lease = acquire_mkdir_lock(lock_path, timeout=0.5)
+    ad_path = lock_path / "._owner"
+    ad_path.write_bytes(b"appledouble")
+
+    try:
+        released = lease.release()
+    except OSError as exc:
+        assert "._owner" in str(exc)
+        assert lease.released is True
+        assert not _owner_file(lock_path, lease.token).exists()
+        ad_path.unlink()
+        lock_path.rmdir()
+    else:
+        assert released is True
+        assert lease.released is True
+        assert not lock_path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_q5_release_returns_true_when_successor_acquires_before_rmdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If `rmdir(<lock>)` hits ENOTEMPTY because a successor already acquired, release returns True."""
+    lock_path = tmp_path / "q5_successor.lock"
+    lease = acquire_mkdir_lock(lock_path, timeout=0.5)
+    real_rmdir = os.rmdir
+    successor_tok = ml._new_lock_token()
+
+    def rmdir_after_successor(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == lock_path and not any(lock_path.iterdir()):
+            _write_owner_record(
+                lock_path, _dead_owner_record(successor_tok, lock_name=lock_path.name)
+            )
+        real_rmdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rmdir", rmdir_after_successor)
+    assert lease.release() is True
+    assert lease.released is True
+    monkeypatch.setattr(os, "rmdir", real_rmdir)
+    assert _owner_file(lock_path, successor_tok).is_file()
+    assert release_mkdir_lock(lock_path, token=successor_tok) is True
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "fail_errno",
+    [
+        e
+        for e in (errno.ENOSPC, getattr(errno, "EDQUOT", None), errno.EACCES, errno.EPERM)
+        if e is not None
+    ],
+)
+def test_q6_full_filesystem_or_inaccessible_locktmp_falls_back_to_direct_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_errno: int
+) -> None:
+    """
+    Review Q6: When creating `.<name>.locktmp/` fails with ENOSPC/EDQUOT/EACCES/EPERM during
+    release (or dead-owner reclaim), release falls back to token-safe direct `os.unlink` + `rmdir`.
+    """
+    lock_path = tmp_path / f"q6_fallback_{fail_errno}.lock"
+    locktmp = _locktmp(lock_path)
+    real_mkdir = os.mkdir
+
+    def fail_locktmp_mkdir(path: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        if Path(path) == locktmp:
+            raise OSError(fail_errno, os.strerror(fail_errno), str(path))
+        real_mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(ml, "_WIN_RETRY_S", 0.03)
+
+    # 1. MkdirLock.release() succeeds via direct unlink fallback.
+    lease = acquire_mkdir_lock(lock_path, timeout=0.5)
+    monkeypatch.setattr("os.mkdir", fail_locktmp_mkdir)
+    assert lease.release() is True
+    assert lease.released is True
+    assert not lock_path.exists()
+    monkeypatch.setattr("os.mkdir", real_mkdir)
+
+    # 2. Operator release_mkdir_lock(token=...) succeeds via direct unlink fallback.
+    held = acquire_mkdir_lock(lock_path, timeout=0.5)
+    monkeypatch.setattr("os.mkdir", fail_locktmp_mkdir)
+    assert release_mkdir_lock(lock_path, token=held.token) is True
+    assert not lock_path.exists()
+    monkeypatch.setattr("os.mkdir", real_mkdir)
+
+    # 3. Dead-owner reclaim succeeds via direct unlink fallback.
+    dead_tok = ml._new_lock_token()
+    _write_owner_record(lock_path, _dead_owner_record(dead_tok, lock_name=lock_path.name))
+    insp = ml._inspect_lock_path(lock_path)
+    monkeypatch.setattr("os.mkdir", fail_locktmp_mkdir)
+    assert ml._reclaim_dead_lock(lock_path, insp, own_uid=insp.uid) == "reclaimed"
+    assert not lock_path.exists()
+    monkeypatch.setattr("os.mkdir", real_mkdir)
+
+    # 4. Q5 + Q6 combined: foreign entry + inaccessible .locktmp still retires owner & raises OSError.
+    lease2 = acquire_mkdir_lock(lock_path, timeout=0.5)
+    (lock_path / ".DS_Store").write_bytes(b"junk")
+    monkeypatch.setattr("os.mkdir", fail_locktmp_mkdir)
+    with pytest.raises(OSError, match=r"\.DS_Store"):
+        lease2.release()
+    assert lease2.released is True
+    assert not _owner_file(lock_path, lease2.token).exists()
+    monkeypatch.setattr("os.mkdir", real_mkdir)
+    (lock_path / ".DS_Store").unlink()
+    lock_path.rmdir()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_q6_rename_enospc_into_existing_locktmp_falls_back_and_body_exception_gets_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Review Q6: ENOSPC on retire rename into a pre-existing `.locktmp/` falls back to direct
+    unlink; if release still fails after a body exception, `__notes__` carries the token hint.
+    """
+    lock_path = tmp_path / "q6_rename_enospc.lock"
+    locktmp = _locktmp(lock_path)
+    real_rename = os.rename
+
+    # 1. Pre-existing .locktmp + ENOSPC on retire rename -> falls back to direct unlink!
+    lease = acquire_mkdir_lock(lock_path, timeout=0.5)
+    locktmp.mkdir(exist_ok=True)
+
+    def enospc_on_retire(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst).name.startswith("retire-"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("os.rename", enospc_on_retire)
+    assert lease.release() is True
+    assert not lock_path.exists()
+    assert not locktmp.exists()
+    monkeypatch.setattr("os.rename", real_rename)
+
+    # 2. Body exception + unrecoverable release failure -> body exception propagates with __notes__.
+    seen_token = [""]
+
+    def eio_on_retire(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst).name.startswith("retire-"):
+            raise OSError(errno.EIO, "I/O failure during release")
+        real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("os.rename", eio_on_retire)
+    with pytest.raises(ValueError, match="body failed") as exc_info:
+        with mkdir_lock(lock_path, timeout=0.5) as held:
+            seen_token[0] = held.token
+            raise ValueError("body failed")
+    monkeypatch.setattr("os.rename", real_rename)
+
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert len(notes) == 1
+    assert str(lock_path) in notes[0]
+    assert seen_token[0] in notes[0]
+    assert f"release_mkdir_lock({str(lock_path)!r}, token={seen_token[0]!r})" in notes[0]
+    assert release_mkdir_lock(lock_path, token=seen_token[0]) is True
     assert list(tmp_path.iterdir()) == []
