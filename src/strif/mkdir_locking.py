@@ -153,6 +153,14 @@ _WIN_RETRY_POLL_S = 0.01
 # Linux SMB mounts cache attributes for 1 s by default (`actimeo=1`), so a false
 # "not a directory" can last that long.
 _SMB_NOT_A_DIR_RECHECK_S = 2.0
+# On Linux SMB, killing a process while it opens a file can leave the file open on the server
+# until the share is unmounted, and an open record can refuse the rename that releases the
+# lock. Each process therefore reads a record only once, and a waiter does not read it at once.
+_SMB_READ_DELAY_S = 2.0
+_SMB_MAX_REMEMBERED_RECORDS = 256
+# Such a leaked handle blocks the rename that releases the lock until the server gives up on
+# it (35 s on Samba). The slowest release measured with such a handle took 43 s.
+_SMB_LEAKED_HANDLE_WAIT_S = 60.0
 _WIN_DELETE_PENDING_RETRIES = 5
 _INSPECT_TRANSITION_RETRIES = 4
 _MAX_OWNER_BYTES = 65_536
@@ -1786,7 +1794,7 @@ class MkdirLock:
 
 @dataclass(frozen=True)
 class _LockInspection:
-    kind: Literal["absent", "empty", "valid", "not_a_dir", "unexpected", "io_error"]
+    kind: Literal["absent", "empty", "valid", "unread", "not_a_dir", "unexpected", "io_error"]
     dev: int = 0
     ino: int = 0
     mtime: float = 0.0
@@ -2763,12 +2771,29 @@ def _prepare_stage_dir(
 # ---- Lock Path Inspection (Rule 2) ----
 
 
+# Records read on Linux SMB mounts, by lock path and token. A record never changes, and no
+# token is used twice, so listing `<lock>` is enough to see that the holder is still the same.
+_smb_records: dict[tuple[str, str], bytes] = {}
+
+
+def _remember_smb_record(lock_path: Path, token: str, raw: bytes) -> None:
+    if (str(lock_path), token) not in _smb_records and _is_linux_smb_filesystem(lock_path):
+        if len(_smb_records) >= _SMB_MAX_REMEMBERED_RECORDS:
+            _smb_records.clear()
+        _smb_records[str(lock_path), token] = raw
+
+
 def _inspect_lock_path(
-    lock_path: Path, *, raise_on_error: bool = False, target_token: str | None = None
+    lock_path: Path,
+    *,
+    raise_on_error: bool = False,
+    target_token: str | None = None,
+    defer_read: Callable[[str], bool] | None = None,
 ) -> _LockInspection:
     """
     Inspect `lock_path` into `"absent"`, `"not_a_dir"`, `"empty"`, `"valid"`, `"unexpected"`,
-    or `"io_error"`.
+    or `"io_error"`. Returns `"unread"` for a held lock if its record was not read before and
+    `defer_read(token)` returns `True`.
 
     Unified path-based implementation across POSIX, macOS, and Windows: refuses symlinks
     and reparse points via `os.lstat`, reads `owner-<token>.json` through `_read_regular_file`
@@ -2921,7 +2946,23 @@ def _inspect_lock_path(
         raw: bytes | None = None
         read_error: OSError | None = None
         bad_result: _LockInspection | None = None
+        remembered = _smb_records.get((str(lock_path), filename_token))
+        if remembered is not None:
+            raw = remembered
+        elif defer_read is not None and defer_read(filename_token):
+            return _LockInspection(
+                "unread",
+                dir_st.st_dev,
+                dir_st.st_ino,
+                dir_st.st_mtime,
+                owner_file=entry,
+                detail="record not read yet",
+                uid=dir_st.st_uid,
+                gid=dir_st.st_gid,
+            )
         for dp_attempt in range(_WIN_DELETE_PENDING_RETRIES):
+            if raw is not None:
+                break
             try:
                 read_status, read_bytes = _read_regular_file(rec_path, _MAX_OWNER_BYTES)
                 if read_status == "invalid":
@@ -3006,6 +3047,8 @@ def _inspect_lock_path(
                 continue
             return _bad(parse_detail)
         dir_st = live_after
+        if defer_read is not None or target_token is not None:
+            _remember_smb_record(lock_path, filename_token, raw)
         return _LockInspection(
             "valid",
             dir_st.st_dev,
@@ -3355,7 +3398,7 @@ def _retire_via_direct_unlink(
     effective_deadline: float,
 ) -> bool:
     """
-    Degraded full-filesystem / inaccessible-`.locktmp` / SMB-rename-contended release fallback:
+    Degraded full-filesystem / inaccessible-`.locktmp` release fallback:
     directly unlink our exact token-named `<lock>/owner-<token>.json`, then attempt
     `rmdir(<lock>)` and clean up empty `.<name>.locktmp/`.
     """
@@ -3567,17 +3610,15 @@ def _retire_lock(
                             if _verify_retire_receipt(locktmp, retire_name, token=token):
                                 break
                         if is_smb_eio:
+                            # Do not unlink the record in place here. If a handle to it leaked,
+                            # the delete stays pending inside `<lock>` and nobody can remove
+                            # that directory. The rename works once the server gives up on
+                            # the handle, so keep trying.
+                            if smb_rename_eio_retries == 0:
+                                effective_deadline = now_mono + _SMB_LEAKED_HANDLE_WAIT_S
+                                if retry_deadline is not None:
+                                    effective_deadline = min(effective_deadline, retry_deadline)
                             smb_rename_eio_retries += 1
-                            if smb_rename_eio_retries >= 3:
-                                # Linux CIFS/SMB3 (`nounix`, `closetimeo=1`) rejects cross-dir
-                                # `FileRenameInformation` with `EIO` whenever polling waiters hold
-                                # open read handles on `owner-<token>.json`; direct token-named
-                                # `unlink` sets `DELETE_ON_CLOSE` and breaks the wait loop safely.
-                                return _retire_via_direct_unlink(
-                                    path,
-                                    owner_name=owner_name,
-                                    effective_deadline=effective_deadline,
-                                )
                             _revalidate_parent_dir(path.parent)
                         elif is_smb_enotdir:
                             _revalidate_parent_dir(path.parent)
@@ -3595,19 +3636,10 @@ def _retire_lock(
                                 effective_deadline=effective_deadline,
                             )
                         if (remaining := effective_deadline - time.monotonic()) <= 0:
-                            if is_smb_eio:
-                                # A slow server can use up the time before the third try. A
-                                # release that gives up leaves the lock held, so allow the
-                                # fallback its own time, unless the caller set a deadline.
-                                if retry_deadline is None:
-                                    effective_deadline = time.monotonic() + _WIN_RETRY_S
-                                return _retire_via_direct_unlink(
-                                    path,
-                                    owner_name=owner_name,
-                                    effective_deadline=effective_deadline,
-                                )
                             raise
-                        time.sleep(min(_WIN_RETRY_POLL_S, remaining))
+                        # Back off to 0.25 s while a refusal on SMB lasts.
+                        pause = _WIN_RETRY_POLL_S * min(max(smb_rename_eio_retries, 1), 25)
+                        time.sleep(min(pause, remaining))
                         continue
                     if _is_locktmp_race_error(exc) or (
                         sys.platform == "win32" and isinstance(exc, FileExistsError)
@@ -3618,11 +3650,19 @@ def _retire_lock(
                         # Guard #1 & #4: check lost-reply receipt first, else re-inspect <lock>.
                         if _verify_retire_receipt(locktmp, retire_name, token=token):
                             break
+                        if vanish_retries == 0:
+                            # The listing may be stale. Open the record once to make sure.
+                            _smb_records.pop((str(path), token), None)
                         fresh = _inspect_lock_path(path, raise_on_error=True, target_token=token)
                         if _check_release_inspection(path, fresh, token=token):
                             vanish_retries += 1
                             _revalidate_parent_dir(path.parent)
-                            if vanish_retries >= _LOCKTMP_RACE_RETRIES:
+                            # On SMB, refused renames can extend the time limit. Missing-file
+                            # errors in between must not end the release before that.
+                            if (
+                                vanish_retries >= _LOCKTMP_RACE_RETRIES
+                                and time.monotonic() >= effective_deadline
+                            ):
                                 raise OSError(
                                     errno.ENOENT,
                                     f"lock administration directory {locktmp} vanished during "
@@ -3663,10 +3703,10 @@ def _retire_lock(
             _try_remove_empty_locktmp(path)
 
 
-def _release_checked(path: Path, *, token: str) -> bool:
+def _release_checked(path: Path, *, token: str, retry_deadline: float | None = None) -> bool:
     """`_retire_lock()` with the cross-user hint attached to POSIX `PermissionError`."""
     try:
-        return _retire_lock(path, token=token)
+        return _retire_lock(path, token=token, retry_deadline=retry_deadline)
     except PermissionError as exc:
         if sys.platform == "win32":
             raise
@@ -3786,6 +3826,9 @@ class _AcquireState:
     restage_retries: int = 0
     reclaim_denied_logged: bool = False
     reclaim_denied_token: str | None = None
+    on_linux_smb: bool | None = None
+    smb_holder: str | None = None
+    smb_holder_seen_mono: float = 0.0
 
 
 def _stage_for_acquire(state: _AcquireState) -> tuple[str, Path, os.stat_result] | None:
@@ -3863,9 +3906,12 @@ def _finish_acquisition(state: _AcquireState) -> MkdirLock:
 
 def _rollback_failed_acquire(state: _AcquireState, exc: BaseException) -> None:
     cleanup_error: OSError | None = None
+    # All attempts share one limit, so that a refused rename on SMB cannot delay the caller's
+    # exception by several times 60 s.
+    give_up_at = time.monotonic() + _SMB_LEAKED_HANDLE_WAIT_S
     for attempt in range(_RECONCILE_ATTEMPTS):
         try:
-            _release_checked(state.path, token=state.token)
+            _release_checked(state.path, token=state.token, retry_deadline=give_up_at)
             cleanup_error = None
             break
         except OSError as release_exc:
@@ -3880,6 +3926,25 @@ def _rollback_failed_acquire(state: _AcquireState, exc: BaseException) -> None:
         )
         log.warning("Could not undo a failed acquisition: %s (%s)", note, cleanup_error)
         exc.add_note(note)
+
+
+def _inspect_as_waiter(state: _AcquireState) -> _LockInspection:
+    """
+    Inspect `<lock>` during acquire. On Linux SMB mounts, do not read the record of a holder
+    first seen less than 2 s ago, unless the timeout is shorter or has passed.
+    """
+    if state.on_linux_smb is None:
+        state.on_linux_smb = _is_linux_smb_filesystem(state.path)
+
+    def defer_read(token: str) -> bool:
+        if token == state.token or state.timeout < _SMB_READ_DELAY_S:
+            return False
+        now = time.monotonic()
+        if token != state.smb_holder:
+            state.smb_holder, state.smb_holder_seen_mono = token, now
+        return now < min(state.smb_holder_seen_mono + _SMB_READ_DELAY_S, state.deadline)
+
+    return _inspect_lock_path(state.path, defer_read=defer_read if state.on_linux_smb else None)
 
 
 def _is_own_committed_inspection(state: _AcquireState, insp: _LockInspection) -> bool:
@@ -3903,7 +3968,7 @@ def _recheck_smb_not_a_dir(state: _AcquireState, insp: _LockInspection) -> _Lock
     ):
         time.sleep(min(5 * _WIN_RETRY_POLL_S, remaining))
         _revalidate_parent_dir(state.path.parent)
-        insp = _inspect_lock_path(state.path)
+        insp = _inspect_as_waiter(state)
     return insp
 
 
@@ -3947,7 +4012,7 @@ def _try_commit_stage(
             # directory-to-directory rename when the target dentry cache is stale or
             # a reused server inode briefly collides with an unlinked regular file.
             _revalidate_parent_dir(state.path.parent)
-            insp = _recheck_smb_not_a_dir(state, _inspect_lock_path(state.path))
+            insp = _recheck_smb_not_a_dir(state, _inspect_as_waiter(state))
             if _is_own_committed_inspection(state, insp):
                 state.rename_attempted = True
                 return "committed", insp
@@ -3964,7 +4029,7 @@ def _try_commit_stage(
             return "contended", None
         if isinstance(exc, PermissionError) and sys.platform == "win32":
             # Audit A: inspect immediately instead of trapping inside a deadline spin loop.
-            win_insp = _inspect_lock_path(state.path)
+            win_insp = _inspect_as_waiter(state)
             if _is_own_committed_inspection(state, win_insp):
                 return "committed", win_insp
             state.rename_attempted = False
@@ -3978,7 +4043,7 @@ def _try_commit_stage(
         if _is_transient_denial(exc) or is_smb_eio:
             if is_smb_eio:
                 _revalidate_parent_dir(state.path.parent)
-            insp = _inspect_lock_path(state.path)
+            insp = _inspect_as_waiter(state)
             if _is_own_committed_inspection(state, insp):
                 return "committed", insp
             state.rename_attempted = False
@@ -4012,7 +4077,7 @@ def _handle_contention(
     state.rename_enoent_retries = 0
     state.restage_retries = 0
     if insp is None:
-        insp = _inspect_lock_path(state.path)
+        insp = _inspect_as_waiter(state)
     insp = _recheck_smb_not_a_dir(state, insp)
 
     if _is_own_committed_inspection(state, insp):
@@ -4071,6 +4136,11 @@ def _handle_contention(
             f"release it while this process waits ({_CROSS_USER_HINT})",
             str(_locktmp_dir(state.path)),
         )
+
+    if insp.kind == "unread":
+        # `acquire_mkdir_lock()` does not time out on this result: past the deadline, the next
+        # inspection reads the record.
+        return "sleep", insp
 
     if insp.kind == "io_error":
         log.debug("Could not inspect lock path %s: %s", state.path, insp.detail)
@@ -4224,7 +4294,7 @@ def acquire_mkdir_lock(
                 return _finish_acquisition(state)
             if action == "retry_now":
                 continue
-            if time.monotonic() >= state.deadline:
+            if time.monotonic() >= state.deadline and insp.kind != "unread":
                 raise _build_timeout_error(state, insp) from None
             remaining = state.deadline - time.monotonic()
             if remaining > 0 and state.poll_interval > 0:

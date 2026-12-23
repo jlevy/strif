@@ -973,6 +973,8 @@ and dead-owner reclaim:
   `EPERM`), callers MAY fall back to direct token-named
   `unlink(<lock>/owner-<token>.json)` followed by `rmdir(<lock>)`. This fallback is
   equally token-safe and interoperable with all `v1.0` peers.
+  Callers SHOULD NOT use it for a refused rename (`EIO`) on Linux SMB mounts, where the
+  delete can stay pending and block `<lock>`.
 - **Foreign siblings left behind:** After retiring `owner-<token>.json`, if
   `rmdir(<lock>)` fails because foreign non-owner entries remain (and no
   `owner-<token>.json` for a successor is present), implementations MUST NOT blindly
@@ -1201,13 +1203,25 @@ pinned-directory-fd and path-based layers:
   - On Linux `cifs.ko` mounts (`SMB_SUPER_MAGIC`, `CIFS_SUPER_MAGIC`,
     `SMB2_SUPER_MAGIC`), transient `EIO` (`STATUS_SHARING_VIOLATION`) and `ENOTDIR`
     contended rename collisions are retried (a symlink fails at once, and a real regular
-    file after about 2 s or at the caller’s deadline); persistent cross-directory
-    retire-rename `EIO` (when polling waiters hold deferred-close SMB2 read handles
-    under `closetimeo=1`) falls back after 3 retries to token-safe direct `unlink`
-    (`DELETE_ON_CLOSE`) with lost-reply `EIO` reconciliation; mid-inspection synthetic
-    `st_ino` shifts (`noserverino` or `cifs_autodisable_serverino`) never trigger
+    file after about 2 s or at the caller’s deadline); release retries a refused
+    retire rename for up to 60 s, or until the acquire deadline when it reclaims a dead
+    holder’s lock, and does not unlink the record in place; mid-inspection
+    synthetic `st_ino` shifts (`noserverino` or `cifs_autodisable_serverino`) never trigger
     spurious `LockLostError`; and ephemeral Linux CIFS `.__smb*` silly-rename
     placeholders are ignored during inspection and release cleanup.
+  - The Linux SMB client can leak a server handle when a process is killed while it opens
+    a file: `smb2_handle_cancelled_mid()` looks up the tree ID in the reply header, which
+    an asynchronous reply does not carry, so it never sends the close.
+    The handle stays open until the share is unmounted.
+    An in-place `unlink` of a record with such a handle stays pending inside `<lock>` and
+    blocks the lock for good, while a rename succeeds once the server gives up on the
+    handle (35 s on Samba).
+    An open record can also refuse that rename (`EIO`).
+    On these mounts, each process therefore remembers a valid record after reading it, and a
+    waiter with a timeout of 2 s or more does not read the record of a holder that it first
+    saw less than 2 s ago, unless its deadline has passed.
+    Recovering a lock whose holder just died can take 2 s longer as a result.
+    With `timeout=0`, recovery tries the rename only once, so a refusal ends the attempt.
 
 ## Verification Boundary
 
@@ -1241,11 +1255,11 @@ pinned-directory-fd and path-based layers:
     cycle).
   - **Default-option SMB 3.0** across two independent client sessions (`nosharesock`,
     `vers=3.0`, `cache=strict`, `actimeo=1`, `closetimeo=1`): overlap oracle (`160/160`
-    holds, `0` overlaps), `SIGKILL` stress (`110+` holds, `45+` kills, `0` overlaps, ~12
-    ms recovery), and invariants (~10.4 ms uncontended cycle).
+    holds, `0` overlaps), `SIGKILL` stress (`110+` holds, `45+` kills, `0`
+    overlaps), and invariants (~10.4 ms uncontended cycle).
   - **SMB 3.0 with `noserverino`** (synthetic client-side inode numbers): overlap oracle
     (`100/100` holds, `0` overlaps), `SIGKILL` stress (`220+` holds, `30+` kills, `0`
-    overlaps, ~12 ms recovery), and invariants (~10.0 ms uncontended cycle).
+    overlaps), and invariants (~10.0 ms uncontended cycle).
 - **Manual btrfs and xfs pass (2026-12-23, kernel 6.18; not CI):** On loop mounts of
   each, the lock pytest suite passed (260 passed, 6 skipped) and `verify_network_fs.py`
   found `0` overlaps (btrfs 316 holds, 31 kills; xfs 343 holds, 31 kills).

@@ -9511,8 +9511,8 @@ def test_linux_smb_transient_eio_retried_only_on_smb_mounts(
     assert eio_hits == [2]
     assert not lock_path.exists()
 
-    # Persistent EIO on SMB cross-directory retire rename (e.g., waiters holding open SMB2
-    # read handles under `closetimeo=1`) falls back cleanly to token-safe direct unlink.
+    # Persistent EIO (a handle that the server never gives up): release raises and can be
+    # retried. It must not unlink the record in place, which could block `<lock>` for good.
     persistent_lock = tmp_path / "smb_persistent_eio.lock"
     persistent_lease = acquire_mkdir_lock(persistent_lock, timeout=0.5)
     persistent_hits = [0]
@@ -9530,8 +9530,15 @@ def test_linux_smb_transient_eio_retried_only_on_smb_mounts(
         real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     monkeypatch.setattr("os.rename", fail_retire_eio_always)
+    with monkeypatch.context() as m:
+        m.setattr(ml, "_SMB_LEAKED_HANDLE_WAIT_S", 0.1)
+        with pytest.raises(OSError) as persistent_exc:
+            persistent_lease.release()
+    assert persistent_exc.value.errno == errno.EIO
+    assert persistent_hits[0] > 1
+    assert (persistent_lock / f"owner-{persistent_lease.token}.json").exists()
+    monkeypatch.setattr("os.rename", real_rename)
     assert persistent_lease.release() is True
-    assert persistent_hits == [3]
     assert not persistent_lock.exists()
     assert not _locktmp(persistent_lock).exists()
 
@@ -9667,13 +9674,13 @@ def test_smb_synthetic_inode_change_silly_rename_and_enotdir_resilience(
     with pytest.raises(NotADirectoryError):
         acquire_mkdir_lock(reg_file, timeout=1.0)
 
-    # 4. Linux SMB lost-reply EIO on direct unlink (server deleted file then client got EIO)
+    # 4. Linux SMB lost-reply EIO on the full-disk direct unlink (server deleted file, then EIO)
     # must reconcile as released (True), not spurious LockLostError (False).
     lock_unlink_eio = tmp_path / "smb_unlink_eio.lock"
     real_unlink = os.unlink
     unlink_eio_hits = [0]
 
-    def fail_rename_eio(
+    def fail_rename_enospc(
         src: os.PathLike[str] | str,
         dst: os.PathLike[str] | str,
         *,
@@ -9681,7 +9688,7 @@ def test_smb_synthetic_inode_change_silly_rename_and_enotdir_resilience(
         dst_dir_fd: int | None = None,
     ) -> None:
         if Path(src).parent == lock_unlink_eio and Path(dst).name.startswith("retire-"):
-            raise OSError(errno.EIO, "Input/output error")
+            raise OSError(errno.ENOSPC, "No space left on device")
         real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     def unlink_succeeds_then_raises_eio(
@@ -9694,7 +9701,7 @@ def test_smb_synthetic_inode_change_silly_rename_and_enotdir_resilience(
         real_unlink(p, dir_fd=dir_fd)
 
     with mkdir_lock(lock_unlink_eio, timeout=1.0):
-        monkeypatch.setattr("os.rename", fail_rename_eio)
+        monkeypatch.setattr("os.rename", fail_rename_enospc)
         monkeypatch.setattr("os.unlink", unlink_succeeds_then_raises_eio)
     assert unlink_eio_hits == [1]
     assert not lock_unlink_eio.exists()
@@ -9903,40 +9910,236 @@ def test_linux_smb_acquire_waits_out_a_cached_non_directory(
     assert time.monotonic() - began < 1.5, "the recheck ignored the timeout"
 
 
-def test_linux_smb_release_uses_the_direct_unlink_when_renames_are_slow(
+def test_linux_smb_release_outlasts_a_leaked_handle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    On a slow SMB server, one refused rename can use up the release's time. The release must
-    still try the direct unlink: giving up leaves the lock held until this process exits.
+    A handle leaked by a killed waiter blocks the release rename until the server gives up on
+    it. Release must wait longer than its usual limit, and never unlink the record in place.
     """
-    lock_path = tmp_path / "slow_smb.lock"
+    lock_path = tmp_path / "leaked.lock"
     handle = acquire_mkdir_lock(lock_path, timeout=5.0)
     owner_path = lock_path / f"owner-{handle.token}.json"
-    real_rename = os.rename
-    real_unlink = os.unlink
-    refused = {"rename": 0, "unlink": 0}
+    real_rename, real_unlink = os.rename, os.unlink
+    freed_at = time.monotonic() + 0.4
+    refused = [0]
 
-    def slow_refused_rename(src: Any, dst: Any, **kwargs: Any) -> None:
-        if Path(src) == owner_path:
-            refused["rename"] += 1
-            time.sleep(0.06)
+    def refused_until_freed(src: Any, dst: Any, **kwargs: Any) -> None:
+        if Path(src) == owner_path and time.monotonic() < freed_at:
+            refused[0] += 1
             raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
         real_rename(src, dst, **kwargs)
 
-    def unlink_refused_once(target: Any, **kwargs: Any) -> None:
-        if Path(target) == owner_path and refused["unlink"] == 0:
-            refused["unlink"] += 1
-            raise OSError(errno.EIO, "Input/output error", str(target))
+    def no_unlink_in_place(target: Any, **kwargs: Any) -> None:
+        assert Path(target) != owner_path
         real_unlink(target, **kwargs)
 
     monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
     monkeypatch.setattr(ml, "_WIN_RETRY_S", 0.05)
-    monkeypatch.setattr("os.rename", slow_refused_rename)
-    monkeypatch.setattr("os.unlink", unlink_refused_once)
+    monkeypatch.setattr("os.rename", refused_until_freed)
+    monkeypatch.setattr("os.unlink", no_unlink_in_place)
     assert handle.release() is True
-    assert refused == {"rename": 1, "unlink": 1}
+    assert refused[0] > 1
     assert not lock_path.exists()
+
+
+@pytest.mark.parametrize(("on_smb", "expected_reads"), [(True, 1), (False, None)])
+def test_linux_smb_waiter_reads_each_record_once_after_a_delay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_smb: bool, expected_reads: int | None
+) -> None:
+    """Each open of a record by a waiter can leak a server handle if the waiter is killed."""
+    lock_path = tmp_path / "busy.lock"
+    real_read = ml._read_regular_file
+    read_times: list[float] = []
+
+    def record_read(path: Path, max_bytes: int = ml._MAX_OWNER_BYTES) -> Any:
+        if path.parent == lock_path:
+            read_times.append(time.monotonic())
+        return real_read(path, max_bytes)
+
+    def is_smb(_path: Path) -> bool:
+        return on_smb
+
+    with mkdir_lock(lock_path) as held:
+        monkeypatch.setattr(ml, "_is_linux_smb_filesystem", is_smb)
+        monkeypatch.setattr(ml, "_SMB_READ_DELAY_S", 0.2)
+        monkeypatch.setattr(ml, "_read_regular_file", record_read)
+        began = time.monotonic()
+        with pytest.raises(LockTimeoutError) as exc_info:
+            acquire_mkdir_lock(lock_path, timeout=0.5, poll_interval=0.02)
+        # The error still names the holder.
+        assert exc_info.value.holder_token == held.token
+        if expected_reads is None:
+            assert len(read_times) > 5
+        else:
+            assert len(read_times) == expected_reads
+            assert read_times[0] - began >= 0.2
+
+
+def _leave_dead_lock(lock_path: Path) -> None:
+    code = f"import os, strif; strif.acquire_mkdir_lock({str(lock_path)!r}); os._exit(0)"
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def _count_record_reads(monkeypatch: pytest.MonkeyPatch, lock_path: Path) -> list[str]:
+    """Record the names of the files that are opened for reading inside `lock_path`."""
+    real_read = ml._read_regular_file
+    names: list[str] = []
+
+    def record_read(path: Path, max_bytes: int = ml._MAX_OWNER_BYTES) -> Any:
+        if path.parent == lock_path:
+            names.append(path.name)
+        return real_read(path, max_bytes)
+
+    monkeypatch.setattr(ml, "_read_regular_file", record_read)
+    return names
+
+
+@pytest.mark.parametrize("timeout", [0.0, 0.2])
+def test_linux_smb_short_timeout_recovers_a_dead_lock_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: float
+) -> None:
+    """The read delay must not apply to short timeouts, or they could not recover a lock."""
+    lock_path = tmp_path / "dead.lock"
+    _leave_dead_lock(lock_path)
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
+    monkeypatch.setattr(ml, "_SMB_READ_DELAY_S", 30.0)
+    began = time.monotonic()
+    with mkdir_lock(lock_path, timeout=timeout):
+        assert time.monotonic() - began < 5.0
+
+
+def test_linux_smb_read_delay_ends_at_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A holder first seen just before the deadline is still read, without a longer wait."""
+    lock_path = tmp_path / "late.lock"
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
+    monkeypatch.setattr(ml, "_SMB_READ_DELAY_S", 0.9)
+    first = acquire_mkdir_lock(lock_path)
+    (tmp_path / "other").mkdir()
+    second = acquire_mkdir_lock(tmp_path / "other" / lock_path.name)
+    first_name, second_name = (f"owner-{handle.token}.json" for handle in (first, second))
+
+    def swap_holder() -> None:
+        # Swap the records without leaving the lock free in between.
+        time.sleep(0.6)
+        os.rename(second.lock_path / second_name, lock_path / second_name)
+        os.rename(lock_path / first_name, tmp_path / first_name)
+
+    thread = threading.Thread(target=swap_holder)
+    thread.start()
+    began = time.monotonic()
+    with pytest.raises(LockTimeoutError) as exc_info:
+        acquire_mkdir_lock(lock_path, timeout=1.0, poll_interval=0.05)
+    elapsed = time.monotonic() - began
+    thread.join()
+    assert exc_info.value.holder_token == second.token
+    assert elapsed < 1.4
+
+
+@pytest.mark.parametrize("record_is_gone", [False, True])
+def test_linux_smb_release_survives_missing_file_errors_between_refusals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_is_gone: bool
+) -> None:
+    """
+    Missing-file errors must not end a release early while the lock is still held. If the
+    record is really gone and only the listing is stale, release reports the loss at once.
+    """
+    lock_path = tmp_path / "vanish.lock"
+    handle = acquire_mkdir_lock(lock_path)
+    owner_path = lock_path / f"owner-{handle.token}.json"
+    real_rename, real_listdir, real_unlink = os.rename, os.listdir, os.unlink
+    tries = [0]
+
+    def failing_rename(src: Any, dst: Any, **kwargs: Any) -> None:
+        if Path(src) == owner_path:
+            tries[0] += 1
+            if record_is_gone and owner_path.exists():
+                real_unlink(owner_path)
+            if tries[0] == 1 and not record_is_gone:
+                raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+            if tries[0] < 10:
+                raise FileNotFoundError(errno.ENOENT, "No such file", str(src), None, str(dst))
+        real_rename(src, dst, **kwargs)
+
+    def stale_listdir(target: str | os.PathLike[str] = ".") -> list[str]:
+        names = real_listdir(target)
+        if record_is_gone and Path(target) == lock_path and not names:
+            return [owner_path.name]
+        return names
+
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
+    monkeypatch.setattr(ml, "_LOCKTMP_RACE_RETRIES", 3)
+    monkeypatch.setattr("os.rename", failing_rename)
+    monkeypatch.setattr("os.listdir", stale_listdir)
+    assert handle.release() is not record_is_gone
+    # A real loss is noticed long before the ten tries that a held lock survives.
+    assert tries[0] < 5 if record_is_gone else tries[0] == 10
+
+
+def test_linux_smb_repeated_try_locks_read_the_record_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A try-lock loop must not keep the record open, which would refuse the release rename."""
+    lock_path = tmp_path / "polled.lock"
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
+    with mkdir_lock(lock_path) as held:
+        reads = _count_record_reads(monkeypatch, lock_path)
+        for _ in range(5):
+            with pytest.raises(LockTimeoutError) as exc_info:
+                acquire_mkdir_lock(lock_path, timeout=0)
+            assert exc_info.value.holder_token == held.token
+        assert len(reads) == 1
+
+
+def test_linux_smb_refused_reclaim_does_not_reopen_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Several waiters that reclaim one dead lock must not refuse each other's renames."""
+    lock_path = tmp_path / "refused.lock"
+    _leave_dead_lock(lock_path)
+    reads = _count_record_reads(monkeypatch, lock_path)
+    real_rename = os.rename
+    refused = [0]
+
+    def refuse_five_times(src: Any, dst: Any, **kwargs: Any) -> None:
+        if Path(src).parent == lock_path and refused[0] < 5:
+            refused[0] += 1
+            raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+        real_rename(src, dst, **kwargs)
+
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
+    monkeypatch.setattr("os.rename", refuse_five_times)
+    handle = acquire_mkdir_lock(lock_path, timeout=1.9)
+    assert refused == [5]
+    assert len(reads) == 1
+    assert handle.release() is True
+
+
+def test_linux_smb_failed_acquire_shares_one_limit_for_its_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interrupt right after the lock was taken must not wait for the limit three times."""
+    lock_path = tmp_path / "interrupted.lock"
+    real_rename = os.rename
+
+    def refuse_retire(src: Any, dst: Any, **kwargs: Any) -> None:
+        if Path(src).parent == lock_path:
+            raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+        real_rename(src, dst, **kwargs)
+
+    def interrupted(*_args: Any, **_kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
+    monkeypatch.setattr(ml, "_SMB_LEAKED_HANDLE_WAIT_S", 0.5)
+    monkeypatch.setattr("os.rename", refuse_retire)
+    monkeypatch.setattr(ml, "_maybe_prune_expired_sidecars", interrupted)
+    began = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        acquire_mkdir_lock(lock_path)
+    assert 0.4 < time.monotonic() - began < 1.0
 
 
 def test_linux_smb_release_rechecks_transient_non_directory_lstat(
