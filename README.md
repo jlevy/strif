@@ -1,12 +1,13 @@
 # strif
 
-Strif is a zero-dependency library of 49 string, file, and concurrency utilities for
-modern Python (3.11+)—compact core string and atomic-file helpers alongside a hardened
-cross-platform `mkdir_lock` module.
+Strif is a focused, zero-dependency library of 49 string, file, and concurrency
+utilities for modern Python (3.11+)—core string, hashing, and atomic-file helpers (~2.7k
+LOC) alongside a hardened cross-platform `mkdir_lock` module (~4.4k LOC).
 
-It is simply a few functions and tricks that have repeatedly shown value in various
-projects. The goal is not to give a comprehensive suite of utilities but simply to
-complement the standard libraries and fill in a few gaps.
+It is a minimal set of battle-tested primitives for things that are easy to get subtly
+wrong—atomic file writes, safe temp files, portable file locking, sortable IDs, and
+stable hashing—designed to complement the standard library and spare both humans and
+coding agents costly reinvention and confusion.
 
 > [!TIP]
 >
@@ -24,13 +25,14 @@ complement the standard libraries and fill in a few gaps.
 ## Why Use strif (Especially with Coding Agents)
 
 Strif is a simple way to get better Python out of coding agents.
-It’s small enough that once you tell an agent to use it, it adopts it consistently—so
-you can enforce good habits like atomic file writes, sortable timestamped IDs, and
-stable hashing instead of hoping the agent reinvents them correctly each time.
-A prompt as simple as this is usually enough:
+Its surface area is focused and self-contained enough that once you tell an agent to use
+it, it adopts it consistently—enforcing good habits like atomic file writes, portable
+file locking, sortable timestamped IDs, and stable hashing instead of letting the agent
+waste hours reinventing subtle filesystem code or stumbling into common concurrency
+traps. A prompt as simple as this is usually enough:
 
 > Run `uv add strif` and review its docs, then always use it for atomic file writes,
-> timestamps and IDs, and similar best practices from now on.
+> file locking, timestamps and IDs, and similar best practices from now on.
 
 The whole library (all zero-dependency):
 
@@ -73,8 +75,10 @@ The whole library (all zero-dependency):
   See `abbrev_str()`, `abbrev_list()`, `single_line()`, `is_quotable()`,
   `quote_if_needed()`, `is_truthy()`.
 
-That’s all! The core helpers are short and self-contained, and `mkdir_locking` is
-documented in full in its docstrings and the
+That’s all!
+The core helpers (~2.7k LOC across 5 files) are short and self-contained, and
+`mkdir_locking.py` (~4.4k LOC, single stdlib-only file) is documented in full in its
+docstrings and the
 [lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md).
 
 ## Installation
@@ -469,7 +473,7 @@ locking:
 | Auto-recovers after local `SIGKILL` / crash | ✅ | ✅ (kernel) | ⚠️ (local only) | ❌ (manual) | ✅ |
 | ABA-safe reclaim and zero unlocked clutter | ✅ | ❌ (stays) | ⚠️ (local only) | ⚠️ (`.filelock/`) | ❌ (DB files) |
 | Hot local throughput (~10k+ ops/sec) | ❌ (~1–3 ms) | ✅ (~0.03 ms) | ⚠️ (~0.5–2 ms) | ❌ (30+ syscalls) | ✅ |
-| Source size (LOC) | ~4.4k (1 file; `strif` ~7.1k) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | Stdlib C engine |
+| Source size (LOC) | ~4.4k (`mkdir_locking.py`; core `strif` ~2.7k) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | Stdlib C engine |
 | Runtime dependencies | 0 | 0 | 0 | 0 | 0 (stdlib) |
 | Maturity | New (Dec 2026; `strif` 11+ yrs) | ~13 yrs (since 2014) | ~11 yrs base; v4 reclaim ~2 mos | ~5 mos (since Jul 2026) | 16+ yrs (WAL since 2010) |
 | Project link | [jlevy/strif](https://github.com/jlevy/strif) | [tox-dev/filelock](https://github.com/tox-dev/filelock) | [tox-dev/filelock](https://github.com/tox-dev/filelock) | [tox-dev/filelock](https://github.com/tox-dev/filelock) | [sqlite.org/wal](https://www.sqlite.org/wal.html) |
@@ -696,10 +700,11 @@ See the full migration details and pre-`3.2.0` cache-key compatibility helper in
 
 ## FAQ
 
-### Why bother, if it’s so small?
+### Why use strif instead of writing helpers inline?
 
-Because it saves time, saves you stupid bugs and clumsy repetition, and has zero (yes
-zero) dependencies.
+Because it has zero dependencies, eliminates subtle bugs and repetitive boilerplate, and
+saves both humans and coding agents hours of costly confusion around atomic file
+operations, cross-platform file locking, and hashing.
 
 ### Are there other libraries that offer these utilities?
 
@@ -707,8 +712,9 @@ A few yes.
 Some support has improved in Python 3; for example `textwrap.shorten()` can be
 used instead of `abbrev_str()` (that said, strif also offers `abbrev_list()`).
 
-[boltons](https://github.com/mahmoud/boltons) is a much larger library of general
-utilities. strif is intended to be much smaller.
+[boltons](https://github.com/mahmoud/boltons) is a much larger, broad-scope library of
+general utilities. strif stays focused on a minimal set of high-leverage string, file,
+and concurrency primitives.
 The [atomicwrites](https://github.com/untitaker/python-atomicwrites) library is similar
 to `atomic_output_file()` but is no longer maintained.
 For some others like the base36 tools I haven’t seen equivalents elsewhere.
@@ -724,14 +730,15 @@ shared mounts via token-named retirement (`owner-<token>.json` moved to a unique
 per-attempt receipt), (2) a complete owner record at birth published in one atomic
 directory rename with no empty-file window, and (3) tighter machine-identity scoping
 (keyed machine-ID hash [HMAC] plus local-filesystem and earlier-boot timestamp guards,
-with no age-based breaking)—all in one auditable ~4.4k-line stdlib-only module (~7.1k
-LOC across 6 files for all of `strif`) versus `filelock` 4.7.0’s ~16.1k LOC across 69
+with no age-based breaking)—all in one auditable ~4.4k-line stdlib-only module (with
+core `strif` at ~2.7k LOC across 5 files) versus `filelock` 4.7.0’s ~16.1k LOC across 69
 files. See the
 [lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md)
 for the full comparison and protocol design.
 
-If you don’t want the dependency on strif, also feel free to just copy the bit you want!
-They’re short.
+If you don’t want the dependency on strif for the core helpers, also feel free to just
+copy the bit you want!
+They’re short and self-contained.
 
 ### Is it mature?
 
