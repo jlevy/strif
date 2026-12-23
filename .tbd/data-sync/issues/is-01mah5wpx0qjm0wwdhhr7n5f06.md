@@ -5,7 +5,7 @@ title: Claude Code Cloud (Linux + network drive) verification pass for strif.mkd
 kind: epic
 status: open
 priority: 1
-version: 11
+version: 12
 labels:
   - claude-cloud
   - linux
@@ -19,7 +19,7 @@ child_order_hints:
   - is-01ma7y2vy6btb0tkkckm622j6q
   - is-01mah5wrh5a825wreenzpbd6nv
 created_at: 2026-12-23T10:07:02.559Z
-updated_at: 2026-12-23T12:56:55.171Z
+updated_at: 2026-12-23T12:59:48.228Z
 ---
 End-to-end Linux and live network-drive test pass designed to be executed by a Claude Code Cloud session on Linux (with a real network drive attached) once the standalone PR feat/mkdir-lock-v1 (strif-v12k) is open, then handed back to the coordinating Antigravity session before tagging strif v4.0.0 (strif-2ydv).
 
@@ -44,13 +44,13 @@ Include:
 ## Notes
 
 Ready for Claude Code Cloud (Linux + real network drive) verification pass!
-Target PR: https://github.com/jlevy/strif/pull/24 (branch feat/mkdir-lock-v1, single clean commit 06f24ee7dc1c82614bea1a0ae59e6c32ffb6c4df).
+Target PR: https://github.com/jlevy/strif/pull/24 (branch feat/mkdir-lock-v1, single clean commit b3656e313a8741b30324dcc888bc177f818e4ddb).
 
 ALREADY VERIFIED GREEN IN CI (13/13 checks green):
 - 11/11 local OS CI (Linux Python 3.11-3.15 + real unshare namespaces, macOS 3.11/3.14, Windows 3.11/3.14, lint/typecheck, build smoke).
-- Live loopback default-option NFSv4.2 (2 nosharecache mounts: 160/160 oracle, 358 holds / 46 SIGKILLs, 0 overlaps, 215/215 lock pytest).
-- Live loopback default-option NFSv3 (2 nosharecache mounts: 160/160 oracle, 469 holds / 48 SIGKILLs, 0 overlaps).
-- Live loopback default-option SMB 3.0 (2 nosharesock mounts + noserverino: 260/260 oracle, 335 holds / 83 SIGKILLs, 0 overlaps).
+- Live loopback default-option NFSv4.2 (2 nosharecache mounts + 215/215 lock pytest).
+- Live loopback default-option NFSv3 (2 nosharecache mounts).
+- Live loopback default-option SMB 3.0 (2 nosharesock mounts + noserverino).
 
 WHAT REMAINS FOR CLAUDE CODE CLOUD TO CONFIRM DONE BEFORE v4.0.0:
 1. Run devtools/verify_network_fs.py --expect-non-local <cloud-network-drive-dir> --processes 6 --holds 40 --sigkill-seconds 10 --json-out cloud-netfs.json (plus --self-test-broken-lock) on the REAL attached cloud network drive, recording exact findmnt/stat -f FSTYPE and mount options.
