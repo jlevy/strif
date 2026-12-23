@@ -4,6 +4,7 @@
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root PS1= PYTHONDONTWRITEBYTECODE=1
 mount -t proc proc /proc
 mount -t sysfs sys /sys
+mkdir -p /dev/shm && mount -t tmpfs tmpfs /dev/shm
 for d in /run /tmp /mnt /var/lib/nfs; do mount -t tmpfs tmpfs "$d"; done
 for word in $(cat /proc/cmdline); do case $word in lab_*=*) export "${word?}" ;; esac; done
 

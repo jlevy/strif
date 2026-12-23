@@ -52,6 +52,7 @@ devtools/netfs/loopback.sh smb
 ```
 
 Each command sets up its server and mounts, tests them, and cleans up.
+Set `KILL_ROUNDS` to repeat the NFSv4.2 kill test more often, for rare failures.
 To keep the mounts for manual work, run the steps separately: `up`, `test`, `down`.
 
 ## Test Separate Hosts With Virtual Machines
@@ -109,6 +110,9 @@ The drives are mounted at `/mnt/nfs4`, `/mnt/nfs3`, and `/mnt/9p`.
   release gate until fixed.
 - **`contention-9p`** can fail with a spurious `FileNotFoundError` (`strif-zc3f`). No
   two holders overlapped.
+- **`loopback.sh nfs`** fails occasionally on NFSv4.2: after workers are killed,
+  acquiring a free lock times out (`strif-67ga`). No two holders overlapped.
+  The output shows the slow calls and what each mount sees; add it to the bead.
 - **`snapshot-clone`** is not part of `all`. VMs restored from one snapshot look like
   the same machine in the same boot, so one can reclaim the other’s live lock
   (`strif-s8au`). The lock reference requires unique machine IDs or `reclaim_dead=False`

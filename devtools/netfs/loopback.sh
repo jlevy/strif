@@ -4,6 +4,7 @@
 #   devtools/netfs/loopback.sh nfs          # set up, test, and tear down
 #   devtools/netfs/loopback.sh smb
 #   devtools/netfs/loopback.sh nfs up       # or one step: up, test, down
+#   KILL_ROUNDS=50 devtools/netfs/loopback.sh nfs    # more NFSv4.2 kill rounds (default 6)
 #
 # Each filesystem is mounted twice with separate client caches. Both mounts are on one
 # host; use multihost_lab.py for tests that need separate hosts.
@@ -48,6 +49,11 @@ nfs_test() {
         mkdir -p "$base/nfs${v}a/$run-v$v"
         harness --expect-non-local --processes 4 --holds 40 --sigkill-seconds 6 \
             "$base/nfs${v}a/$run-v$v" "$base/nfs${v}b/$run-v$v"
+    done
+    # NFSv4.2 recovery can stall rarely (strif-67ga), so repeat the kill test.
+    for _ in $(seq "${KILL_ROUNDS:-6}"); do
+        harness --expect-non-local --holds 1 --sigkill-seconds 6 \
+            "$base/nfs4a/$run-v4" "$base/nfs4b/$run-v4"
     done
     uv run --locked pytest tests/test_mkdir_locking.py --basetemp="$base/nfs4a/$run-pytest" \
         -k "not real_namespace and not different_boot_id and not earlier_boot" -rs
