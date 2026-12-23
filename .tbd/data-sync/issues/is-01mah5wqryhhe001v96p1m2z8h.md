@@ -3,9 +3,10 @@ type: is
 id: is-01mah5wqryhhe001v96p1m2z8h
 title: "Linux local verification: full suite, real PID/user namespaces, Review Q probes, and SIGKILL witness harness"
 kind: task
-status: open
+status: in_progress
 priority: 1
-version: 3
+version: 4
+delegate: claude-code@vm
 labels:
   - claude-cloud
   - linux
@@ -13,8 +14,11 @@ dependencies:
   - type: blocks
     target: is-01mah5wrh5a825wreenzpbd6nv
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
+hold: null
+hold_until: null
 created_at: 2026-12-23T10:07:03.453Z
-updated_at: 2026-12-23T12:53:22.702Z
+updated_at: 2026-12-23T12:58:15.536Z
+started_at: 2026-12-23T12:58:15.536Z
 ---
 Run the complete strif.mkdir_lock verification pass on Linux local filesystems (ext4, tmpfs, and overlayfs if available) on branch feat/mkdir-lock-v1:
 
