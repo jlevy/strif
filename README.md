@@ -4,10 +4,11 @@ Strif is a focused, zero-dependency library of 49 string, file, and concurrency
 utilities for modern Python (3.11+)—core string, hashing, and atomic-file helpers (~2.7k
 LOC) alongside a hardened cross-platform `mkdir_lock` module (~4.4k LOC).
 
-It is a minimal set of battle-tested primitives for things that are easy to get subtly
-wrong—atomic file writes, safe temp files, portable file locking, sortable IDs, and
-stable hashing—designed to complement the standard library and spare both humans and
-coding agents costly reinvention and confusion.
+It provides a minimal set of primitives for filesystem and concurrency work that is easy
+to get subtly wrong—atomic file writes, safe temp files, portable file locking, sortable
+IDs, and stable hashing—saving the extensive development, debugging, and testing cycles
+that otherwise recur across projects as non-atomicity, locking, and edge-case bugs keep
+cropping up.
 
 > [!TIP]
 >
@@ -24,12 +25,14 @@ coding agents costly reinvention and confusion.
 
 ## Why Use strif (Especially with Coding Agents)
 
-Strif is a simple way to get better Python out of coding agents.
+Strif is a simple way to get better Python out of coding agents and break the recurring
+cycle of agents re-implementing, debugging, and re-testing the same subtle filesystem
+and concurrency helpers across projects.
 Its surface area is focused and self-contained enough that once you tell an agent to use
-it, it adopts it consistently—enforcing good habits like atomic file writes, portable
-file locking, sortable timestamped IDs, and stable hashing instead of letting the agent
-waste hours reinventing subtle filesystem code or stumbling into common concurrency
-traps. A prompt as simple as this is usually enough:
+it, it adopts it consistently—reaching straight for atomic file writes, portable file
+locking, sortable timestamped IDs, and stable hashing instead of introducing
+non-atomicity or locking bugs that resurface again and again.
+A prompt as simple as this is usually enough:
 
 > Run `uv add strif` and review its docs, then always use it for atomic file writes,
 > file locking, timestamps and IDs, and similar best practices from now on.
@@ -702,9 +705,9 @@ See the full migration details and pre-`3.2.0` cache-key compatibility helper in
 
 ### Why use strif instead of writing helpers inline?
 
-Because it has zero dependencies, eliminates subtle bugs and repetitive boilerplate, and
-saves both humans and coding agents hours of costly confusion around atomic file
-operations, cross-platform file locking, and hashing.
+Because it has zero dependencies and saves the repeated cycles of development,
+debugging, and testing that recur across projects—especially with coding agents—as
+non-atomicity, locking, temp-file, and hashing bugs keep cropping up.
 
 ### Are there other libraries that offer these utilities?
 
