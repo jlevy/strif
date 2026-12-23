@@ -1282,6 +1282,19 @@ pinned-directory-fd and path-based layers:
   - **SMB 3.0 with `noserverino`** (synthetic client-side inode numbers): overlap oracle
     (`100/100` holds, `0` overlaps), `SIGKILL` stress (`220+` holds, `30+` kills, `0`
     overlaps), and invariants (~10.0 ms uncontended cycle).
+- **Local disk formats (`verify-network-fs.yml`, `devtools/netfs/loopback.sh disks`):**
+  btrfs, xfs, vfat, exfat, tmpfs, and overlayfs on Linux each pass the overlap oracle
+  and the `SIGKILL` stress with `0` overlaps.
+  The lock pytest suite also passes on all but vfat and exfat, which lack the symlinks,
+  modes, and FIFOs it needs.
+  vfat, exfat, and overlayfs are not on the verified-local list, so a lock whose holder
+  died in an earlier boot needs an operator release there.
+- **Separate machines (`devtools/netfs/multihost_lab.py`, 2026-12-23, Linux 7.0 virtual
+  machines; not yet run on a CI runner):** An NFS server and two clients.
+  All scenarios passed: contention with process deaths on NFSv4.2, NFSv4.1, NFSv3, and
+  9p; live and dead remote holders; client power loss; server restart; network
+  partition; and cold-booted clones on NFSv4.2 and 9p. Clones restored from one memory
+  snapshot still need unique machine IDs, as described above.
 - **Manual btrfs and xfs pass (2026-12-23, kernel 6.18; not CI):** On loop mounts of
   each, the lock pytest suite passed (260 passed, 6 skipped) and `verify_network_fs.py`
   found `0` overlaps (btrfs 316 holds, 31 kills; xfs 343 holds, 31 kills).
