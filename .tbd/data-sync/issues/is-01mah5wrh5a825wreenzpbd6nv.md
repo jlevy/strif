@@ -5,14 +5,14 @@ title: Update Verification Boundary docs from Claude Code Cloud Linux + network-
 kind: task
 status: open
 priority: 1
-version: 2
+version: 3
 labels:
   - claude-cloud
   - docs
 dependencies: []
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 created_at: 2026-12-23T10:07:04.228Z
-updated_at: 2026-12-23T12:53:22.979Z
+updated_at: 2026-12-23T13:07:53.258Z
 ---
 After local Linux verification (strif-8kcp) and live network-drive verification (strif-3gkl) finish:
 
@@ -27,3 +27,7 @@ Target PR #24 @ 1e8705e. README.md and docs/mkdir-lock-reference.md already docu
 1. If any new defect was found, file bug beads and/or fix on feat/mkdir-lock-v1.
 2. Add the observed real cloud network-drive FSTYPE, mount options, and pass counts to Verification Boundary in docs/mkdir-lock-reference.md (and README.md if appropriate), keeping flowmark --check --auto and devtools/lint.py --check clean.
 3. Post the structured handoff report on PR #24 and epic strif-cwfo, close completed beads, and run tbd sync so Antigravity can merge PR #24 and cut strif v4.0.0rc1 / v4.0.0.
+
+---
+
+2026-12-23: Partial. 89dee6e adds the manual Linux/FUSE results to the Verification Boundary and states that no cloud drive was available. Remaining: real cloud-drive FSTYPE, mount options and counts once strif-3gkl runs.

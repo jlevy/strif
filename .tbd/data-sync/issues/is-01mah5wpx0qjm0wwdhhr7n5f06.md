@@ -5,7 +5,7 @@ title: Claude Code Cloud (Linux + network drive) verification pass for strif.mkd
 kind: epic
 status: open
 priority: 1
-version: 14
+version: 15
 labels:
   - claude-cloud
   - linux
@@ -21,7 +21,7 @@ child_order_hints:
   - is-01mahg6t1v9r5nee4yztzpjqad
   - is-01mahg6teh7sd6hay8v4008y2d
 created_at: 2026-12-23T10:07:02.559Z
-updated_at: 2026-12-23T13:07:19.633Z
+updated_at: 2026-12-23T13:07:51.302Z
 ---
 End-to-end Linux and live network-drive test pass designed to be executed by a Claude Code Cloud session on Linux (with a real network drive attached) once the standalone PR feat/mkdir-lock-v1 (strif-v12k) is open, then handed back to the coordinating Antigravity session before tagging strif v4.0.0 (strif-2ydv).
 
@@ -59,3 +59,76 @@ WHAT REMAINS FOR CLAUDE CODE CLOUD TO CONFIRM DONE BEFORE v4.0.0:
 2. Run pytest tests/test_mkdir_locking.py --basetemp=<cloud-network-drive-dir>/pytest-tmp -v on the real cloud network drive (triaging any local-only assumptions like Q3 earlier-boot reclaim).
 3. Run strif-8kcp local Linux checks: strace -c syscall counts + uncontended fsync=True vs fsync=False latency on both local FS and cloud network drive, plus loopback ext4 power-cut check if root/loopback is available.
 4. Post structured results on PR #24 and close/update child beads (strif-8kcp, strif-3gkl, strif-i9v1), updating Verification Boundary in docs/mkdir-lock-reference.md and README.md ONLY if a new real-network-drive quirk or new mount type (e.g. EFS/Filestore/9p/virtiofs/FUSE) is observed, then run tbd sync.
+
+---
+
+## Linux verification pass: local checks pass, cloud network drive not tested
+
+**The real cloud network-drive run (`strif-3gkl`) did not happen.** This cloud container has no network drive mounted. Every writable path is on `/dev/vda` (a virtio disk formatted as ext4) or tmpfs, and the kernel has no NFS or CIFS client. If that disk is network-backed by the host, the lock code still sees plain ext4. `strif-3gkl` and `strif-i9v1` stay open, so `v4.0.0` is still blocked.
+
+### Environment
+
+- `Linux vm 6.18.44-fc-v5705 x86_64`, Python 3.13.18, uv 0.13.10, 4 vCPUs, root
+- ext4: `/dev/vda`, `rw,relatime,discard,nobarrier,...`, statfs `0xef53`
+- tmpfs: `/dev/shm`, statfs `0x1021994`
+- overlayfs: lower and upper on that ext4, statfs `0x794c7630`
+
+Measurements below ran at `06f24ee`. The only later source change (`b3656e3`) is gated to SMB mounts; the pytest suites were rerun on top of it.
+
+### Results
+
+| Check | Result |
+| --- | --- |
+| Full pytest on ext4, at `89dee6e` content | 439 passed, 7 skipped, 0 failed; namespace tests required and run |
+| Lock pytest on overlayfs / bindfs, same content | 245 passed, 7 skipped on each |
+| Lock pytest on tmpfs, at `06f24ee` | 245 passed, 6 skipped |
+| `SIGKILL` witness, 8 processes × 1 thread, 25 s each on ext4 / tmpfs / overlayfs | 13,703 holds, 694 kills, 0 violations, recovery 4.3–8.8 ms |
+| `SIGKILL` witness, 4 processes × 4 threads, same filesystems | 12,698 holds, 680 kills, 0 violations, recovery 16.1–21.7 ms |
+| `verify_network_fs.py` on ext4 (6 processes, 40 holds, 10 s) | 240/240 oracle; 807 holds, 78 kills, 0 overlaps |
+| Broken-lock negative probe on ext4 | Detected, 67 overlaps |
+
+Each witness run used both a non-blocking kernel `flock` and a `CLOCK_MONOTONIC` interval oracle. No acquire timed out or errored.
+
+The 4 × 4 runs miss the 10 ms recovery target in `strif-8kcp`. They ended with about 800 leftover `stage-*` directories, at most one per killed thread; these are pruned after 300 s.
+
+**Power cut** (loopback ext4, `EXT4_IOC_SHUTDOWN` with no journal flush, then remount; 40 locks per case):
+
+| | Cut immediately | Cut after 2.5 s |
+| --- | --- | --- |
+| `fsync=True` | 39 intact, 1 lock absent | 40 intact |
+| `fsync=False` | 40 locks absent | **40 zero-byte owner records** |
+
+**Uncontended cycle** (median of 400, two rounds; syscalls from `strace -c`):
+
+| | `fsync=True` | `fsync=False` | Syscalls per cycle, true / false |
+| --- | --- | --- | --- |
+| ext4 | 2.7–3.1 ms | 1.2–1.7 ms | 54 / 50 |
+| tmpfs | 0.24–0.27 ms | 0.33–0.41 ms | 50 / 46 |
+| overlayfs | 2.3–3.3 ms | 1.3–1.5 ms | 54 / 50 |
+
+A contention poll costs roughly 29 syscalls.
+
+**Live Q probes:** Q1, Q3, Q5, Q6 (tmpfs inode exhaustion), Q7 and Q12 behaved as specified. For Q13, inspection under `EMFILE` reports `io_error` and the lock is not reclaimed, but `acquire` raises `OSError(EMFILE)` rather than a timeout with `holder_state="unknown"`, because it cannot create its own stage file.
+
+### FUSE mounts (extra; not a substitute for the cloud drive)
+
+`verify_network_fs.py --expect-non-local --processes 6 --holds 40 --sigkill-seconds 10`:
+
+| | Oracle | `SIGKILL` stress | Cycle, fsync true / false |
+| --- | --- | --- | --- |
+| bindfs, one mount | 240/240, 0 overlaps | 483 holds, 79 kills, 0 overlaps | 9.9 / 2.0 ms |
+| sshfs, two mounts over a local SFTP pipe | 240/240, 0 overlaps | 669 holds, 79 kills, 0 overlaps | 12.4 / 10.5 ms |
+
+The lock pytest suite had 9 failures on sshfs (`strif-2000`), so sshfs should not be listed as verified.
+
+### Defects
+
+1. **SMB acquire raised `NotADirectoryError` under contention.** The SMB job failed this way on `06f24ee` ([run 51337610822](https://github.com/jlevy/strif/actions/runs/51337610822)), so that commit was not 13/13 green. `b3656e3` already fixes it; `89dee6e` adds a regression test.
+2. **SMB `release()` has the same gap (`strif-13by`, open).** The `b3656e3` recheck covers acquire only. With one stale reading simulated, `release()` raises and the lock stays held. Not seen on a live mount.
+3. **The live earlier-boot reclaim test failed on overlayfs and bindfs.** Reclaim correctly fails closed there; `89dee6e` skips the test off verified local filesystems.
+
+`89dee6e` also adds these results to the Verification Boundary in `docs/mkdir-lock-reference.md`. `README.md` is unchanged.
+
+### Still needed
+
+Run the `strif-3gkl` commands on a Linux machine with the real drive mounted, then record its `FSTYPE`, mount options and counts under `strif-i9v1`.

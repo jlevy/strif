@@ -3,9 +3,9 @@ type: is
 id: is-01mah5wqryhhe001v96p1m2z8h
 title: "Linux local verification: full suite, real PID/user namespaces, Review Q probes, and SIGKILL witness harness"
 kind: task
-status: in_progress
+status: closed
 priority: 1
-version: 4
+version: 6
 delegate: claude-code@vm
 labels:
   - claude-cloud
@@ -17,8 +17,12 @@ parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 hold: null
 hold_until: null
 created_at: 2026-12-23T10:07:03.453Z
-updated_at: 2026-12-23T12:58:15.536Z
+updated_at: 2026-12-23T13:07:53.584Z
 started_at: 2026-12-23T12:58:15.536Z
+closed_at: 2026-12-23T13:07:53.583Z
+close_reason: "Local Linux verification complete; report on PR #24 and in strif-cwfo notes"
+resolution: null
+duplicate_of: null
 ---
 Run the complete strif.mkdir_lock verification pass on Linux local filesystems (ext4, tmpfs, and overlayfs if available) on branch feat/mkdir-lock-v1:
 
@@ -47,3 +51,7 @@ Target PR #24 @ 1e8705e (feat/mkdir-lock-v1). Regular Linux CI (Python 3.11-3.15
 2. strace -c syscall counts + uncontended fsync=True vs fsync=False latencies.
 3. Loopback ext4 power-cut simulation (if root/loopback available) confirming fsync=True default avoids 0-byte owner records.
 4. Confirm Q1 (Linux create_time-only btime shift -> unknown) and Q3 (_is_verified_local_filesystem True on ext4/tmpfs, False on overlayfs/FUSE/network).
+
+---
+
+2026-12-23: Done at 06f24ee, suites rerun at 89dee6e. 26,401 holds / 1,374 SIGKILLs, 0 violations on ext4, tmpfs, overlayfs. Exceptions: 4x4 recovery took 16-22 ms (target 10 ms), and acquire under EMFILE raises OSError rather than reporting holder_state=unknown. Full report in strif-cwfo notes and on PR #24.

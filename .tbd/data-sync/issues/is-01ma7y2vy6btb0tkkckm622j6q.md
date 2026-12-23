@@ -5,7 +5,7 @@ title: "Live network drive verification: pytest, SIGKILL overlap oracle, Q3/Q5/Q
 kind: task
 status: open
 priority: 1
-version: 8
+version: 9
 labels:
   - mkdir-lock-followup
   - claude-cloud
@@ -18,7 +18,7 @@ dependencies:
     target: is-01mah5wrh5a825wreenzpbd6nv
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 created_at: 2026-12-19T19:57:25.830Z
-updated_at: 2026-12-23T12:53:22.420Z
+updated_at: 2026-12-23T13:07:52.619Z
 ---
 Execute live network-filesystem verification of strif.mkdir_lock (branch feat/mkdir-lock-v1) on the attached Linux network drive AND (where kernel/daemon support permits) loopback NFSv3, NFSv4.2, and Samba/CIFS mounts:
 
@@ -49,3 +49,7 @@ Loopback NFSv4.2, NFSv3, and SMB 3.0 (including noserverino) are NOW ALREADY VER
 2. Run UV_CONFIG_FILE="$PWD/uv.toml" uv run --locked python devtools/verify_network_fs.py --self-test-broken-lock <net-dir> AND --expect-non-local --processes 6 --holds 40 --sigkill-seconds 10 --json-out cloud-netfs.json <net-dir>.
 3. Run UV_CONFIG_FILE="$PWD/uv.toml" uv run --locked pytest tests/test_mkdir_locking.py --basetemp=<net-dir>/pytest-tmp -v (skipping local-only tests only if confirmed local-FS-only, e.g. Q3 earlier-boot reclaim).
 4. Check Q3 (_is_verified_local_filesystem == False), Q5 foreign siblings, Q6 ENOSPC/fallback, and latency/strace on the real network drive. File concrete bug beads for any new defect.
+
+---
+
+2026-12-23: NOT RUN. The Claude Code Cloud container had no network drive mounted: only virtio ext4 (/dev/vda) and tmpfs, and the kernel lacks NFS/CIFS clients. Needs a Linux host with the real drive mounted. Loopback FUSE results are in strif-cwfo notes and do not satisfy this bead.
