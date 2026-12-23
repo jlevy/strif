@@ -56,7 +56,7 @@ nfs_test() {
         harness --expect-non-local --processes 4 --holds 40 --sigkill-seconds 6 \
             "$base/nfs${v}a/$run-v$v" "$base/nfs${v}b/$run-v$v"
     done
-    # NFSv4.2 recovery can stall rarely (strif-67ga), so repeat the kill test.
+    # Races with NFSv4 directory delegations are rare, so repeat the kill test.
     for _ in $(seq "${KILL_ROUNDS:-6}"); do
         harness --expect-non-local --holds 1 --sigkill-seconds 6 \
             "$base/nfs4a/$run-v4" "$base/nfs4b/$run-v4"

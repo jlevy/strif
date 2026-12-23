@@ -83,6 +83,7 @@ meaningful.
 | `client-power-loss` | `c2` loses power while holding, then reboots | Both hosts time out with `unknown`; release by token works |
 | `server-restart` | The NFS server restarts during a hold | The holder keeps the lock and releases it |
 | `network-partition` | The holder is offline for longer than the NFSv4 lease | The holder keeps the lock and releases it |
+| `stale-directory` | A second mount on the same host replaces a directory the first has cached | Acquire and release both recover |
 | `cloned-host-nfs4`, `cloned-host-9p` | A machine with the same hostname and machine ID boots during a hold | The clone times out |
 | `snapshot-clone` | Two VMs restored from one memory snapshot, with the same boot ID | **Fails today**; see below |
 
@@ -103,13 +104,8 @@ sudo python3 devtools/netfs/multihost_lab.py down
 
 The drives are mounted at `/mnt/nfs4`, `/mnt/nfs3`, and `/mnt/9p`.
 
-### Known Failures
+### Known Failure
 
-- **`loopback.sh nfs`** often fails on Linux 7.0, which has NFSv4 directory delegations.
-  After workers are killed, one of the two mounts keeps a stale `.locktmp` entry and
-  cannot acquire a free lock (`strif-67ga`). No two holders overlapped.
-  It passes with `DIR_DELEGATIONS=N`, which turns the kernel feature off.
-  Tests between separate hosts have not shown it.
 - **`snapshot-clone`** is not part of `all`. VMs restored from one snapshot look like
   the same machine in the same boot, so one can reclaim the other’s live lock
   (`strif-s8au`). The lock reference requires unique machine IDs or `reclaim_dead=False`

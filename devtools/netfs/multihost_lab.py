@@ -388,6 +388,40 @@ def network_partition(lab: Lab) -> None:
     check("c2 acquires after release", got["result"] == "acquired", got)
 
 
+def stale_directory(lab: Lab) -> None:
+    """Another mount on the same host replaces a directory this mount has cached."""
+    second = "/mnt/nfs4b"
+    lab.sh(
+        "c1",
+        f"mkdir -p {second}; mountpoint -q {second} || "
+        f"mount -t nfs -o vers=4.2,nosharecache server:/ {second}",
+    )
+
+    def replace_locktmp(name: str) -> None:
+        cached, other = f"{NFS4}/{name}/.x.locktmp", f"{second}/{name}/.x.locktmp"
+        lab.sh(
+            "c1",
+            f"mkdir -p {cached}; "
+            f"for i in 1 2 3 4 5 6; do ls -la {NFS4}/{name} {cached}; stat {cached}; sleep 0.1; "
+            f"done > /dev/null; rmdir {other}; mkdir -p {other}/stage-other",
+        )
+
+    name = f"stale-{uuid.uuid4().hex[:8]}"
+    replace_locktmp(name)
+    got = lab.attempt("c1", f"{NFS4}/{name}/x")
+    check("acquire recovers", got["result"] == "acquired", got)
+
+    name = f"stale-{uuid.uuid4().hex[:8]}"
+    lock = f"{NFS4}/{name}/x"
+    lab.sh("c1", f"mkdir {NFS4}/{name}")
+    lab.hold("c1", lock, 15)
+    replace_locktmp(name)
+    check("holder is still running", lab.holding("c1", lock), "yes")
+    lab.wait_released("c1", lock)
+    got = lab.attempt("c2", lock)
+    check("release succeeds", got["result"] == "acquired", got)
+
+
 def _cloned_host(lab: Lab, mount: str) -> None:
     lock = lock_name(mount, "clone")
     lab.power_off("c2")
@@ -542,6 +576,7 @@ SCENARIOS: dict[str, Callable[[Lab], None]] = {
     "client-power-loss": client_power_loss,
     "server-restart": server_restart,
     "network-partition": network_partition,
+    "stale-directory": stale_directory,
     "cloned-host-nfs4": cloned_host_nfs4,
     "cloned-host-9p": cloned_host_9p,
 }
