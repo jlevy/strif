@@ -5,12 +5,14 @@ title: "dir_lock: run the lock test suite on loopback NFSv3, NFSv4.2, and SMB mo
 kind: task
 status: open
 priority: 2
-version: 3
+version: 4
 labels:
   - mkdir-lock-followup
-dependencies: []
+dependencies:
+  - type: blocks
+    target: is-01m9y0k6q9aw1fnjs177msgyan
 created_at: 2026-12-19T19:57:25.830Z
-updated_at: 2026-12-22T15:51:48.461Z
+updated_at: 2026-12-23T09:17:23.253Z
 ---
 Follow-up to PR #17 Review K finding K5 (option 1). The README, docstrings, and reference doc now say the lock is designed for NFS and SMB and has not been run against live mounts. Run tests/test_dir_lock.py (counter oracles, stress, reclaim) with --basetemp on loopback mounts: nfs-kernel-server with vers=3 and vers=4.2, and Samba via mount -t cifs. In particular confirm whether a Windows-semantics SMB server reports a contended directory rename as EACCES (MS-FSA FileRenameInformation, Linux cifs_rename2); the code now classifies POSIX EACCES/EPERM from the commit rename by inspecting lock_path. Update the Verification Boundary in docs/mkdir-lock-reference.md and README with what was run.
 
