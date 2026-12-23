@@ -48,7 +48,7 @@ WITNESS = "10.9.0.1:7777"
 CLIENTS = ("c1", "c2")
 IPS = {"server": 1, "c1": 2, "c2": 3}
 MACHINE_IDS = {"server": "1" * 32, "c1": "a" * 32, "c2": "2" * 32}
-NFS4, NFS3, NINE = "/mnt/nfs4", "/mnt/nfs3", "/mnt/9p"
+NFS4, NFS41, NFS3, NINE = "/mnt/nfs4", "/mnt/nfs41", "/mnt/nfs3", "/mnt/9p"
 SERVER_SETUP = """
 set -e
 modprobe nfsd; mkdir -p /run/export; mount -t tmpfs tmpfs /run/export; chmod 1777 /run/export
@@ -302,6 +302,15 @@ def broken_lock(lab: Lab) -> None:
 def contention_nfs4(lab: Lab) -> None:
     """Both hosts contend on NFSv4.2 while workers are killed at random."""
     contend(lab, NFS4, "nfs4")
+
+
+def contention_nfs41(lab: Lab) -> None:
+    """The same on NFSv4.1, which AWS EFS, Azure Files, and GCP Filestore offer."""
+    mount = f"mountpoint -q {NFS41} || mount -t nfs -o vers=4.1 server:/ {NFS41}"
+    for host in ("c1", "c2"):
+        options = lab.sh(host, f"mkdir -p {NFS41}; {mount}; findmnt -n -o OPTIONS {NFS41}")
+        check(f"{host} uses NFSv4.1", "vers=4.1" in options, options.strip())
+    contend(lab, NFS41, "nfs4")
 
 
 def contention_nfs3(lab: Lab) -> None:
@@ -569,6 +578,7 @@ def snapshot_clone(lab: Lab) -> None:
 SCENARIOS: dict[str, Callable[[Lab], None]] = {
     "broken-lock": broken_lock,
     "contention-nfs4": contention_nfs4,
+    "contention-nfs41": contention_nfs41,
     "contention-nfs3": contention_nfs3,
     "contention-9p": contention_9p,
     "live-remote-holder": live_remote_holder,

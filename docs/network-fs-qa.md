@@ -78,7 +78,7 @@ meaningful.
 | Scenario | What happens | Expected |
 | --- | --- | --- |
 | `broken-lock` | Workers run with no lock at all | The witness reports violations |
-| `contention-nfs4`, `contention-nfs3`, `contention-9p` | Both hosts contend while workers are killed, some during a hold | No violations, no errors |
+| `contention-nfs4`, `contention-nfs41`, `contention-nfs3`, `contention-9p` | Both hosts contend while workers are killed, some during a hold | No violations, no errors |
 | `live-remote-holder` | `c2` tries while `c1` holds | `c2` waits, then acquires after release |
 | `dead-remote-holder` | `c1`’s holder is killed | `c2` times out with `unknown`; `c1` reclaims |
 | `client-power-loss` | `c2` loses power while holding, then reboots | Both hosts time out with `unknown`; release by token works |

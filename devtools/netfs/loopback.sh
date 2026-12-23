@@ -29,8 +29,17 @@ smb=$base/smb-server
 harness() { uv run --locked python devtools/verify_network_fs.py "$@"; }
 separate_caches() { test "$(stat -c %d "$1")" != "$(stat -c %d "$2")"; }
 
+nfs_mount_pair() {
+    local vers=$1 name=$2 m
+    sudo mount -t nfs -o "vers=$vers" "127.0.0.1:$base/nfs-export" "$base/${name}a"
+    sudo mount -t nfs -o "vers=$vers,nosharecache" "127.0.0.1:$base/nfs-export" "$base/${name}b"
+    separate_caches "$base/${name}a" "$base/${name}b"
+    # The client may silently use another version than the one requested.
+    for m in a b; do findmnt -n -o OPTIONS "$base/$name$m" | grep -qw "vers=$vers"; done
+}
+
 nfs_up() {
-    sudo mkdir -p "$base/nfs-export" "$base"/{nfs4a,nfs4b,nfs3a,nfs3b} /etc/exports.d
+    sudo mkdir -p "$base/nfs-export" "$base"/{nfs4a,nfs4b,nfs41a,nfs41b,nfs3a,nfs3b} /etc/exports.d
     sudo chmod 1777 "$base/nfs-export"
     echo "$base/nfs-export 127.0.0.1(rw,sync,no_subtree_check,no_root_squash,insecure)" |
         sudo tee "$exports" >/dev/null
@@ -41,23 +50,21 @@ nfs_up() {
         echo "$DIR_DELEGATIONS" | sudo tee /sys/module/nfsv4/parameters/directory_delegations
     fi
     # Default caching (not noac). nosharecache gives the second mount its own client cache.
-    for v in 4.2 3; do
-        sudo mount -t nfs -o "vers=$v" "127.0.0.1:$base/nfs-export" "$base/nfs${v%%.*}a"
-        sudo mount -t nfs -o "vers=$v,nosharecache" "127.0.0.1:$base/nfs-export" "$base/nfs${v%%.*}b"
-        separate_caches "$base/nfs${v%%.*}a" "$base/nfs${v%%.*}b"
-    done
+    nfs_mount_pair 4.2 nfs4
+    nfs_mount_pair 4.1 nfs41 # What AWS EFS, Azure Files, and GCP Filestore offer.
+    nfs_mount_pair 3 nfs3
     mount | grep "$base/nfs"
 }
 
 nfs_test() {
     local run=run-$$
     harness --self-test-broken-lock "$base/nfs4a/$run" "$base/nfs4b/$run"
-    for v in 4 3; do
+    for v in 4 41 3; do
         mkdir -p "$base/nfs${v}a/$run-v$v"
         harness --expect-non-local --processes 4 --holds 40 --sigkill-seconds 6 \
             "$base/nfs${v}a/$run-v$v" "$base/nfs${v}b/$run-v$v"
     done
-    for v in 4 3; do
+    for v in 4 41 3; do
         uv run --locked python devtools/netfs/stale_cache_fuzz.py \
             --seconds "${FUZZ_SECONDS:-60}" "$base/nfs${v}a/$run-v$v" "$base/nfs${v}b/$run-v$v"
     done
@@ -127,7 +134,7 @@ unmount() {
 }
 
 nfs_down() {
-    unmount nfs4a nfs4b nfs3a nfs3b
+    unmount nfs4a nfs4b nfs41a nfs41b nfs3a nfs3b
     if [ -e "$exports" ]; then
         sudo rm "$exports"
         sudo exportfs -ra
