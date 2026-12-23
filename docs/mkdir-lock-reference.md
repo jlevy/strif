@@ -44,10 +44,12 @@ Relative to the closest prior art (`filelock.SoftFileLock` 4.7.0, `flufl.lock` 1
 three concrete advantages:
 
 1. **ABA-safe reclaim on shared mounts:** Retirement and dead-owner reclaim cannot fall
-   into an **ABA race** (where a delayed actor mistakes a successor’s newly created lock
-   at the same path for the old one and deletes it)—working on any filesystem with
-   atomic `rename` and `rmdir`, including SMB and NFS where Linux and macOS atomic swap
-   (`RENAME_EXCHANGE`) is unavailable.
+   into an **ABA race** (the standard concurrency **A → B → A** problem, where `<lock>`
+   starts occupied [**A**], is removed [**B**], and is re-acquired at the same path
+   [**A** again] by a successor while a delayed actor is paused, tricking it into
+   deleting the new live lock)—working on any filesystem with atomic `rename` and
+   `rmdir`, including SMB and NFS where Linux and macOS atomic swap (`RENAME_EXCHANGE`)
+   is unavailable.
 2. **An owner record complete from the first atomic instant:** Publishing a
    pre-populated directory eliminates the empty-marker creation window.
 3. **Tighter same-machine identity scoping:** Liveness combines host name, keyed
@@ -237,7 +239,7 @@ Here is how `strif.mkdir_lock` compares with the major alternatives:
 | Hot local throughput (~10k+ ops/sec) | ❌ (~1–3 ms) | ✅ (~0.03 ms) | ⚠️ (~0.5–2 ms) | ❌ (30+ syscalls) | ❌ | ❌ | ⚠️ | ✅ |
 | Async, reentrant, or sticky-`/tmp` multi-user | ❌ | ✅ | ✅ | ⚠️ (async/sticky) | ❌ | ⚠️ (async) | ❌ | ❌ |
 | Safe on object-store FUSE (`gcsfuse`/`s3fs`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Source size (LOC) | ~4.0k (1 file; `strif` ~6.7k) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | ~0.7k (2 files) | ~0.5k (4 files) | ~1.4k C (internal) | Stdlib C engine |
+| Source size (LOC) | ~4.4k (1 file; `strif` ~7.1k) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | ~0.7k (2 files) | ~0.5k (4 files) | ~1.4k C (internal) | Stdlib C engine |
 | Runtime dependencies | 0 | 0 | 0 | 0 | 2 (`psutil`, `atpublic`) | 3 (npm) | Internal to Git | 0 (stdlib) |
 | Design | Staged `rename` of `<lock>/owner-<token>.json`; release moves only the token file out before `rmdir`. | Kernel advisory lock (`flock` / `LockFileEx`) on a dedicated regular file. | `O_CREAT \| O_EXCL` marker file with local `RENAME_EXCHANGE` dead-PID takeover. | Multi-file `os.link` Lamport doorway (Windows `FileRenameInfo`) under `.filelock/claims/`. | `link(2)` claim file with client-clock `utime` TTL lease expiry. | Empty `mkdir` directory refreshed by a periodic `utimes` mtime heartbeat. | `O_CREAT \| O_EXCL` `<target>.lock` committed atomically via `rename`. | Local ACID database using `fcntl` byte-range locks and WAL shared memory. |
 | Maturity | New (Dec 2026; `strif` 11+ yrs) | ~13 yrs (since 2014) | ~11 yrs base; v4 reclaim ~2 mos | ~5 mos (since Jul 2026) | 16+ yrs (since 2010) | ~12 yrs (inactive since 2021) | 20+ yrs (since 2006) | 16+ yrs (WAL since 2010) |
@@ -305,10 +307,9 @@ live-verified in CI via `.github/workflows/verify-network-fs.yml` — see
   checks only hostname and PID namespace.)
 - **“Source size (LOC) and Runtime dependencies”** measures shipping implementation code
   (excluding test suites).
-  `strif.mkdir_lock` is a single self-contained, zero-dependency module (~3.8k LOC
-  inside `strif`’s 6-file, ~6.5k-LOC package)—roughly a quarter the codebase of
-  `filelock` 4.7.0 (~16.1k LOC across 69 files, which bundles its kernel, soft, strict,
-  lease, read-write, and async backends into one distribution) and free of native
+  `strif.mkdir_lock` is a single self-contained, zero-dependency module (~4.4k LOC
+  inside `strif`’s 6-file, ~7.1k-LOC package)—just over a quarter of `filelock` 4.7.0’s
+  ~16.1k LOC across 69 files (and under half for all of `strif`), while avoiding native
   C-extension dependencies like `flufl.lock`’s `psutil`.
 - **“Maturity”** is verified from repository and release history as of December 2026:
   `strif.mkdir_lock` itself is brand new (`v4.0`, Dec 2026, inside `strif`, which dates
@@ -362,11 +363,13 @@ from overwriting a held lock.
 ### 2. Why Moving `<lock>/owner-<token>.json` Beats Directory-Rename Release
 
 No OS provides atomic `rename_if_inode_equals` or `rmdir_if_inode_equals`. Protocols
-that release or reclaim by renaming `<lock>` itself suffer from the **ABA race**: Actor
-1 inspects holder `A` and pauses (GC, laptop sleep, stale NFS `acdirmin`/`acdirmax`
-directory-entry [dentry] cache, or Windows path alias); Actor 2 releases `A` and
-successor `B` acquires `<lock>`; Actor 1 resumes and renames `B`’s live `<lock>` out of
-the way, admitting a second holder.
+that release or reclaim by renaming `<lock>` itself suffer from the standard concurrency
+**ABA race** (so named for the state sequence **A → B → A** at one shared location):
+Actor 1 inspects dead holder 1 at `<lock>` (state **A**) and pauses (GC, laptop sleep,
+stale NFS `acdirmin`/`acdirmax` directory-entry [dentry] cache, or Windows path alias);
+Actor 2 removes `<lock>` (state **B**); successor 2 acquires a fresh live lock at the
+same `<lock>` pathname (which looks like state **A** again); Actor 1 resumes and renames
+successor 2’s live `<lock>` out of the way, admitting a second holder.
 Blocking that race under directory-rename release requires deterministic tombstone
 directories, hazard-pointer guard files, guard-owner liveness checks, and 300-second
 post-release clutter.

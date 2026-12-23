@@ -465,14 +465,16 @@ locking:
 | Auto-recovers after local `SIGKILL` / crash | ✅ | ✅ (kernel) | ⚠️ (local only) | ❌ (manual) | ✅ |
 | ABA-safe reclaim and zero unlocked clutter | ✅ | ❌ (stays) | ⚠️ (local only) | ⚠️ (`.filelock/`) | ❌ (DB files) |
 | Hot local throughput (~10k+ ops/sec) | ❌ (~1–3 ms) | ✅ (~0.03 ms) | ⚠️ (~0.5–2 ms) | ❌ (30+ syscalls) | ✅ |
-| Source size (LOC) | ~4.0k (1 file; `strif` ~6.7k) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | Stdlib C engine |
+| Source size (LOC) | ~4.4k (1 file; `strif` ~7.1k) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | ~16.1k (69-file pkg) | Stdlib C engine |
 | Runtime dependencies | 0 | 0 | 0 | 0 | 0 (stdlib) |
 | Maturity | New (Dec 2026; `strif` 11+ yrs) | ~13 yrs (since 2014) | ~11 yrs base; v4 reclaim ~2 mos | ~5 mos (since Jul 2026) | 16+ yrs (WAL since 2010) |
 | Project link | [jlevy/strif](https://github.com/jlevy/strif) | [tox-dev/filelock](https://github.com/tox-dev/filelock) | [tox-dev/filelock](https://github.com/tox-dev/filelock) | [tox-dev/filelock](https://github.com/tox-dev/filelock) | [sqlite.org/wal](https://www.sqlite.org/wal.html) |
 
-*(**ABA-safe** means a delayed releaser or reclaimer cannot mistake a successor’s newly
-acquired lock at the same path for the old one and delete it; `noac` disables NFS
-attribute caching; **TTL** is time-to-live expiry.)*
+*(**ABA-safe** refers to the standard concurrency **ABA problem**, where a lock path
+moves from occupied [**A**] to removed [**B**] to re-acquired by a new holder
+[**A** again] while a delayed releaser or reclaimer is paused, tricking it into deleting
+the successor’s live lock; `noac` disables NFS attribute caching; **TTL** is
+time-to-live expiry.)*
 
 - **No lock needed:** Use `strif.atomic_output_file()` or `strif.atomic_write_text()`
   for single-owner or idempotent single-file updates.
@@ -718,7 +720,7 @@ shared mounts via token-named retirement (`owner-<token>.json` moved to a unique
 per-attempt receipt), (2) a complete owner record at birth published in one atomic
 directory rename with no empty-file window, and (3) tighter machine-identity scoping
 (keyed machine-ID hash [HMAC] plus local-filesystem and earlier-boot timestamp guards,
-with no age-based breaking)—all in one auditable ~4.0k-line stdlib-only module (~6.7k
+with no age-based breaking)—all in one auditable ~4.4k-line stdlib-only module (~7.1k
 LOC across 6 files for all of `strif`) versus `filelock` 4.7.0’s ~16.1k LOC across 69
 files. See the
 [lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md)
