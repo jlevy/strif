@@ -5,7 +5,7 @@ title: "Live network drive verification: pytest, SIGKILL overlap oracle, Q3/Q5/Q
 kind: task
 status: open
 priority: 1
-version: 6
+version: 7
 labels:
   - mkdir-lock-followup
   - claude-cloud
@@ -18,7 +18,7 @@ dependencies:
     target: is-01mah5wrh5a825wreenzpbd6nv
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 created_at: 2026-12-19T19:57:25.830Z
-updated_at: 2026-12-23T10:07:05.045Z
+updated_at: 2026-12-23T11:25:00.955Z
 ---
 Execute live network-filesystem verification of strif.mkdir_lock (branch feat/mkdir-lock-v1) on the attached Linux network drive AND (where kernel/daemon support permits) loopback NFSv3, NFSv4.2, and Samba/CIFS mounts:
 
@@ -44,4 +44,4 @@ Execute live network-filesystem verification of strif.mkdir_lock (branch feat/mk
 
 ## Notes
 
-Harness lesson from tox-dev/filelock v4.7.0 (tasks/verify_filesystem.py): mount two loopback NFS clients with nosharecache and use a CLOCK_MONOTONIC hold-interval overlap oracle to verify strict mutual exclusion independently of NFS file-data caching.
+Reusable harness already committed on PR #24 (feat/mkdir-lock-v1 @ 0328832): devtools/verify_network_fs.py and .github/workflows/verify-network-fs.yml (loopback NFSv4.2, NFSv3, SMB3 with nosharecache/nosharesock/noserverino + distinct superblock checks, wired into publish.yml). Run devtools/verify_network_fs.py --expect-non-local against the live Claude Code Cloud network drive AND loopback NFS/SMB if available.
