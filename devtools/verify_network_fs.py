@@ -168,7 +168,10 @@ def run_overlap_oracle(
     completed = sum(len(intervals) for intervals in per_worker)
     overlaps = count_overlaps(per_worker)
 
-    # Best-effort cleanup of any leftover lock dir on failure.
+    # Best-effort cleanup of any leftover lock dir or locktmp on failure.
+    locktmp = mounts[0] / f".{lock_name}.locktmp"
+    if locktmp.exists():
+        shutil.rmtree(locktmp, ignore_errors=True)
     leftover = mounts[0] / lock_name
     if leftover.exists():
         shutil.rmtree(leftover, ignore_errors=True)
@@ -492,9 +495,13 @@ def main(argv: list[str] | None = None) -> int:
     tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     try:
         if args.mounts:
+            # Create the first mount directory BEFORE resolving sibling mounts so an
+            # independent NFS client cache on mounts[1:] does not record a negative dentry.
+            args.mounts[0].mkdir(parents=True, exist_ok=True)
             mounts = [p.resolve() for p in args.mounts]
-            for mount in mounts:
-                mount.mkdir(parents=True, exist_ok=True)
+            for mount in mounts[1:]:
+                if not mount.is_dir():
+                    mount.mkdir(parents=True, exist_ok=True)
         else:
             tmp_ctx = tempfile.TemporaryDirectory(prefix="strif-netfs-verify-")
             mounts = [Path(tmp_ctx.name)]

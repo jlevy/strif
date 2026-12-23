@@ -1475,7 +1475,13 @@ def test_local_stale_inspection_race_never_synthesizes_unexpected(
 
     try:
         assert len(inspections) == 1
-        assert inspections[0].kind == "absent"
+        # On filesystems that never reuse freed inodes immediately (APFS), the race returns
+        # "absent"; on ext4/tmpfs where h2 can immediately reuse h1's freed inode number, the
+        # bounded retry reads h2's live record cleanly ("valid", h2.token). Neither may ever
+        # report "unexpected" or stale h1.token.
+        assert inspections[0].kind in ("absent", "valid")
+        if inspections[0].kind == "valid":
+            assert inspections[0].token == h2.token
         rec = json.loads(_owner_file(lock_path, h2.token).read_text(encoding="utf-8"))
         assert rec["token"] == h2.token
     finally:
@@ -3118,7 +3124,9 @@ def test_locktmp_concurrent_rmdir_race_live_stress_and_fault_injection(
     def worker(idx: int) -> None:
         try:
             for _ in range(iterations):
-                with mkdir_lock(lock_path, timeout=15.0, poll_interval=0.0):
+                # Opt out of fsync so 1,000 iterations hammer the .locktmp rmdir race
+                # at full speed rather than measuring NTFS FlushFileBuffers latency.
+                with mkdir_lock(lock_path, timeout=15.0, poll_interval=0.0, fsync=False):
                     completed[idx] += 1
         except BaseException as exc:
             with err_guard:
@@ -3171,7 +3179,7 @@ def test_locktmp_concurrent_rmdir_race_live_stress_and_fault_injection(
     th.start()
     try:
         for _ in range(150):
-            lease = acquire_mkdir_lock(hammer_lock, timeout=5.0, poll_interval=0.0)
+            lease = acquire_mkdir_lock(hammer_lock, timeout=5.0, poll_interval=0.0, fsync=False)
             assert lease.release() is True
     finally:
         stop_hammer.set()
@@ -3546,7 +3554,11 @@ def test_mkdir_lock_context_propagates_release_oserror_and_preserves_body_except
         src_dir_fd: int | None = None,
         dst_dir_fd: int | None = None,
     ) -> None:
-        if Path(dst).name.startswith("retire-") and not eio_once[0]:
+        if (
+            Path(src).parent == lock_path
+            and Path(dst).name.startswith("retire-")
+            and not eio_once[0]
+        ):
             eio_once[0] = True
             raise OSError(errno.EIO, "Input/output error")
         real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
@@ -3573,22 +3585,23 @@ def test_mkdir_lock_context_propagates_release_oserror_and_preserves_body_except
             ro_locktmp.chmod(0o555)
         assert not ro_lock.exists()
         assert not ro_locktmp.exists()
-        # 2b. A non-empty one outlasts the retry, so PermissionError propagates.
+        # 2b. A non-empty read-only locktmp triggers the Q6 direct-unlink fallback so the
+        #     holder's lock is still released cleanly rather than stranded.
         pinned = ro_locktmp / "pinned"
-        real_retry_s = ml._WIN_RETRY_S
-        monkeypatch.setattr(ml, "_WIN_RETRY_S", 0.05)
         try:
-            with pytest.raises(PermissionError), mkdir_lock(ro_lock, timeout=0.5):
+            with mkdir_lock(ro_lock, timeout=0.5):
                 ro_locktmp.mkdir(exist_ok=True)
                 pinned.write_text("pinned", encoding="utf-8")
                 ro_locktmp.chmod(0o555)
-            assert ro_lock.is_dir()
+            assert not ro_lock.exists()
         finally:
-            monkeypatch.setattr(ml, "_WIN_RETRY_S", real_retry_s)
             if ro_locktmp.exists():
                 ro_locktmp.chmod(0o755)
                 pinned.unlink(missing_ok=True)
-            assert _operator_release(ro_lock) is True
+                try:
+                    ro_locktmp.rmdir()
+                except OSError:
+                    pass
         assert not ro_lock.exists()
 
     # 3. Body raises RuntimeError("boom") + retirement rename fails with EIO -> body exception
@@ -8747,6 +8760,36 @@ def test_q5_release_returns_true_when_successor_acquires_before_rmdir(
     assert _owner_file(lock_path, successor_tok).is_file()
     assert release_mkdir_lock(lock_path, token=successor_tok) is True
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX chmod 0o555 semantics")
+def test_q6_preexisting_unwritable_locktmp_falls_back_to_direct_unlink(tmp_path: Path) -> None:
+    """
+    Review Q6: If `.<name>.locktmp/` already exists and is unwritable (e.g. mode 0o555 or left
+    non-empty by another UID), release must still fall back to token-safe direct unlink + rmdir.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None and geteuid() == 0:
+        pytest.skip("chmod 0o555 does not deny root")
+
+    lock_path = tmp_path / "q6_unwritable_lt.lock"
+    locktmp = _locktmp(lock_path)
+    lease = acquire_mkdir_lock(lock_path, timeout=0.5)
+    locktmp.mkdir(exist_ok=True)
+    leftover = locktmp / "foreign-leftover"
+    leftover.write_bytes(b"keep")
+    locktmp.chmod(0o555)
+    try:
+        assert lease.release() is True
+        assert lease.released is True
+        assert not lock_path.exists()
+    finally:
+        locktmp.chmod(0o755)
+        leftover.unlink(missing_ok=True)
+        try:
+            locktmp.rmdir()
+        except OSError:
+            pass
 
 
 @pytest.mark.parametrize(

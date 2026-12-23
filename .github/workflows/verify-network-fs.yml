@@ -76,6 +76,9 @@ jobs:
           sudo mount -t nfs -o vers=3 127.0.0.1:/export/strif-lock /mnt/nfs3a
           sudo mount -t nfs -o vers=3,nosharecache 127.0.0.1:/export/strif-lock /mnt/nfs3b
           for m in nfs4a nfs4b nfs3a nfs3b; do sudo chmod 1777 "/mnt/$m"; done
+          # Verify independent superblocks (distinct client caches) for both pairs.
+          test "$(stat -c '%d' /mnt/nfs4a)" != "$(stat -c '%d' /mnt/nfs4b)"
+          test "$(stat -c '%d' /mnt/nfs3a)" != "$(stat -c '%d' /mnt/nfs3b)"
           mount | grep /mnt/nfs
 
       - name: Negative probe (verify overlap oracle catches broken lock)
@@ -142,13 +145,16 @@ jobs:
           sudo sed -i '/\[global\]/a \   map to guest = Bad User\n   server min protocol = SMB2' /etc/samba/smb.conf
           sudo systemctl restart smbd
           sudo mkdir -p /mnt/smba /mnt/smbb /mnt/smb_noserverino
-          for m in smba smbb; do
-            sudo mount -t cifs //127.0.0.1/striflock "/mnt/$m" \
-              -o "guest,uid=$(id -u),gid=$(id -g),file_mode=0777,dir_mode=0777,vers=3.0"
-          done
+          sudo mount -t cifs //127.0.0.1/striflock /mnt/smba \
+            -o "guest,uid=$(id -u),gid=$(id -g),file_mode=0777,dir_mode=0777,vers=3.0"
+          # Mount smbb with nosharesock so Linux CIFS allocates an independent TCP
+          # connection, SMB session, tcon, and super_block (distinct client VFS cache).
+          sudo mount -t cifs //127.0.0.1/striflock /mnt/smbb \
+            -o "guest,uid=$(id -u),gid=$(id -g),file_mode=0777,dir_mode=0777,vers=3.0,nosharesock"
           # Separate mount with noserverino to exercise synthetic client-side inode numbers (Q7).
           sudo mount -t cifs //127.0.0.1/striflock /mnt/smb_noserverino \
-            -o "guest,uid=$(id -u),gid=$(id -g),file_mode=0777,dir_mode=0777,vers=3.0,noserverino"
+            -o "guest,uid=$(id -u),gid=$(id -g),file_mode=0777,dir_mode=0777,vers=3.0,noserverino,nosharesock"
+          test "$(stat -c '%d' /mnt/smba)" != "$(stat -c '%d' /mnt/smbb)"
           mount | grep /mnt/smb
 
       - name: Verify SMB 3.0 across two independent client caches

@@ -401,7 +401,7 @@ def _macos_libc() -> Any | None:
         libc.gethostuuid.argtypes = [ct.c_void_p, ct.c_void_p]
         libc.gethostuuid.restype = ct.c_int
         return libc
-    except (OSError, AttributeError):
+    except (OSError, AttributeError, TypeError):
         return None
 
 
@@ -463,7 +463,7 @@ def _win_kernel32() -> Any | None:
             k32.GetDriveTypeW.argtypes = [ct.c_wchar_p]
             k32.GetDriveTypeW.restype = ct.c_uint32
         return k32
-    except (OSError, AttributeError):
+    except (OSError, AttributeError, TypeError):
         return None
 
 
@@ -3118,9 +3118,20 @@ def _retire_lock(
                             effective_deadline=effective_deadline,
                         )
                     if _is_transient_denial(exc):
+                        _try_remove_empty_locktmp(path)
+                        if (
+                            sys.platform != "win32"
+                            and exc.errno in _LOCKTMP_FALLBACK_ERRNOS
+                            and locktmp.exists()
+                            and not os.access(locktmp, os.W_OK | os.X_OK)
+                        ):
+                            return _retire_via_direct_unlink(
+                                path,
+                                owner_name=owner_name,
+                                effective_deadline=effective_deadline,
+                            )
                         if (remaining := effective_deadline - time.monotonic()) <= 0:
                             raise
-                        _try_remove_empty_locktmp(path)
                         time.sleep(min(_WIN_RETRY_POLL_S, remaining))
                         continue
                     if _is_locktmp_race_error(exc) or (
