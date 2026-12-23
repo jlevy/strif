@@ -591,8 +591,11 @@ until an operator releases them by token.
    empty directory or deletes a successor’s lock.
 2. **Unexpected content or foreign leftovers (`holder_state == "invalid"`):** No API
    bypass exists by design.
-   Stop every caller using `lock_path`, inspect any foreign entries left inside
-   `<lock_path>/`, and remove `<lock_path>/` and `.<name>.locktmp/`.
+   First confirm that `lock_path` is the intended path and inspect what it contains: it
+   may be ordinary data, a held lock with a foreign file inside, or a lock written by a
+   newer format version (upgrade instead of removing it).
+   Only for a real leftover, stop every caller using `lock_path`, then remove
+   `<lock_path>/` and `.<name>.locktmp/`.
 3. **Failed acquisition rollback or release failure after body exception:** If
    `acquire_mkdir_lock()` raises after a commit attempt and bounded rollback fails, or
    if context-manager exit fails to release while propagating a body exception, `strif`
@@ -1133,8 +1136,8 @@ pinned-directory-fd and path-based layers:
     `.locktmp/` or `<lock>` after another mount of the same export on the same host
     replaced it, for as long as the delegation lasts.
     Using a stale `.locktmp/` fails with `ENOENT` although `mkdir` returns `EEXIST`; a
-    stale `<lock>` reads as absent or `ESTALE` although the publish `rename` finds it
-    taken. Listing the parent does not clear this.
+    stale `<lock>` reads as absent, empty, or `ESTALE` although the publish `rename`
+    finds it taken. Listing the parent does not clear this.
     Setting the timestamp of the entry and of its parent does, so the library does that
     after such a contradiction.
   - On Linux `cifs.ko` mounts (`SMB_SUPER_MAGIC`, `CIFS_SUPER_MAGIC`,

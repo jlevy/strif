@@ -1321,9 +1321,11 @@ def test_pruned_stage_dir_refreshes_and_recovers(
 
     vanished_once = False
 
-    def vanish_once(path: Path, tok: str, *, fsync: bool = False) -> tuple[Path, os.stat_result]:
+    def vanish_once(
+        path: Path, tok: str, *, fsync: bool = False, deadline: float | None = None
+    ) -> tuple[Path, os.stat_result]:
         nonlocal vanished_once
-        stage, st = real_prepare(path, tok, fsync=fsync)
+        stage, st = real_prepare(path, tok, fsync=fsync, deadline=deadline)
         if not vanished_once:
             vanished_once = True
             ml._remove_flat_dir(stage)
@@ -1344,9 +1346,9 @@ def test_pruned_stage_dir_refreshes_and_recovers(
     real_touch = ml._touch_dir_nofollow
 
     def track_and_backdate(
-        path: Path, tok: str, *, fsync: bool = False
+        path: Path, tok: str, *, fsync: bool = False, deadline: float | None = None
     ) -> tuple[Path, os.stat_result]:
-        stage, st = real_prepare(path, tok, fsync=fsync)
+        stage, st = real_prepare(path, tok, fsync=fsync, deadline=deadline)
         old = time.time() - 1000
         os.utime(stage, (old, old))
         stage_dirs.append(stage)
@@ -1963,9 +1965,9 @@ def test_post_commit_base_exception_lazy_fs_probe_and_fresh_commit_mtime(
     real_prepare = ml._prepare_stage_dir
 
     def backdated_prepare(
-        path: Path, tok: str, *, fsync: bool = False
+        path: Path, tok: str, *, fsync: bool = False, deadline: float | None = None
     ) -> tuple[Path, os.stat_result]:
-        stage, st = real_prepare(path, tok, fsync=fsync)
+        stage, st = real_prepare(path, tok, fsync=fsync, deadline=deadline)
         old = time.time() - 120.0
         os.utime(stage, (old, old))
         return stage, st
@@ -2144,9 +2146,9 @@ def test_interrupted_stage_prune_detaches_first_and_never_publishes_empty_dir(
     errors: list[BaseException] = []
 
     def pause_first_stage(
-        path: Path, tok: str, *, fsync: bool = False
+        path: Path, tok: str, *, fsync: bool = False, deadline: float | None = None
     ) -> tuple[Path, os.stat_result]:
-        stage, st = real_prepare(path, tok, fsync=fsync)
+        stage, st = real_prepare(path, tok, fsync=fsync, deadline=deadline)
         captured_stages.append((stage, tok))
         if len(captured_stages) == 1:
             old = time.time() - (ml._SIDECAR_RETENTION_S + 120.0)
@@ -2213,9 +2215,9 @@ def test_interrupted_stage_prune_detaches_first_and_never_publishes_empty_dir(
     captured_zero: list[Path] = []
 
     def detach_zero_stage(
-        path: Path, tok: str, *, fsync: bool = False
+        path: Path, tok: str, *, fsync: bool = False, deadline: float | None = None
     ) -> tuple[Path, os.stat_result]:
-        stage, st = real_prepare(path, tok, fsync=fsync)
+        stage, st = real_prepare(path, tok, fsync=fsync, deadline=deadline)
         captured_zero.append(stage)
         old = time.time() - (ml._SIDECAR_RETENTION_S + 120.0)
         os.utime(stage, (old, old))
@@ -3157,8 +3159,8 @@ def test_locktmp_concurrent_rmdir_race_live_stress_and_fault_injection(
     real_ensure = ml._ensure_locktmp_dir
     rmdir_injected = [0]
 
-    def rmdir_after_ensure(lp: Path) -> Path:
-        lt = real_ensure(lp)
+    def rmdir_after_ensure(lp: Path, *, deadline: float | None = None) -> Path:
+        lt = real_ensure(lp, deadline=deadline)
         if lp == hammer_lock and rmdir_injected[0] < 3:
             rmdir_injected[0] += 1
             ml._try_remove_empty_locktmp(hammer_lock)
@@ -10155,13 +10157,13 @@ def test_release_recovers_from_stale_cached_locktmp(
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux NFS client behavior")
-@pytest.mark.parametrize("stale_errno", [errno.ENOENT, errno.ESTALE])
+@pytest.mark.parametrize("stale_errno", [errno.ENOENT, errno.ESTALE, None])
 def test_acquire_recovers_from_stale_cached_lock_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_errno: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_errno: int | None
 ) -> None:
     """
-    A dead holder's `<lock>` that this mount sees as absent or `ESTALE` until the parent's
-    timestamp is set (strif-67ga). Without the refresh, acquire times out on a dead lock.
+    A dead holder's `<lock>` that this mount sees as absent, `ESTALE`, or (`None`) empty until
+    the parent's timestamp is set (strif-67ga). Without the refresh, acquire times out on a dead lock.
     """
     lock_path = tmp_path / "x.lock"
     code = f"import os, strif; strif.acquire_mkdir_lock({str(lock_path)!r}); os._exit(0)"
@@ -10169,9 +10171,15 @@ def test_acquire_recovers_from_stale_cached_lock_path(
 
     is_stale = [True]
     real_lstat, real_utime = os.lstat, os.utime
+    real_listdir = cast("Callable[[Any], list[str]]", os.listdir)
+
+    def fake_listdir(path: Any) -> list[str]:
+        if is_stale[0] and stale_errno is None and Path(path) == lock_path:
+            return []
+        return real_listdir(path)
 
     def fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-        if is_stale[0] and Path(path) == lock_path:
+        if is_stale[0] and stale_errno is not None and Path(path) == lock_path:
             raise OSError(stale_errno, os.strerror(stale_errno), str(path))
         return real_lstat(path, *args, **kwargs)
 
@@ -10181,6 +10189,100 @@ def test_acquire_recovers_from_stale_cached_lock_path(
             is_stale[0] = False
 
     monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "listdir", fake_listdir)
     monkeypatch.setattr(os, "utime", fake_utime)
     with mkdir_lock(lock_path, timeout=2, poll_interval=0.01):
         assert is_stale == [False]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")
+@pytest.mark.parametrize("call", ["lstat", "listdir"])
+@pytest.mark.parametrize("fault", [errno.ENOENT, errno.ENOTDIR])
+def test_release_survives_one_wrong_answer_about_the_lock_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str, fault: int
+) -> None:
+    """
+    Fail each `lstat` or `listdir` of `<lock>` in turn during release. One wrong answer must
+    never make release report a loss, or leave the lock held.
+    """
+    real_call: Callable[..., Any] = getattr(os, call)
+    for nth in range(1, 20):
+        lock_path = tmp_path / f"x{nth}.lock"
+        held = acquire_mkdir_lock(lock_path)
+        seen = [0]
+
+        def faulty(
+            path: Any,
+            *args: Any,
+            _lock: Path = lock_path,
+            _seen: list[int] = seen,
+            _nth: int = nth,
+            **kwargs: Any,
+        ) -> Any:
+            if Path(path) == _lock:
+                _seen[0] += 1
+                if _seen[0] == _nth:
+                    raise OSError(fault, os.strerror(fault), str(path))
+            return real_call(path, *args, **kwargs)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(os, call, faulty)
+            try:
+                released = held.release()
+            except OSError:
+                released = held.release()  # Raising is allowed when a retry then releases.
+        assert released is True, f"{call} #{nth}"
+        # An empty leftover directory means unlocked, so check that the lock is free.
+        acquire_mkdir_lock(lock_path, timeout=0).release()
+        if seen[0] < nth:
+            assert nth > 1
+            return
+    raise AssertionError("release made more calls than this test covers")
+
+
+def test_release_can_be_retried_after_the_parent_was_missing(tmp_path: Path) -> None:
+    parent, moved = tmp_path / "parent", tmp_path / "moved"
+    parent.mkdir()
+    held = acquire_mkdir_lock(parent / "x.lock")
+    parent.rename(moved)
+    assert held.release() is False
+    moved.rename(parent)
+    assert held.release() is True
+    assert list(parent.iterdir()) == []
+
+
+def test_staging_failure_honors_the_timeout_and_names_the_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_mkdir = os.mkdir
+
+    def no_stage(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path).name.startswith("stage-"):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+        real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", no_stage)
+    for timeout in (0.0, 0.3):
+        started = time.monotonic()
+        with pytest.raises(LockTimeoutError, match="could not prepare the lock") as exc_info:
+            acquire_mkdir_lock(tmp_path / "x.lock", timeout=timeout)
+        assert time.monotonic() - started < timeout + 1.0
+        assert "another process" not in str(exc_info.value)
+
+
+def test_invalid_lock_message_never_advises_removal(tmp_path: Path) -> None:
+    data_dir = tmp_path / "project-data"
+    data_dir.mkdir()
+    (data_dir / "important.db").write_text("x")
+    with pytest.raises(LockTimeoutError) as exc_info:
+        acquire_mkdir_lock(data_dir, timeout=0)
+    assert "remove" not in str(exc_info.value)
+    assert "check that this is the path" in str(exc_info.value)
+
+    lock_path = tmp_path / "x.lock"
+    held = acquire_mkdir_lock(lock_path)
+    record = next(lock_path.iterdir())
+    record.write_text(record.read_text().replace("mkdir_lock/v1.0", "mkdir_lock/v2.0"))
+    with pytest.raises(LockTimeoutError, match="newer version.*do not remove it"):
+        acquire_mkdir_lock(lock_path, timeout=0)
+    assert held.lock_path.is_dir()

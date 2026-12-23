@@ -130,6 +130,7 @@ _LOCKTMP_CASE_FOLD = str.maketrans(
     {**{chr(cp): chr(cp + 32) for cp in range(ord("A"), ord("Z") + 1)}, "\u212a": "k"}
 )
 _LOCKTMP_RACE_RETRIES = 64
+_UNSUPPORTED_FORMAT_DETAIL = "unsupported lock format"
 _LOCKTMP_RACE_ERRNOS = frozenset({errno.ENOENT, errno.EINVAL, errno.ESTALE})
 _NOFOLLOW_ERRNOS: frozenset[int] = frozenset(
     e for e in (errno.ELOOP, errno.EMLINK, getattr(errno, "EFTYPE", None)) if e is not None
@@ -1709,7 +1710,7 @@ class MkdirLock:
                 raise
             if released:
                 object.__setattr__(self, "_released_by_handle", True)
-            object.__setattr__(self, "_released", True)
+                object.__setattr__(self, "_released", True)
             return released
 
     def _release_for_context_exit(self) -> bool:
@@ -1733,7 +1734,7 @@ class MkdirLock:
                 raise
             if released:
                 object.__setattr__(self, "_released_by_handle", True)
-            object.__setattr__(self, "_released", True)
+                object.__setattr__(self, "_released", True)
             return released or self._released_by_handle
 
 
@@ -1882,6 +1883,13 @@ def _locktmp_retry_backoff(attempt: int) -> None:
         time.sleep(0.1)
 
 
+def _may_retry_locktmp(attempt: int, deadline: float | None) -> bool:
+    """Allow the first few retries, which do not sleep, even when `deadline` has passed."""
+    if attempt + 1 >= _LOCKTMP_RACE_RETRIES:
+        return False
+    return attempt < 4 or deadline is None or time.monotonic() < deadline
+
+
 def _revalidate_parent_dir(parent: Path) -> None:
     """
     Force POSIX/NFS close-to-open directory attribute revalidation on `parent`.
@@ -1955,7 +1963,7 @@ def _require_real_dir(path: Path, message: str) -> None:
         raise NotADirectoryError(message)
 
 
-def _ensure_locktmp_dir(lock_path: Path) -> Path:
+def _ensure_locktmp_dir(lock_path: Path, *, deadline: float | None = None) -> Path:
     """Ensure `<parent>/.<name>.locktmp` exists as a real directory (refusing symlinks/non-dirs)."""
     locktmp = _locktmp_dir(lock_path)
     for attempt in range(_LOCKTMP_RACE_RETRIES):
@@ -1968,7 +1976,7 @@ def _ensure_locktmp_dir(lock_path: Path) -> Path:
             except OSError as exc:
                 if (
                     (_is_locktmp_race_error(exc) or _is_linux_smb_transient_error(exc, lock_path))
-                    and attempt + 1 < _LOCKTMP_RACE_RETRIES
+                    and _may_retry_locktmp(attempt, deadline)
                     and lock_path.parent.is_dir()
                 ):
                     if exc.errno == errno.ESTALE:
@@ -1989,7 +1997,7 @@ def _ensure_locktmp_dir(lock_path: Path) -> Path:
         except OSError as exc:
             if (
                 _is_linux_smb_transient_error(exc, lock_path)
-                and attempt + 1 < _LOCKTMP_RACE_RETRIES
+                and _may_retry_locktmp(attempt, deadline)
                 and lock_path.parent.is_dir()
             ):
                 _revalidate_parent_dir(lock_path.parent)
@@ -2198,10 +2206,10 @@ def _parse_owner_record_with_detail(
     if parsed_fmt is None:
         if isinstance(raw_fmt, str) and raw_fmt:
             shown = raw_fmt if len(raw_fmt) <= 64 else f"{raw_fmt[:61]}..."
-            return None, f"unsupported lock format {shown!r}"
+            return None, f"{_UNSUPPORTED_FORMAT_DETAIL} {shown!r}"
         return None, f"missing or invalid lock format in {filename}"
     if parsed_fmt[0] != _LOCK_FORMAT_MAJOR:
-        return None, f"unsupported lock format {raw_fmt!r}"
+        return None, f"{_UNSUPPORTED_FORMAT_DETAIL} {raw_fmt!r}"
     tok = info.get("token")
     if not _is_valid_token(tok):
         return None, f"invalid token in {filename}"
@@ -2615,7 +2623,7 @@ class _StageVanishedError(Exception):
 
 
 def _prepare_stage_dir(
-    lock_path: Path, token: str, *, fsync: bool = True
+    lock_path: Path, token: str, *, fsync: bool = True, deadline: float | None = None
 ) -> tuple[Path, os.stat_result]:
     encoded = json.dumps(
         {
@@ -2634,7 +2642,7 @@ def _prepare_stage_dir(
     try:
         for attempt in range(_LOCKTMP_RACE_RETRIES):
             try:
-                _ensure_locktmp_dir(lock_path)
+                _ensure_locktmp_dir(lock_path, deadline=deadline)
             except OSError as exc:
                 if _is_locktmp_race_error(exc) and lock_path.parent.is_dir():
                     # Do not nest 64x64 retries here; let `acquire_mkdir_lock` check deadline.
@@ -2652,7 +2660,7 @@ def _prepare_stage_dir(
             except OSError as exc:
                 if (
                     (_is_locktmp_race_error(exc) or _is_linux_smb_transient_error(exc, lock_path))
-                    and attempt + 1 < _LOCKTMP_RACE_RETRIES
+                    and _may_retry_locktmp(attempt, deadline)
                     and lock_path.parent.is_dir()
                 ):
                     _drop_stale_dir_cache(lock_path.parent, _locktmp_dir(lock_path))
@@ -3073,6 +3081,7 @@ def _format_timeout_message(
     reclaim_dead: bool = True,
     reclaim_denied: bool = False,
     last_denied: OSError | None = None,
+    stage_error: OSError | None = None,
 ) -> str:
     if verdict == "io_error":
         detail = f"could not inspect lock path: {insp.detail or 'I/O error'}"
@@ -3083,11 +3092,18 @@ def _format_timeout_message(
         )
     elif verdict == "invalid":
         detail = insp.detail or "unexpected lock path state"
-        action = (
-            f"this is not a valid {LOCK_FORMAT_VERSION} lock: stop every process that uses "
-            f"it, then remove {lock_path} and {_locktmp_dir(lock_path)} "
-            f"(see Operator Recovery in {_REFERENCE_URL})"
-        )
+        if detail.startswith(_UNSUPPORTED_FORMAT_DETAIL):
+            action = (
+                "a newer version of strif may hold this lock: do not remove it; use the same "
+                "version in every process that shares the lock"
+            )
+        else:
+            action = (
+                f"this is not a valid {LOCK_FORMAT_VERSION} lock: check that this is the path "
+                f"you meant to lock, and look at what it contains before you change anything, "
+                f"because it may be other data or a lock in use "
+                f"(see Operator Recovery in {_REFERENCE_URL})"
+            )
     elif verdict != "contended" and insp.token is not None:
         owner = insp.owner or {}
         host = owner.get("host")
@@ -3137,6 +3153,12 @@ def _format_timeout_message(
                 f"another host, in another container or PID namespace, or in an earlier "
                 f"boot): if that process is no longer running, release the lock with {release}"
             )
+    elif stage_error is not None:
+        detail = f"could not prepare the lock in {_locktmp_dir(lock_path)}: {stage_error}"
+        action = (
+            "other processes may be removing that directory at the same time, or this machine "
+            "may see an outdated copy of it on a network drive: retry, or pass a longer timeout"
+        )
     else:
         detail = "contended by another process"
         action = "retry, or pass a longer timeout"
@@ -3362,6 +3384,20 @@ def _retire_lock(
         vanish_retries = 0
         smb_rename_eio_retries = 0
         touched = False
+        loss_confirmed = False
+
+        def confirm_loss() -> bool:
+            """
+            Return `False` once, after refreshing this client's view, so that one stale or
+            transient answer about `<lock>` is checked again before release reports a loss.
+            """
+            nonlocal loss_confirmed
+            if loss_confirmed:
+                return True
+            loss_confirmed = True
+            _drop_stale_dir_cache(path.parent, path)
+            _revalidate_parent_dir(path.parent)
+            return False
 
         try:
             while True:
@@ -3386,6 +3422,8 @@ def _retire_lock(
                         _revalidate_parent_dir(locktmp)
                         if _verify_retire_receipt(locktmp, retire_name, token=token):
                             break
+                    if not confirm_loss():
+                        continue
                     log.debug(
                         "Retire inspection returned False for %s token=%s: kind=%s token_seen=%s",
                         path,
@@ -3414,6 +3452,8 @@ def _retire_lock(
                         _revalidate_parent_dir(locktmp)
                         if _verify_retire_receipt(locktmp, retire_name, token=token):
                             break
+                    if not confirm_loss():
+                        continue
                     return False
                 except OSError as exc:
                     if (
@@ -3527,6 +3567,8 @@ def _retire_lock(
                                     str(locktmp),
                                 ) from exc
                             _locktmp_retry_backoff(vanish_retries - 1)
+                            continue
+                        if not confirm_loss():
                             continue
                         log.debug(
                             "Retire race re-inspection returned False for %s token=%s: "
@@ -3673,6 +3715,7 @@ class _AcquireState:
     post_deadline_empty_retries: int = 0
     last_refresh_mono: float = field(default_factory=time.monotonic)
     last_denied: OSError | None = None
+    stage_error: OSError | None = None
     denied_while_absent: bool = False
     retried_after_absent: bool = False
     retried_after_empty: bool = False
@@ -3681,24 +3724,29 @@ class _AcquireState:
     reclaim_denied_token: str | None = None
 
 
-def _stage_for_acquire(path: Path, *, fsync: bool) -> tuple[str, Path, os.stat_result] | None:
+def _stage_for_acquire(state: _AcquireState) -> tuple[str, Path, os.stat_result] | None:
+    path = state.path
     stage_token = _new_lock_token()
     try:
-        stage_dir, stage_stat = _prepare_stage_dir(path, stage_token, fsync=fsync)
+        stage_dir, stage_stat = _prepare_stage_dir(
+            path, stage_token, fsync=state.fsync, deadline=state.deadline
+        )
     except _StageVanishedError as vanished:
         if not path.parent.is_dir():
             raise vanished.error from None
+        state.stage_error = vanished.error
         return None
     except PermissionError as exc:
         if sys.platform == "win32":
             raise
         raise _with_cross_user_hint(exc, f"cannot stage lock {path}") from exc
+    state.stage_error = None
     return stage_token, stage_dir, stage_stat
 
 
 def _ensure_fresh_stage(state: _AcquireState) -> bool:
     if state.stage_dir is None or state.stage_stat is None:
-        staged = _stage_for_acquire(state.path, fsync=state.fsync)
+        staged = _stage_for_acquire(state)
         if staged is None:
             return False
         state.token, state.stage_dir, state.stage_stat = staged
@@ -3728,6 +3776,7 @@ def _build_timeout_error(state: _AcquireState, insp: _LockInspection | None) -> 
             reclaim_dead=state.reclaim_dead,
             reclaim_denied=insp.token is not None and insp.token == state.reclaim_denied_token,
             last_denied=state.last_denied,
+            stage_error=state.stage_error,
         ),
         lock_path=state.path,
         holder_token=insp.token if insp.kind == "valid" else None,
@@ -3907,6 +3956,8 @@ def _handle_contention(
         removed = _try_rmdir_empty_lock(state.path)
         if not removed:
             state.retried_after_empty = False
+            # `rename` and `rmdir` both found a lock whose record inspection cannot see.
+            _drop_stale_dir_cache(state.path.parent, state.path)
             return "sleep", insp
         if time.monotonic() < state.deadline:
             if not state.retried_after_empty:
