@@ -253,11 +253,12 @@ def lock_name(mount: str, label: str) -> str:
     return f"{mount}/{label}-{uuid.uuid4().hex[:8]}.lock"
 
 
-def contend(lab: Lab, mount: str, fstype: str, *, kill: float, broken: bool = False) -> None:
+def contend(lab: Lab, mount: str, fstype: str, *, broken: bool = False) -> None:
     room = f"r{uuid.uuid4().hex[:8]}"
     command = (
         f"{TOOL} work {mount}/{room}.lock --witness {WITNESS} --room {room} --procs 3 "
-        f"--seconds 40 --kill-every {kill} --fstype {fstype}{' --broken-lock' if broken else ''}"
+        f"--seconds 40 --fstype {fstype} "
+        + ("--broken-lock" if broken else "--kill-every 3 --die-holding 0.1")
     )
     reports = lab.on_clients(command, 300)
     time.sleep(11)  # Longer than the witness's DROP_GRACE_S, so every overlap is judged.
@@ -273,26 +274,27 @@ def contend(lab: Lab, mount: str, fstype: str, *, kill: float, broken: bool = Fa
     check("no two holders at once", stats["violations"] == 0, stats)
     enough = min(stats.get("holds_on_c1", 0), stats.get("holds_on_c2", 0)) >= 10
     check("both hosts really contended", enough, "at least 10 holds on each host")
+    check("some holders died during a hold", stats["killed_inside"] > 0, stats["killed_inside"])
 
 
 def broken_lock(lab: Lab) -> None:
     """Negative probe: with no lock, the witness must report violations."""
-    contend(lab, NFS4, "nfs4", kill=0, broken=True)
+    contend(lab, NFS4, "nfs4", broken=True)
 
 
 def contention_nfs4(lab: Lab) -> None:
     """Both hosts contend on NFSv4.2 while workers are killed at random."""
-    contend(lab, NFS4, "nfs4", kill=3)
+    contend(lab, NFS4, "nfs4")
 
 
 def contention_nfs3(lab: Lab) -> None:
     """The same on NFSv3."""
-    contend(lab, NFS3, "nfs", kill=3)
+    contend(lab, NFS3, "nfs")
 
 
 def contention_9p(lab: Lab) -> None:
     """The same on a 9p share, as used by some VM sandboxes."""
-    contend(lab, NINE, "9p", kill=3)
+    contend(lab, NINE, "9p")
 
 
 def live_remote_holder(lab: Lab) -> None:

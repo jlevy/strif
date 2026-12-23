@@ -73,7 +73,7 @@ meaningful.
 | Scenario | What happens | Expected |
 | --- | --- | --- |
 | `broken-lock` | Workers run with no lock at all | The witness reports violations |
-| `contention-nfs4`, `contention-nfs3`, `contention-9p` | Both hosts contend while workers are killed | No violations, no errors |
+| `contention-nfs4`, `contention-nfs3`, `contention-9p` | Both hosts contend while workers are killed, some during a hold | No violations, no errors |
 | `live-remote-holder` | `c2` tries while `c1` holds | `c2` waits, then acquires after release |
 | `dead-remote-holder` | `c1`’s holder is killed | `c2` times out with `unknown`; `c1` reclaims |
 | `client-power-loss` | `c2` loses power while holding, then reboots | Both hosts time out with `unknown`; release by token works |
@@ -128,10 +128,10 @@ Mount the drive on two or more Linux hosts, with this repository checked out on 
 
    ```bash
    uv run --locked python devtools/netfs/lock_witness.py work "$DRIVE/qa.lock" \
-     --witness WITNESS_HOST:7777 --room run1 --procs 4 --seconds 60 --kill-every 3 --fstype nfs4
+     --witness WITNESS_HOST:7777 --room run1 --procs 4 --seconds 60 --kill-every 3 --die-holding 0.1 --fstype nfs4
    ```
 
-3. Wait 10 seconds, then read the result.
+3. Wait 15 seconds, then read the result.
    It exits with an error if there was any violation:
 
    ```bash
@@ -139,8 +139,9 @@ Mount the drive on two or more Linux hosts, with this repository checked out on 
      --witness WITNESS_HOST:7777 --room run1
    ```
 
-   Check that `holds_on_<host>` is well above zero for every host.
-   Few holds means little was tested.
+   Check that `holds_on_<host>` is well above zero for every host, and that
+   `killed_inside` is above zero.
+   Otherwise little was tested.
 
 4. Repeat with `--broken-lock` and a new `--room`. It must report violations.
 

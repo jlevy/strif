@@ -170,6 +170,8 @@ def _worker(args: argparse.Namespace, deadline: float, errors: Path) -> None:
             with lock:
                 ask(conn, f"enter {args.room} {who}")
                 time.sleep(rng.uniform(0.001, 0.02))
+                if rng.random() < args.die_holding:
+                    os.kill(os.getpid(), signal.SIGKILL)
                 ask(conn, f"leave {args.room} {who}")
         except Exception as exc:  # noqa: BLE001 - every failure is reported by the coordinator
             with errors.open("a", encoding="utf-8") as fh:
@@ -203,19 +205,26 @@ def cmd_work(args: argparse.Namespace) -> int:
                 os._exit(0)
         return pid
 
+    def next_kill() -> float:
+        if args.kill_every <= 0:
+            return deadline
+        return time.monotonic() + rng.uniform(0.5, 1.5) * args.kill_every
+
     workers = [spawn() for _ in range(args.procs)]
     kills = 0
-    while args.kill_every > 0:
-        time.sleep(rng.uniform(0.5, 1.5) * args.kill_every)
-        if time.monotonic() >= deadline:
-            break
-        victim = rng.randrange(len(workers))
-        os.kill(workers[victim], signal.SIGKILL)
-        os.waitpid(workers[victim], 0)
-        kills += 1
-        workers[victim] = spawn()
+    kill_at = next_kill()
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        if time.monotonic() >= kill_at:
+            os.kill(rng.choice(workers), signal.SIGKILL)
+            kill_at = next_kill()
+        for slot, pid in enumerate(workers):
+            if os.waitpid(pid, os.WNOHANG)[0] == pid and time.monotonic() < deadline:
+                kills += 1
+                workers[slot] = spawn()
     for pid in workers:
-        os.waitpid(pid, 0)
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)
     lines = errors.read_text(encoding="utf-8").splitlines() if errors.exists() else []
     print(json.dumps({"host": args.name, "fstype": fstype, "kills": kills, "errors": lines[:5]}))
     return 1 if lines else 0
@@ -283,6 +292,9 @@ def main() -> int:
     work.add_argument("--name", default=socket.gethostname())
     work.add_argument("--procs", type=int, default=4)
     work.add_argument("--kill-every", type=float, default=0.0, help="mean seconds between SIGKILLs")
+    work.add_argument(
+        "--die-holding", type=float, default=0.0, help="chance that a worker dies during a hold"
+    )
     work.add_argument("--fstype", help="fail unless the lock is on this filesystem type")
     work.add_argument("--broken-lock", action="store_true", help="negative probe: use no lock")
     args = parser.parse_args()
