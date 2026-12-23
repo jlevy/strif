@@ -3,16 +3,20 @@ type: is
 id: is-01mahm1yyg6f4er5g3938t2kwb
 title: "Stacked PR on #24: standalone NFS/SMB and multi-host lock test commands, with QA runbook"
 kind: task
-status: open
+status: in_progress
 priority: 1
-version: 1
+version: 2
+delegate: claude-code@vm
 labels:
   - network-fs
   - mkdir-lock-followup
 dependencies: []
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
+hold: null
+hold_until: null
 created_at: 2026-12-23T14:14:34.704Z
-updated_at: 2026-12-23T14:14:34.704Z
+updated_at: 2026-12-23T14:30:04.635Z
+started_at: 2026-12-23T14:30:04.634Z
 ---
 User direction: every test is standalone and directly invokable; CI and release gates are optional automation that only call the same commands.
 

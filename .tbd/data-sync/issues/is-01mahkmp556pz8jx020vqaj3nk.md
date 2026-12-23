@@ -5,7 +5,7 @@ title: "NFS QA runbook and multi-host lock testing: QEMU NFS server + two client
 kind: task
 status: in_progress
 priority: 1
-version: 4
+version: 5
 delegate: claude-code@vm
 labels:
   - network-fs
@@ -17,7 +17,7 @@ parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 hold: null
 hold_until: null
 created_at: 2026-12-23T14:07:19.716Z
-updated_at: 2026-12-23T14:14:34.704Z
+updated_at: 2026-12-23T14:30:04.065Z
 started_at: 2026-12-23T14:14:34.189Z
 ---
 User-requested: manual NFS testing in parallel with the correctness review, and a repeatable QA runbook for extensive NFS behaviour testing, also usable on a real network drive.
@@ -26,10 +26,15 @@ User-requested: manual NFS testing in parallel with the correctness review, and 
 
 Owner: Claude Code Cloud session (user request, 2026-12-23).
 
-Setup: three QEMU VMs (no KVM, so CPU-emulated), Ubuntu kernel 6.8.0-163, each with its own kernel, hostname, machine ID and boot ID: one kernel nfsd server and two NFS clients. A TCP witness replaces CLOCK_MONOTONIC, which cannot be compared between hosts.
+Setup: QEMU VMs with Ubuntu kernel 6.8: one kernel NFS server and two clients, each with its own kernel, clock, machine ID and boot ID. A TCP witness orders events instead of comparing clocks.
 
-Results so far, code at 89dee6e, NFSv4.2 default options:
-- PASS live holder on c1 blocks c2; c2 acquires after release.
-- PASS c2 does not reclaim c1's SIGKILLed holder (holder_state unknown); c1 reclaims it.
+Results at bc282ac unless noted. All timings are CPU-emulated and not meaningful.
+- PASS live and dead remote holder on NFSv4.2 (at 89dee6e).
+- PASS contention from both hosts: v4.2 97 holds without kills and 54 with 33 kills; v3 61 holds with kills; 9p 142 holds with 21 kills. 0 violations. The witness flags a deliberately broken lock.
+- PASS client power loss and reboot, server restart, 22 s partition with a 10 s lease (NFSv4.2).
+- PASS cloned host with a different boot ID on NFSv4.2: fails closed.
+- FAIL the same on 9p: takes a live lock. strif-urp7.
+- FAIL snapshot clones with the same boot ID on NFSv4.2: takes a live lock. Documented limit. strif-s8au.
+- 9p contention raised one spurious FileNotFoundError. strif-zc3f.
 
-Next: contention with SIGKILL on both hosts (v4.2 and v3), client power loss and reboot, cloned machine IDs, server restart, network partition, 9p. Then rerun on bc282ac or the newest head.
+An earlier contention run (6 and 11 holds) was too weak to count and was replaced.
