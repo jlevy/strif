@@ -189,15 +189,6 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_BINARY = getattr(os, "O_BINARY", 0)
-_PINNED_DIR_HANDLES = bool(
-    _O_DIRECTORY
-    and _O_NOFOLLOW
-    and os.open in os.supports_dir_fd
-    and os.stat in os.supports_dir_fd
-    and os.unlink in os.supports_dir_fd
-    and os.rename in os.supports_dir_fd
-    and os.listdir in os.supports_fd
-)
 
 # Scoped process-liveness constants (Linux / macOS / Windows).
 _CREATE_TIME_TOLERANCE_S = 1.0
@@ -553,6 +544,42 @@ def _win_read_regular_file(
     if len(raw_bytes) > max_bytes:
         return "oversized", None
     return "ok", raw_bytes
+
+
+def _read_regular_file(
+    path: Path, max_bytes: int = _MAX_OWNER_BYTES
+) -> tuple[Literal["ok", "invalid", "oversized"], bytes | None]:
+    """
+    Read a regular, non-symlink/non-reparse file `<= max_bytes` without blocking on FIFOs.
+
+    Uses Win32 `CreateFileW` (`FILE_FLAG_OPEN_REPARSE_POINT`) + `GetFileInformationByHandle`
+    on Windows, and `os.open(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` +
+    `stat.S_ISREG(os.fstat(fd).st_mode)` on POSIX.
+    """
+    if sys.platform == "win32":
+        return _win_read_regular_file(path, max_bytes)
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno in _NOFOLLOW_OR_NONREG_ERRNOS:
+            return "invalid", None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "invalid", None
+        if st.st_size > max_bytes:
+            return "oversized", None
+        raw = bytearray()
+        while len(raw) <= max_bytes and (chunk := os.read(fd, max_bytes + 1 - len(raw))):
+            raw.extend(chunk)
+        if len(raw) > max_bytes:
+            return "oversized", None
+        return "ok", bytes(raw)
+    finally:
+        os.close(fd)
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
@@ -1376,8 +1403,7 @@ class _ForeignEntriesLeftoverError(OSError):
 class MkdirLock:
     """
     Handle returned by `acquire_mkdir_lock()` for split acquire/release lock flows,
-    bound to the acquisition's `token`, the lock directory's `(dev, ino)`, and the
-    acquiring process's identity (`pid` and fork generation).
+    bound to the acquisition's `token` and the acquiring process.
 
     A forked child neither holds nor releases its parent's lock, even when a PID-1
     process forks into a nested PID namespace whose child also has PID 1. For deliberate
@@ -1386,9 +1412,7 @@ class MkdirLock:
 
     lock_path: Path
     token: str
-    dev: int
-    ino: int
-    pid: int
+    _owner_pid: int = field(default_factory=os.getpid, repr=False, compare=False)
     _fork_generation: object = field(
         default_factory=lambda: _fork_generation, init=False, repr=False, compare=False
     )
@@ -1399,7 +1423,7 @@ class MkdirLock:
     _released_by_handle: bool = field(default=False, init=False, repr=False, compare=False)
 
     def _is_acquiring_process(self) -> bool:
-        return os.getpid() == self.pid and self._fork_generation is _fork_generation
+        return os.getpid() == self._owner_pid and self._fork_generation is _fork_generation
 
     @property
     def released(self) -> bool:
@@ -1427,7 +1451,7 @@ class MkdirLock:
         if not self._is_acquiring_process():
             raise RuntimeError(
                 f"refusing to release lock {self.lock_path} from pid {os.getpid()}: it was "
-                f"acquired by pid {self.pid}, and a forked child never owns its parent's "
+                f"acquired by pid {self._owner_pid}, and a forked child never owns its parent's "
                 f"lock (use release_mkdir_lock(lock_path, token=...) for a deliberate "
                 f"cross-process release)"
             )
@@ -1435,12 +1459,7 @@ class MkdirLock:
             if self._released:
                 return False
             try:
-                released = _release_checked(
-                    self.lock_path,
-                    token=self.token,
-                    expected_dev=self.dev,
-                    expected_ino=self.ino,
-                )
+                released = _release_checked(self.lock_path, token=self.token)
             except _ForeignEntriesLeftoverError:
                 # Ownership was retired cleanly; only directory removal was blocked by foreign files.
                 object.__setattr__(self, "_released_by_handle", True)
@@ -1465,12 +1484,7 @@ class MkdirLock:
             if self._released:
                 return self._released_by_handle
             try:
-                released = _release_checked(
-                    self.lock_path,
-                    token=self.token,
-                    expected_dev=self.dev,
-                    expected_ino=self.ino,
-                )
+                released = _release_checked(self.lock_path, token=self.token)
             except _ForeignEntriesLeftoverError:
                 object.__setattr__(self, "_released_by_handle", True)
                 object.__setattr__(self, "_released", True)
@@ -1596,30 +1610,6 @@ def _is_symlink_or_reparse_point(st: os.stat_result) -> bool:
     )
 
 
-def _open_dir_nofollow(path: Path) -> int:
-    return os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
-
-
-def _dir_handle_matches_live_path(
-    path: Path, dir_fd: int, fst: os.stat_result, *, raise_on_error: bool = False
-) -> bool:
-    try:
-        if os.fstat(dir_fd).st_nlink == 0:
-            return False
-        live = os.lstat(path)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        if raise_on_error:
-            raise
-        return False
-    return (
-        not _is_symlink_or_reparse_point(live)
-        and stat.S_ISDIR(live.st_mode)
-        and (live.st_dev, live.st_ino) == (fst.st_dev, fst.st_ino)
-    )
-
-
 def _retry_win_permission(op: Callable[[], _T], *, deadline: float | None = None) -> _T:
     effective_deadline = deadline
     while True:
@@ -1672,56 +1662,6 @@ def _ensure_locktmp_dir(lock_path: Path) -> Path:
     if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
         raise NotADirectoryError(f"lock administration path is not a directory: {locktmp}")
     return locktmp
-
-
-def _ensure_and_pin_locktmp_fd(lock_path: Path) -> tuple[Path, int]:
-    """Ensure `.<name>.locktmp/` exists and return `(locktmp_path, dir_fd)` (POSIX only)."""
-    for attempt in range(_LOCKTMP_RACE_RETRIES):
-        locktmp = _ensure_locktmp_dir(lock_path)
-        try:
-            fd = _open_dir_nofollow(locktmp)
-        except NotADirectoryError:
-            raise NotADirectoryError(
-                f"lock administration path is not a directory: {locktmp}"
-            ) from None
-        except OSError as exc:
-            if exc.errno in _NOFOLLOW_ERRNOS:
-                raise NotADirectoryError(
-                    f"lock administration path is not a directory: {locktmp}"
-                ) from exc
-            if (
-                _is_locktmp_race_error(exc)
-                and attempt + 1 < _LOCKTMP_RACE_RETRIES
-                and lock_path.parent.is_dir()
-            ):
-                _locktmp_retry_backoff(attempt)
-                continue
-            raise
-        try:
-            fst = os.fstat(fd)
-            if _dir_handle_matches_live_path(locktmp, fd, fst, raise_on_error=True):
-                return locktmp, fd
-        except OSError as exc:
-            os.close(fd)
-            if (
-                _is_locktmp_race_error(exc)
-                and attempt + 1 < _LOCKTMP_RACE_RETRIES
-                and lock_path.parent.is_dir()
-            ):
-                _locktmp_retry_backoff(attempt)
-                continue
-            raise
-        except BaseException:
-            os.close(fd)
-            raise
-        os.close(fd)
-        _locktmp_retry_backoff(attempt)
-    locktmp = _locktmp_dir(lock_path)
-    raise OSError(
-        errno.ENOENT,
-        f"lock administration directory {locktmp} could not be pinned",
-        str(locktmp),
-    )
 
 
 def _try_remove_empty_locktmp(lock_path: Path) -> None:
@@ -1829,13 +1769,6 @@ def _serialize_in_process_release(lock_path: Path) -> Generator[None, None, None
 
 def _touch_dir_nofollow(path: Path) -> bool:
     try:
-        if _PINNED_DIR_HANDLES and os.utime in os.supports_fd:
-            fd = _open_dir_nofollow(path)
-            try:
-                os.utime(fd, None)
-            finally:
-                os.close(fd)
-            return True
         st = os.lstat(path)
         if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
             return False
@@ -1856,15 +1789,10 @@ def _touch_dir_nofollow(path: Path) -> bool:
         return stat.S_ISDIR(st.st_mode) and not _is_symlink_or_reparse_point(st)
 
 
-def _touch_owner_file_best_effort(path: Path, owner_name: str, *, lock_fd: int) -> None:
+def _touch_owner_file_best_effort(path: Path, owner_name: str) -> None:
     """Refresh `owner-<token>.json`'s timestamp best-effort before retirement."""
     with contextlib.suppress(OSError):
-        if lock_fd >= 0 and os.utime in os.supports_dir_fd:
-            if os.utime in os.supports_follow_symlinks:
-                os.utime(owner_name, None, dir_fd=lock_fd, follow_symlinks=False)
-            else:
-                os.utime(owner_name, None, dir_fd=lock_fd)
-        elif os.utime in os.supports_follow_symlinks:
+        if os.utime in os.supports_follow_symlinks:
             os.utime(path / owner_name, None, follow_symlinks=False)
         else:
             os.utime(path / owner_name, None)
@@ -1884,99 +1812,25 @@ def _remove_flat_dir(detached: Path, *, owner_file: str | None = None) -> None:
     expected_name = owner_file
     if expected_name is None and (m := _STAGE_ENTRY_RE.fullmatch(detached.name)) is not None:
         expected_name = _owner_filename(m.group(1))
-
-    if _PINNED_DIR_HANDLES:
-        try:
-            dir_fd = _open_dir_nofollow(detached)
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            if exc.errno in _NOFOLLOW_ERRNOS:
-                raise NotADirectoryError(f"refusing to remove symlink: {detached}") from exc
-            raise
-        try:
-            target_name = expected_name
-            if target_name is None:
-                target_name = _find_single_owner_file_name(os.listdir(dir_fd), None)
-            if target_name is not None:
-                with contextlib.suppress(FileNotFoundError):
-                    if not stat.S_ISREG(
-                        os.stat(target_name, dir_fd=dir_fd, follow_symlinks=False).st_mode
-                    ):
-                        raise OSError(
-                            f"refusing to remove non-regular {target_name!r} in {detached}"
-                        )
-                    _retry_win_permission(functools.partial(os.unlink, target_name, dir_fd=dir_fd))
-        finally:
-            os.close(dir_fd)
-    else:  # Windows fallback (no pinned directory handles)
-        try:
-            st = os.lstat(detached)
-        except FileNotFoundError:
-            return
-        if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
-            raise NotADirectoryError(f"refusing to remove non-directory: {detached}")
-        target_name = expected_name
-        if target_name is None:
-            with contextlib.suppress(FileNotFoundError):
-                target_name = _find_single_owner_file_name(os.listdir(detached), None)
-        if target_name is not None:
-            file_path = detached / target_name
-            with contextlib.suppress(FileNotFoundError):
-                fst = os.lstat(file_path)
-                if _is_symlink_or_reparse_point(fst) or not stat.S_ISREG(fst.st_mode):
-                    raise OSError(f"refusing to remove non-regular {target_name!r} in {detached}")
-                _retry_win_permission(functools.partial(os.unlink, file_path))
+    try:
+        st = os.lstat(detached)
+    except FileNotFoundError:
+        return
+    if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(f"refusing to remove non-directory: {detached}")
+    target_name = expected_name
+    if target_name is None:
+        with contextlib.suppress(FileNotFoundError):
+            target_name = _find_single_owner_file_name(os.listdir(detached), None)
+    if target_name is not None:
+        file_path = detached / target_name
+        with contextlib.suppress(FileNotFoundError):
+            fst = os.lstat(file_path)
+            if _is_symlink_or_reparse_point(fst) or not stat.S_ISREG(fst.st_mode):
+                raise OSError(f"refusing to remove non-regular {target_name!r} in {detached}")
+            _retry_win_permission(functools.partial(os.unlink, file_path))
     with contextlib.suppress(FileNotFoundError):
         _retry_win_permission(functools.partial(os.rmdir, detached))
-
-
-def _lock_name_matches_lock_dir(
-    lock_path: Path, rec_lock_name: object, *, dir_dev: int, dir_ino: int
-) -> bool:
-    """Return `True` if `rec_lock_name` equals `lock_path.name` or is an `lstat` same-inode alias."""
-    if not _is_valid_lock_name(rec_lock_name):
-        return False
-    assert isinstance(rec_lock_name, str)
-    if rec_lock_name == lock_path.name:
-        return True
-    if dir_ino == 0:
-        return False
-    try:
-        st_alt = os.lstat(lock_path.parent / rec_lock_name)
-    except (OSError, ValueError):
-        return False
-    return (
-        not _is_symlink_or_reparse_point(st_alt)
-        and stat.S_ISDIR(st_alt.st_mode)
-        and (st_alt.st_dev, st_alt.st_ino) == (dir_dev, dir_ino)
-    )
-
-
-def _owner_lock_name_matches(lock_path: Path, locktmp: Path, rec_lock_name: object) -> bool:
-    """Return `True` if `rec_lock_name` matches `lock_path.name` or shares `locktmp`'s inode."""
-    if not _is_valid_lock_name(rec_lock_name):
-        return False
-    assert isinstance(rec_lock_name, str)
-    if rec_lock_name == lock_path.name:
-        return True
-    try:
-        alt_locktmp = lock_path.parent / f".{rec_lock_name}{_LOCKTMP_SUFFIX}"
-        st_locktmp = os.lstat(locktmp)
-        st_alt = os.lstat(alt_locktmp)
-    except (OSError, ValueError):
-        return False
-    if (
-        _is_symlink_or_reparse_point(st_locktmp)
-        or _is_symlink_or_reparse_point(st_alt)
-        or not stat.S_ISDIR(st_locktmp.st_mode)
-        or not stat.S_ISDIR(st_alt.st_mode)
-    ):
-        return False
-    return st_locktmp.st_ino != 0 and (st_locktmp.st_dev, st_locktmp.st_ino) == (
-        st_alt.st_dev,
-        st_alt.st_ino,
-    )
 
 
 #
@@ -1989,7 +1843,12 @@ def _parse_owner_record_with_detail(
     filename: str = "owner record",
     filename_token: str | None = None,
 ) -> tuple[dict[str, object] | None, str]:
-    """Parse and validate a `mkdir_lock/v1.x` owner JSON record."""
+    """
+    Parse and validate a `mkdir_lock/v1.x` owner JSON record.
+
+    `lock_name` is informational and optional on read (emitted by writers for human
+    readability, never a reason to reject a record if missing or renamed).
+    """
     try:
         decoded = cast(object, json.loads(raw.decode("utf-8")))
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -2006,8 +1865,6 @@ def _parse_owner_record_with_detail(
         return None, f"missing or invalid lock format in {filename}"
     if parsed_fmt[0] != _LOCK_FORMAT_MAJOR:
         return None, f"unsupported lock format {raw_fmt!r}"
-    if not _is_valid_lock_name(info.get("lock_name")):
-        return None, f"invalid lock_name in {filename}"
     tok = info.get("token")
     if not _is_valid_token(tok):
         return None, f"invalid token in {filename}"
@@ -2027,67 +1884,6 @@ def _parse_owner_record(
     return info
 
 
-def _read_regular_file_fd(
-    dir_fd: int,
-    name: str,
-    *,
-    raise_on_error: bool = False,
-) -> tuple[Literal["ok", "missing", "estale", "error"], bytes | None, os.stat_result | None, str]:
-    """Read a regular non-symlink file `<= _MAX_OWNER_BYTES` via `dir_fd` without blocking."""
-    try:
-        rec_fd = os.open(
-            name,
-            os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK,
-            dir_fd=dir_fd,
-        )
-    except FileNotFoundError:
-        return "missing", None, None, f"missing {name}"
-    except OSError as exc:
-        if exc.errno in _NOFOLLOW_OR_NONREG_ERRNOS:
-            return "error", None, None, f"invalid {name}"
-        if exc.errno == errno.ESTALE:
-            return "estale", None, None, f"stale file handle for {name}"
-        if raise_on_error:
-            raise
-        return "error", None, None, f"cannot open {name}: {exc}"
-    try:
-        st = os.fstat(rec_fd)
-        if not stat.S_ISREG(st.st_mode):
-            return "error", None, st, f"invalid {name}"
-        if st.st_size > _MAX_OWNER_BYTES:
-            return "error", None, st, f"{name} exceeds max size"
-        raw = bytearray()
-        while len(raw) <= _MAX_OWNER_BYTES and (chunk := os.read(rec_fd, 65_536)):
-            raw.extend(chunk)
-        if len(raw) > _MAX_OWNER_BYTES:
-            return "error", None, st, f"{name} exceeds max size"
-        return "ok", bytes(raw), st, ""
-    except OSError as exc:
-        if exc.errno == errno.ESTALE:
-            return "estale", None, None, f"stale file handle for {name}"
-        if raise_on_error:
-            raise
-        return "error", None, None, f"cannot read {name}: {exc}"
-    finally:
-        os.close(rec_fd)
-
-
-def _read_owner_file_fd(
-    dir_fd: int,
-    name: str,
-    *,
-    filename_token: str | None,
-    raise_on_error: bool = False,
-) -> tuple[Literal["ok", "missing", "estale", "error"], dict[str, object] | None, str]:
-    status, raw, _st, detail = _read_regular_file_fd(dir_fd, name, raise_on_error=raise_on_error)
-    if status != "ok" or raw is None:
-        return status, None, detail
-    info, parse_detail = _parse_owner_record_with_detail(
-        raw, filename=name, filename_token=filename_token
-    )
-    return ("ok", info, "") if info is not None else ("error", None, parse_detail)
-
-
 #
 # ---- Sidecar Pruning (Rule 5: `stage-<tok>/`, `retire-<id>.json`, `clean-<id>/`) ----
 
@@ -2095,45 +1891,8 @@ def _read_owner_file_fd(
 _SidecarVerdict = Literal["empty", "abandoned", "valid", "skip"]
 
 
-def _verify_sidecar_dir_fd(
-    dir_fd: int,
-    lock_path: Path,
-    locktmp: Path,
-    *,
-    kind: Literal["stage", "clean"],
-    suffix_token: str | None,
-) -> tuple[_SidecarVerdict, str | None]:
-    entries = os.listdir(dir_fd)
-    if not entries:
-        return "empty", None
-    if len(entries) != 1:
-        return "skip", None
-    entry = entries[0]
-    m = _OWNER_FILE_RE.fullmatch(entry)
-    if m is None:
-        return "skip", None
-    file_token = m.group(1)
-    if kind == "stage" and (suffix_token is None or file_token != suffix_token):
-        return "skip", None
-    if kind == "clean" and suffix_token is not None and file_token != suffix_token:
-        return "skip", None
-    rst = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
-    if not stat.S_ISREG(rst.st_mode):
-        return "skip", None
-    if rst.st_size == 0:
-        return "abandoned", entry
-    status, info, _detail = _read_owner_file_fd(dir_fd, entry, filename_token=file_token)
-    if status != "ok" or info is None:
-        return "skip", None
-    if not _owner_lock_name_matches(lock_path, locktmp, info.get("lock_name")):
-        return "skip", None
-    return "valid", entry
-
-
-def _verify_sidecar_dir_win(
+def _verify_sidecar_dir(
     dir_path: Path,
-    lock_path: Path,
-    locktmp: Path,
     *,
     kind: Literal["stage", "clean"],
     suffix_token: str | None,
@@ -2161,9 +1920,8 @@ def _verify_sidecar_dir_win(
         return "skip", None
     if kind == "clean" and suffix_token is not None and file_token != suffix_token:
         return "skip", None
-    rec_path = dir_path / entry
     try:
-        read_status, raw = _win_read_regular_file(rec_path, _MAX_OWNER_BYTES)
+        read_status, raw = _read_regular_file(dir_path / entry, _MAX_OWNER_BYTES)
         if read_status != "ok" or raw is None:
             return "skip", None
         live = os.lstat(dir_path)
@@ -2177,59 +1935,30 @@ def _verify_sidecar_dir_win(
         return "skip", None
     if len(raw) == 0:
         return "abandoned", entry
-    info = _parse_owner_record(raw, filename_token=file_token)
-    if info is None or not _owner_lock_name_matches(lock_path, locktmp, info.get("lock_name")):
+    if _parse_owner_record(raw, filename_token=file_token) is None:
         return "skip", None
     return "valid", entry
 
 
-def _remove_verified_cleanup_dir(
-    cleanup_path: Path,
-    lock_path: Path,
-    locktmp: Path,
-    *,
-    suffix_token: str | None,
-) -> bool:
-    if _PINNED_DIR_HANDLES:
-        try:
-            dir_fd = _open_dir_nofollow(cleanup_path)
-        except FileNotFoundError:
-            return False
-        try:
-            verdict, owner_entry = _verify_sidecar_dir_fd(
-                dir_fd, lock_path, locktmp, kind="clean", suffix_token=suffix_token
-            )
-            if verdict == "skip":
+def _remove_verified_cleanup_dir(cleanup_path: Path, *, suffix_token: str | None) -> bool:
+    verdict, owner_entry = _verify_sidecar_dir(
+        cleanup_path, kind="clean", suffix_token=suffix_token
+    )
+    if verdict == "skip":
+        return False
+    if verdict in {"valid", "abandoned"} and owner_entry is not None:
+        file_path = cleanup_path / owner_entry
+        with contextlib.suppress(FileNotFoundError):
+            fst = os.lstat(file_path)
+            if _is_symlink_or_reparse_point(fst) or not stat.S_ISREG(fst.st_mode):
                 return False
-            if verdict in {"valid", "abandoned"} and owner_entry is not None:
-                with contextlib.suppress(FileNotFoundError):
-                    if not stat.S_ISREG(
-                        os.stat(owner_entry, dir_fd=dir_fd, follow_symlinks=False).st_mode
-                    ):
-                        return False
-                    _retry_win_permission(functools.partial(os.unlink, owner_entry, dir_fd=dir_fd))
-        finally:
-            os.close(dir_fd)
-    else:  # Windows fallback
-        verdict, owner_entry = _verify_sidecar_dir_win(
-            cleanup_path, lock_path, locktmp, kind="clean", suffix_token=suffix_token
-        )
-        if verdict == "skip":
-            return False
-        if verdict in {"valid", "abandoned"} and owner_entry is not None:
-            file_path = cleanup_path / owner_entry
-            with contextlib.suppress(FileNotFoundError):
-                fst = os.lstat(file_path)
-                if _is_symlink_or_reparse_point(fst) or not stat.S_ISREG(fst.st_mode):
-                    return False
-                _retry_win_permission(functools.partial(os.unlink, file_path))
+            _retry_win_permission(functools.partial(os.unlink, file_path))
     with contextlib.suppress(FileNotFoundError):
         _retry_win_permission(functools.partial(os.rmdir, cleanup_path))
     return True
 
 
 def _prune_verified_sidecar_dir(
-    lock_path: Path,
     locktmp: Path,
     entry_path: Path,
     *,
@@ -2238,37 +1967,17 @@ def _prune_verified_sidecar_dir(
     retention_s: float,
     now_s: float,
 ) -> bool:
-    if _PINNED_DIR_HANDLES:
-        try:
-            dir_fd = _open_dir_nofollow(entry_path)
-        except FileNotFoundError:
-            return False
-        try:
-            fst = os.fstat(dir_fd)
-            if (now_s - fst.st_mtime) <= retention_s or not _dir_handle_matches_live_path(
-                entry_path, dir_fd, fst
-            ):
-                return False
-            verdict, _owner_entry = _verify_sidecar_dir_fd(
-                dir_fd, lock_path, locktmp, kind=kind, suffix_token=suffix_token
-            )
-        finally:
-            os.close(dir_fd)
-    else:
-        try:
-            st = os.lstat(entry_path)
-        except FileNotFoundError:
-            return False
-        if (
-            _is_symlink_or_reparse_point(st)
-            or not stat.S_ISDIR(st.st_mode)
-            or (now_s - st.st_mtime) <= retention_s
-        ):
-            return False
-        verdict, _owner_entry = _verify_sidecar_dir_win(
-            entry_path, lock_path, locktmp, kind=kind, suffix_token=suffix_token
-        )
-
+    try:
+        st = os.lstat(entry_path)
+    except FileNotFoundError:
+        return False
+    if (
+        _is_symlink_or_reparse_point(st)
+        or not stat.S_ISDIR(st.st_mode)
+        or (now_s - st.st_mtime) <= retention_s
+    ):
+        return False
+    verdict, _owner_entry = _verify_sidecar_dir(entry_path, kind=kind, suffix_token=suffix_token)
     if verdict == "skip":
         return False
     if verdict == "empty":
@@ -2277,7 +1986,7 @@ def _prune_verified_sidecar_dir(
             return True
         return False
     if kind == "clean":
-        return _remove_verified_cleanup_dir(entry_path, lock_path, locktmp, suffix_token=None)
+        return _remove_verified_cleanup_dir(entry_path, suffix_token=None)
     # Detach expired `stage-<token>/` into `clean-<id>/` BEFORE unlinking `owner-<token>.json`
     # so a paused acquirer can never publish an emptied `stage-<token>/` into `<lock>`.
     cleanup_path = locktmp / f"clean-{_new_lock_token()}"
@@ -2285,7 +1994,7 @@ def _prune_verified_sidecar_dir(
         _retry_win_permission(functools.partial(os.rename, entry_path, cleanup_path))
     except FileNotFoundError:
         return False
-    _remove_verified_cleanup_dir(cleanup_path, lock_path, locktmp, suffix_token=suffix_token)
+    _remove_verified_cleanup_dir(cleanup_path, suffix_token=suffix_token)
     return True
 
 
@@ -2296,41 +2005,12 @@ def _retire_receipt_age_s(st: os.stat_result, now_s: float) -> float:
 
 
 def _prune_verified_retire_file(
-    lock_path: Path,
     locktmp: Path,
     name: str,
     *,
     retention_s: float,
     now_s: float,
 ) -> bool:
-    if _PINNED_DIR_HANDLES:
-        try:
-            locktmp_fd = _open_dir_nofollow(locktmp)
-        except OSError:
-            return False
-        try:
-            lt_fst = os.fstat(locktmp_fd)
-            if not _dir_handle_matches_live_path(locktmp, locktmp_fd, lt_fst):
-                return False
-            status, raw, fst, _detail = _read_regular_file_fd(locktmp_fd, name)
-            if status != "ok" or raw is None or fst is None:
-                return False
-            if _retire_receipt_age_s(fst, now_s) <= retention_s:
-                return False
-            if raw:
-                info = _parse_owner_record(raw)
-                if info is None or not _owner_lock_name_matches(
-                    lock_path, locktmp, info.get("lock_name")
-                ):
-                    return False
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(name, dir_fd=locktmp_fd)
-                return True
-            return False
-        finally:
-            os.close(locktmp_fd)
-
-    # Windows fallback
     file_path = locktmp / name
     try:
         st = os.lstat(file_path)
@@ -2344,15 +2024,13 @@ def _prune_verified_retire_file(
     ):
         return False
     try:
-        read_status, raw = _win_read_regular_file(file_path, _MAX_OWNER_BYTES)
+        read_status, raw = _read_regular_file(file_path, _MAX_OWNER_BYTES)
     except OSError:
         return False
     if read_status != "ok" or raw is None:
         return False
-    if raw:
-        info = _parse_owner_record(raw)
-        if info is None or not _owner_lock_name_matches(lock_path, locktmp, info.get("lock_name")):
-            return False
+    if raw and _parse_owner_record(raw) is None:
+        return False
     try:
         cur = os.lstat(file_path)
     except OSError:
@@ -2372,19 +2050,6 @@ def _prune_verified_retire_file(
 
 def _list_locktmp_entries(locktmp: Path) -> tuple[Literal["ok", "absent", "error"], list[str]]:
     """List entry names inside `locktmp` without following symlinks or reparse points."""
-    if _PINNED_DIR_HANDLES:
-        try:
-            dir_fd = _open_dir_nofollow(locktmp)
-        except FileNotFoundError:
-            return "absent", []
-        except OSError:
-            return "error", []
-        try:
-            return "ok", os.listdir(dir_fd)
-        except OSError:
-            return "error", []
-        finally:
-            os.close(dir_fd)
     try:
         st = os.lstat(locktmp)
     except FileNotFoundError:
@@ -2465,7 +2130,6 @@ def _prune_expired_sidecars(
             processed += 1
             with contextlib.suppress(OSError):
                 if _prune_verified_sidecar_dir(
-                    lock_path,
                     locktmp,
                     entry_path,
                     kind=kind,
@@ -2482,7 +2146,6 @@ def _prune_expired_sidecars(
             processed += 1
             with contextlib.suppress(OSError):
                 if _prune_verified_retire_file(
-                    lock_path,
                     locktmp,
                     name,
                     retention_s=retention_s,
@@ -2654,194 +2317,17 @@ def _prepare_stage_dir(
 # ---- Lock Path Inspection (Rule 2) ----
 
 
-def _inspect_lock_path_posix(
-    lock_path: Path,
-    *,
-    raise_on_error: bool,
-    keep_fd: bool,
-    target_token: str | None = None,
-) -> tuple[_LockInspection, int]:
-    try:
-        dir_fd = _open_dir_nofollow(lock_path)
-    except FileNotFoundError:
-        return _LockInspection(kind="absent"), -1
-    except NotADirectoryError:
-        return _LockInspection(kind="not_a_dir", detail="lock path is not a directory"), -1
-    except OSError as exc:
-        if exc.errno in _NOFOLLOW_ERRNOS:
-            return _LockInspection(kind="not_a_dir", detail="lock path is a symlink"), -1
-        if raise_on_error:
-            raise
-        if exc.errno == errno.ESTALE:
-            return _LockInspection(kind="absent"), -1
-        return _LockInspection(kind="unexpected", detail=str(exc)), -1
-
-    handed_off = False
-
-    def _close_dir_fd() -> None:
-        nonlocal dir_fd
-        if dir_fd >= 0:
-            fd_c = dir_fd
-            dir_fd = -1
-            os.close(fd_c)
-
-    try:
-        fst = os.fstat(dir_fd)
-
-        def _is_live() -> bool:
-            return _dir_handle_matches_live_path(
-                lock_path, dir_fd, fst, raise_on_error=raise_on_error
-            )
-
-        def _still_same_inode() -> bool:
-            try:
-                live = os.lstat(lock_path)
-            except FileNotFoundError:
-                return False
-            except OSError:
-                if raise_on_error:
-                    raise
-                return False
-            return (
-                not _is_symlink_or_reparse_point(live)
-                and stat.S_ISDIR(live.st_mode)
-                and (live.st_dev, live.st_ino) == (fst.st_dev, fst.st_ino)
-            )
-
-        def _bad(detail: str) -> _LockInspection:
-            return _LockInspection(
-                "unexpected",
-                fst.st_dev,
-                fst.st_ino,
-                fst.st_mtime,
-                detail=detail,
-                uid=fst.st_uid,
-                gid=fst.st_gid,
-            )
-
-        last_detail = ""
-        for attempt in range(_INSPECT_TRANSITION_RETRIES):
-            try:
-                entries = os.listdir(dir_fd)
-            except OSError as exc:
-                if not _is_live():
-                    return _LockInspection(kind="absent"), -1
-                if raise_on_error:
-                    raise
-                if exc.errno == errno.ESTALE:
-                    return _LockInspection(kind="absent"), -1
-                return _bad(str(exc)), -1
-
-            if not _is_live():
-                return _LockInspection(kind="absent"), -1
-            if not entries:
-                return (
-                    _LockInspection(
-                        "empty",
-                        fst.st_dev,
-                        fst.st_ino,
-                        fst.st_mtime,
-                        uid=fst.st_uid,
-                        gid=fst.st_gid,
-                    ),
-                    -1,
-                )
-            if len(entries) > 1:
-                if target_token is not None:
-                    target_name = _owner_filename(target_token)
-                    if target_name in entries:
-                        entry = target_name
-                    else:
-                        other_owners = [n for n in entries if _OWNER_FILE_RE.fullmatch(n)]
-                        if other_owners:
-                            return _LockInspection(kind="absent"), -1
-                        return _bad(f"lock directory contains {len(entries)} entries"), -1
-                else:
-                    return _bad(f"lock directory contains {len(entries)} entries"), -1
-            else:
-                entry = entries[0]
-            m = _OWNER_FILE_RE.fullmatch(entry)
-            if m is None:
-                return _bad(f"unexpected entry {entry!r} in lock directory"), -1
-            filename_token = m.group(1)
-
-            try:
-                status, info, detail = _read_owner_file_fd(
-                    dir_fd,
-                    entry,
-                    filename_token=filename_token,
-                    raise_on_error=raise_on_error,
-                )
-            except OSError:
-                if not _is_live():
-                    return _LockInspection(kind="absent"), -1
-                raise
-
-            if not _is_live():
-                return _LockInspection(kind="absent"), -1
-
-            if status in {"missing", "estale"}:
-                last_detail = detail
-                if status == "estale" and raise_on_error:
-                    # Distinguish real in-flight retirement or stale READDIR cache from
-                    # an unreadable live entry; close dir_fd BEFORE rmdir (Guard #8).
-                    still_listed = False
-                    with contextlib.suppress(OSError):
-                        still_listed = entry in os.listdir(dir_fd)
-                    if still_listed:
-                        _close_dir_fd()
-                        if _try_rmdir_empty_lock(lock_path) or not _still_same_inode():
-                            return _LockInspection(kind="absent"), -1
-                        raise OSError(errno.ESTALE, detail, entry)
-                if attempt + 1 < _INSPECT_TRANSITION_RETRIES:
-                    continue
-                # Stale READDIR cache may still list a retired file: close dir_fd first
-                # (Guard #8); safe rmdir fails atomically with ENOTEMPTY if live.
-                _close_dir_fd()
-                if _try_rmdir_empty_lock(lock_path) or not _still_same_inode():
-                    return _LockInspection(kind="absent"), -1
-                if status == "estale" and raise_on_error:
-                    raise OSError(errno.ESTALE, detail, entry)
-                return _bad(last_detail), -1
-
-            if status != "ok" or info is None:
-                return _bad(detail), -1
-            if not _lock_name_matches_lock_dir(
-                lock_path, info.get("lock_name"), dir_dev=fst.st_dev, dir_ino=fst.st_ino
-            ):
-                return _bad(f"lock_name mismatch in {entry}"), -1
-
-            insp = _LockInspection(
-                "valid",
-                fst.st_dev,
-                fst.st_ino,
-                fst.st_mtime,
-                info=info,
-                owner_file=entry,
-                uid=fst.st_uid,
-                gid=fst.st_gid,
-            )
-            if keep_fd:
-                handed_off = True
-                return insp, dir_fd
-            return insp, -1
-        return _bad(last_detail or "lock directory changed repeatedly during inspection"), -1
-    except FileNotFoundError:
-        return _LockInspection(kind="absent"), -1
-    except OSError as exc:
-        if raise_on_error:
-            raise
-        if exc.errno == errno.ESTALE:
-            return _LockInspection(kind="absent"), -1
-        return _LockInspection(kind="unexpected", detail=str(exc)), -1
-    finally:
-        if not handed_off:
-            _close_dir_fd()
-
-
-def _inspect_lock_path_win(
-    lock_path: Path, *, raise_on_error: bool, target_token: str | None = None
+def _inspect_lock_path(
+    lock_path: Path, *, raise_on_error: bool = False, target_token: str | None = None
 ) -> _LockInspection:
+    """
+    Inspect `lock_path` into `"absent"`, `"not_a_dir"`, `"empty"`, `"valid"`, or `"unexpected"`.
+
+    Unified path-based implementation across POSIX, macOS, and Windows: refuses symlinks
+    and reparse points via `os.lstat`, reads `owner-<token>.json` through `_read_regular_file`
+    (`O_NOFOLLOW | O_NONBLOCK` on POSIX, `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` on
+    Windows), and retries bounded in-flight transitions and Windows `STATUS_DELETE_PENDING`.
+    """
     st: os.stat_result | None = None
     for dp_attempt in range(_WIN_DELETE_PENDING_RETRIES):
         try:
@@ -2849,6 +2335,8 @@ def _inspect_lock_path_win(
             break
         except FileNotFoundError:
             return _LockInspection(kind="absent")
+        except NotADirectoryError:
+            return _LockInspection(kind="not_a_dir", detail="lock path is not a directory")
         except PermissionError as exc:
             if sys.platform == "win32" and dp_attempt + 1 < _WIN_DELETE_PENDING_RETRIES:
                 time.sleep(_WIN_RETRY_POLL_S)
@@ -2857,8 +2345,12 @@ def _inspect_lock_path_win(
                 raise
             return _LockInspection(kind="unexpected", detail=str(exc))
         except OSError as exc:
+            if exc.errno in _NOFOLLOW_ERRNOS:
+                return _LockInspection(kind="not_a_dir", detail="lock path is a symlink")
             if raise_on_error:
                 raise
+            if exc.errno == errno.ESTALE:
+                return _LockInspection(kind="absent")
             return _LockInspection(kind="unexpected", detail=str(exc))
     assert st is not None
 
@@ -2880,7 +2372,7 @@ def _inspect_lock_path_win(
             return False
         return st.st_ino == 0 or (live.st_dev, live.st_ino) == (st.st_dev, st.st_ino)
 
-    def _win_bad(detail: str) -> _LockInspection:
+    def _bad(detail: str) -> _LockInspection:
         return _LockInspection(
             "unexpected",
             st.st_dev,
@@ -2893,10 +2385,10 @@ def _inspect_lock_path_win(
 
     last_detail = ""
     for attempt in range(_INSPECT_TRANSITION_RETRIES):
-        entries_win: list[str] | None = None
+        entries: list[str] | None = None
         for dp_attempt in range(_WIN_DELETE_PENDING_RETRIES):
             try:
-                entries_win = os.listdir(lock_path)
+                entries = os.listdir(lock_path)
                 break
             except FileNotFoundError:
                 return _LockInspection(kind="absent")
@@ -2910,18 +2402,20 @@ def _inspect_lock_path_win(
                     return _LockInspection(kind="absent")
                 if raise_on_error:
                     raise
-                return _win_bad(str(exc))
+                return _bad(str(exc))
             except OSError as exc:
                 if not _still_same_dir():
                     return _LockInspection(kind="absent")
                 if raise_on_error:
                     raise
-                return _win_bad(str(exc))
-        assert entries_win is not None
+                if exc.errno == errno.ESTALE:
+                    return _LockInspection(kind="absent")
+                return _bad(str(exc))
+        assert entries is not None
 
         if not _still_same_dir():
             return _LockInspection(kind="absent")
-        if not entries_win:
+        if not entries:
             return _LockInspection(
                 "empty",
                 st.st_dev,
@@ -2930,40 +2424,41 @@ def _inspect_lock_path_win(
                 uid=st.st_uid,
                 gid=st.st_gid,
             )
-        if len(entries_win) > 1:
+        if len(entries) > 1:
             if target_token is not None:
                 target_name = _owner_filename(target_token)
-                if target_name in entries_win:
+                if target_name in entries:
                     entry = target_name
                 else:
-                    other_owners = [n for n in entries_win if _OWNER_FILE_RE.fullmatch(n)]
-                    if other_owners:
+                    if any(_OWNER_FILE_RE.fullmatch(n) for n in entries):
                         return _LockInspection(kind="absent")
-                    return _win_bad(f"lock directory contains {len(entries_win)} entries")
+                    return _bad(f"lock directory contains {len(entries)} entries")
             else:
-                return _win_bad(f"lock directory contains {len(entries_win)} entries")
+                return _bad(f"lock directory contains {len(entries)} entries")
         else:
-            entry = entries_win[0]
+            entry = entries[0]
+
         m = _OWNER_FILE_RE.fullmatch(entry)
         if m is None:
-            return _win_bad(f"unexpected entry {entry!r} in lock directory")
+            return _bad(f"unexpected entry {entry!r} in lock directory")
         filename_token = m.group(1)
         rec_path = lock_path / entry
+
         raw: bytes | None = None
         read_error: OSError | None = None
         bad_result: _LockInspection | None = None
         for dp_attempt in range(_WIN_DELETE_PENDING_RETRIES):
             try:
-                read_status, read_bytes = _win_read_regular_file(rec_path, _MAX_OWNER_BYTES)
+                read_status, read_bytes = _read_regular_file(rec_path, _MAX_OWNER_BYTES)
                 if read_status == "invalid":
                     if not _still_same_dir():
                         return _LockInspection(kind="absent")
-                    bad_result = _win_bad(f"invalid {entry}")
+                    bad_result = _bad(f"invalid {entry}")
                     break
                 if read_status == "oversized":
                     if not _still_same_dir():
                         return _LockInspection(kind="absent")
-                    bad_result = _win_bad(f"{entry} exceeds max size")
+                    bad_result = _bad(f"{entry} exceeds max size")
                     break
                 raw = read_bytes
                 break
@@ -2989,7 +2484,7 @@ def _inspect_lock_path_win(
                 continue
             if _try_rmdir_empty_lock(lock_path) or not _still_same_dir():
                 return _LockInspection(kind="absent")
-            return _win_bad(f"missing {entry}")
+            return _bad(f"missing {entry}")
         if read_error is not None:
             if not _still_same_dir():
                 return _LockInspection(kind="absent")
@@ -3009,30 +2504,25 @@ def _inspect_lock_path_win(
                     return _LockInspection(kind="absent")
                 if raise_on_error:
                     raise read_error
-                return _win_bad(last_detail)
+                return _bad(last_detail)
             if read_error.errno in _NOFOLLOW_OR_NONREG_ERRNOS:
-                return _win_bad(f"invalid {entry}")
+                return _bad(f"invalid {entry}")
             if raise_on_error:
                 raise read_error
-            return _win_bad(str(read_error))
+            return _bad(str(read_error))
 
         assert raw is not None
         if len(raw) > _MAX_OWNER_BYTES:
             if not _still_same_dir():
                 return _LockInspection(kind="absent")
-            return _win_bad(f"{entry} exceeds max size")
+            return _bad(f"{entry} exceeds max size")
         info, parse_detail = _parse_owner_record_with_detail(
             raw, filename=entry, filename_token=filename_token
         )
         if not _still_same_dir():
             return _LockInspection(kind="absent")
-
         if info is None:
-            return _win_bad(parse_detail)
-        if not _lock_name_matches_lock_dir(
-            lock_path, info.get("lock_name"), dir_dev=st.st_dev, dir_ino=st.st_ino
-        ):
-            return _win_bad(f"lock_name mismatch in {entry}")
+            return _bad(parse_detail)
         return _LockInspection(
             "valid",
             st.st_dev,
@@ -3043,45 +2533,7 @@ def _inspect_lock_path_win(
             uid=st.st_uid,
             gid=st.st_gid,
         )
-    return _win_bad(last_detail or "lock directory changed repeatedly during inspection")
-
-
-def _inspect_lock_path_pinned(
-    lock_path: Path,
-    *,
-    raise_on_error: bool = False,
-    keep_fd: bool = False,
-    target_token: str | None = None,
-) -> tuple[_LockInspection, int]:
-    """
-    Inspect `lock_path` into `"absent"`, `"not_a_dir"`, `"empty"`, `"valid"`, or `"unexpected"`.
-
-    When `keep_fd=True` on POSIX and `kind == "valid"`, returns `(inspection, dir_fd)` with
-    the pinned directory descriptor still open (caller owns closing it); otherwise returns
-    `(inspection, -1)`.
-    """
-    if _PINNED_DIR_HANDLES:
-        return _inspect_lock_path_posix(
-            lock_path,
-            raise_on_error=raise_on_error,
-            keep_fd=keep_fd,
-            target_token=target_token,
-        )
-    return (
-        _inspect_lock_path_win(lock_path, raise_on_error=raise_on_error, target_token=target_token),
-        -1,
-    )
-
-
-def _inspect_lock_path(
-    lock_path: Path, *, raise_on_error: bool = False, target_token: str | None = None
-) -> _LockInspection:
-    insp, dir_fd = _inspect_lock_path_pinned(
-        lock_path, raise_on_error=raise_on_error, target_token=target_token
-    )
-    if dir_fd >= 0:
-        os.close(dir_fd)
-    return insp
+    return _bad(last_detail or "lock directory changed repeatedly during inspection")
 
 
 #
@@ -3272,94 +2724,38 @@ def _format_timeout_message(
 # ---- Unified Retirement Protocol (Rule 4) ----
 
 
-def _check_release_inspection(
-    path: Path,
-    insp: _LockInspection,
-    *,
-    token: str,
-    expected_dev: int | None,
-    expected_ino: int | None,
-) -> bool:
+def _check_release_inspection(path: Path, insp: _LockInspection, *, token: str) -> bool:
     if insp.kind in {"absent", "empty"}:
-        # An empty directory at `path` (even with the same inode) means `owner-<token>.json`
-        # was already retired: report False (`LockLostError`), never `OSError`.
+        # An empty directory at `path` means `owner-<token>.json` was already retired:
+        # report False (`LockLostError`), never `OSError`.
         return False
     if insp.kind == "not_a_dir":
         raise NotADirectoryError(f"refusing to release lock path {path}: {insp.detail}")
     if insp.kind == "unexpected":
-        if (
-            expected_dev is not None
-            and expected_ino is not None
-            and insp.ino != 0
-            and (insp.dev, insp.ino) != (expected_dev, expected_ino)
-        ):
-            return False
         raise OSError(f"refusing to release lock path {path}: {insp.detail}")
-    if (
-        expected_dev is not None
-        and expected_ino is not None
-        and (insp.dev, insp.ino) != (expected_dev, expected_ino)
-    ):
-        return False
     return insp.token == token
 
 
-def _verify_retire_receipt(lock_path: Path, locktmp: Path, retire_name: str, *, token: str) -> bool:
+def _verify_retire_receipt(locktmp: Path, retire_name: str, *, token: str) -> bool:
     """Return `True` if `.<name>.locktmp/<retire_name>` is our lost-reply retirement receipt."""
-    if _PINNED_DIR_HANDLES:
-        try:
-            lt_fd = _open_dir_nofollow(locktmp)
-        except OSError:
-            return False
-        try:
-            fst = os.fstat(lt_fd)
-            if not _dir_handle_matches_live_path(locktmp, lt_fd, fst):
-                return False
-            status, raw, _st, _detail = _read_regular_file_fd(lt_fd, retire_name)
-            if status != "ok" or raw is None:
-                return False
-        finally:
-            os.close(lt_fd)
-        info = _parse_owner_record(raw)
-        return (
-            info is not None
-            and info.get("token") == token
-            and _owner_lock_name_matches(lock_path, locktmp, info.get("lock_name"))
-        )
-
-    retire_path = locktmp / retire_name
     try:
-        read_status, raw = _win_read_regular_file(retire_path, _MAX_OWNER_BYTES)
+        st_lt = os.lstat(locktmp)
+    except OSError:
+        return False
+    if _is_symlink_or_reparse_point(st_lt) or not stat.S_ISDIR(st_lt.st_mode):
+        return False
+    try:
+        read_status, raw = _read_regular_file(locktmp / retire_name, _MAX_OWNER_BYTES)
     except OSError:
         return False
     if read_status != "ok" or raw is None:
         return False
     info = _parse_owner_record(raw)
-    return (
-        info is not None
-        and info.get("token") == token
-        and _owner_lock_name_matches(lock_path, locktmp, info.get("lock_name"))
-    )
+    return info is not None and info.get("token") == token
 
 
-def _unlink_retire_receipt(locktmp: Path, retire_name: str, *, locktmp_fd: int) -> None:
-    """Unlink `retire-<attempt_id>.json` via `dir_fd` on POSIX or path on Windows."""
-    if _PINNED_DIR_HANDLES:
-        if locktmp_fd >= 0:
-            with contextlib.suppress(FileNotFoundError, OSError):
-                os.unlink(retire_name, dir_fd=locktmp_fd)
-            return
-        try:
-            fresh_fd = _open_dir_nofollow(locktmp)
-        except OSError:
-            return
-        try:
-            with contextlib.suppress(FileNotFoundError, OSError):
-                os.unlink(retire_name, dir_fd=fresh_fd)
-        finally:
-            os.close(fresh_fd)
-        return
-
+def _unlink_retire_receipt(locktmp: Path, retire_name: str) -> None:
+    """Best-effort unlink of `retire-<attempt_id>.json` inside `.<name>.locktmp/`."""
     with contextlib.suppress(FileNotFoundError, OSError):
         _retry_win_permission(functools.partial(os.unlink, locktmp / retire_name))
 
@@ -3422,7 +2818,6 @@ def _retire_via_direct_unlink(
     path: Path,
     *,
     owner_name: str,
-    lock_fd: int,
     effective_deadline: float,
 ) -> bool:
     """
@@ -3430,22 +2825,15 @@ def _retire_via_direct_unlink(
     our exact token-named `<lock>/owner-<token>.json`, then attempt `rmdir(<lock>)`.
     """
     try:
-        if _PINNED_DIR_HANDLES and lock_fd >= 0:
-            os.unlink(owner_name, dir_fd=lock_fd)
-        else:
-            st_lock = os.lstat(path)
-            if _is_symlink_or_reparse_point(st_lock) or not stat.S_ISDIR(st_lock.st_mode):
-                raise NotADirectoryError(f"refusing to release lock path {path}: not a directory")
-            _retry_win_permission(
-                functools.partial(os.unlink, path / owner_name),
-                deadline=effective_deadline,
-            )
+        st_lock = os.lstat(path)
+        if _is_symlink_or_reparse_point(st_lock) or not stat.S_ISDIR(st_lock.st_mode):
+            raise NotADirectoryError(f"refusing to release lock path {path}: not a directory")
+        _retry_win_permission(
+            functools.partial(os.unlink, path / owner_name),
+            deadline=effective_deadline,
+        )
     except FileNotFoundError:
         return False
-    finally:
-        if lock_fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(lock_fd)
     _finalize_lock_dir_after_retire(
         path, owner_name=owner_name, effective_deadline=effective_deadline
     )
@@ -3456,19 +2844,18 @@ def _retire_lock(
     path: Path,
     *,
     token: str,
-    expected_dev: int | None,
-    expected_ino: int | None,
     retry_deadline: float | None = None,
 ) -> bool:
     """
     Unified retirement protocol (Rule 4) for `MkdirLock.release()`, `release_mkdir_lock()`,
     and dead-owner reclaim.
 
-    Moves `<lock>/owner-<token>.json` to `.<name>.locktmp/retire-<attempt_id>.json`, closes
-    `lock_fd` before calling `os.rmdir(<lock>)`, unlinks the receipt, closes `locktmp_fd`
-    before trying `os.rmdir(.<name>.locktmp)`, and returns `True` iff this caller won.
-    Falls back to direct token-safe `unlink` + `rmdir` if `.<name>.locktmp/` cannot be
-    created or entered due to `ENOSPC`/`EDQUOT`/`EACCES`/`EPERM`.
+    Moves `<lock>/owner-<token>.json` to `.<name>.locktmp/retire-<attempt_id>.json`,
+    removes `<lock>` when empty, unlinks the receipt, removes `.<name>.locktmp/` when
+    empty, and returns `True` iff this caller won. Token-named paths eliminate ABA races
+    across remounts and inode reloads without `(st_dev, st_ino)` release binding. Falls
+    back to direct token-safe `unlink` + `rmdir` if `.<name>.locktmp/` cannot be created
+    or entered due to `ENOSPC`/`EDQUOT`/`EACCES`/`EPERM`.
     """
     with _serialize_in_process_release(path):
         now_mono = time.monotonic()
@@ -3478,143 +2865,70 @@ def _retire_lock(
         attempt_id = _new_lock_token()
         retire_name = f"retire-{attempt_id}.json"
         locktmp = _locktmp_dir(path)
-        bound_dev = expected_dev
-        bound_ino = expected_ino
         vanish_retries = 0
-
-        def _still_ours(cur: _LockInspection) -> bool:
-            return _check_release_inspection(
-                path,
-                cur,
-                token=token,
-                expected_dev=bound_dev if bound_ino else expected_dev,
-                expected_ino=bound_ino if bound_ino else expected_ino,
-            )
-
-        lock_fd = -1
-        locktmp_fd = -1
-
-        def _close_fds() -> None:
-            nonlocal lock_fd, locktmp_fd
-            try:
-                if lock_fd >= 0:
-                    fd_c = lock_fd
-                    lock_fd = -1
-                    os.close(fd_c)
-            finally:
-                if locktmp_fd >= 0:
-                    fd_c = locktmp_fd
-                    locktmp_fd = -1
-                    os.close(fd_c)
 
         try:
             while True:
-                _close_fds()
-                if _PINNED_DIR_HANDLES:
-                    insp, lock_fd = _inspect_lock_path_pinned(
-                        path, raise_on_error=True, keep_fd=True, target_token=token
-                    )
-                else:
-                    insp = _retry_win_permission(
-                        functools.partial(
-                            _inspect_lock_path, path, raise_on_error=True, target_token=token
-                        ),
-                        deadline=effective_deadline,
-                    )
-                if not _still_ours(insp):
+                insp = _retry_win_permission(
+                    functools.partial(
+                        _inspect_lock_path, path, raise_on_error=True, target_token=token
+                    ),
+                    deadline=effective_deadline,
+                )
+                if not _check_release_inspection(path, insp, token=token):
                     return False
-                if bound_dev is None and bound_ino is None and insp.ino != 0:
-                    bound_dev, bound_ino = insp.dev, insp.ino
 
-                # Ensure and pin `.<name>.locktmp/`.
                 try:
-                    if _PINNED_DIR_HANDLES:
-                        locktmp, locktmp_fd = _ensure_and_pin_locktmp_fd(path)
-                    else:
-                        locktmp = _ensure_locktmp_dir(path)
+                    locktmp = _ensure_locktmp_dir(path)
                 except OSError as exc:
                     if exc.errno in _SPACE_EXHAUSTED_ERRNOS:
-                        fd_for_unlink = lock_fd
-                        lock_fd = -1
                         return _retire_via_direct_unlink(
                             path,
                             owner_name=owner_name,
-                            lock_fd=fd_for_unlink,
                             effective_deadline=effective_deadline,
                         )
                     if _is_transient_denial(exc) and time.monotonic() < effective_deadline:
-                        _close_fds()
                         _try_remove_empty_locktmp(path)
                         time.sleep(
                             min(_WIN_RETRY_POLL_S, max(0.0, effective_deadline - time.monotonic()))
                         )
                         continue
                     if exc.errno in _LOCKTMP_FALLBACK_ERRNOS:
-                        fd_for_unlink = lock_fd
-                        lock_fd = -1
                         return _retire_via_direct_unlink(
                             path,
                             owner_name=owner_name,
-                            lock_fd=fd_for_unlink,
                             effective_deadline=effective_deadline,
                         )
                     raise
 
                 # Best-effort timestamp refresh before retire rename so receipts stay fresh.
-                _touch_owner_file_best_effort(path, owner_name, lock_fd=lock_fd)
+                _touch_owner_file_best_effort(path, owner_name)
 
                 try:
-                    if _PINNED_DIR_HANDLES:
-                        os.rename(
-                            owner_name,
-                            retire_name,
-                            src_dir_fd=lock_fd,
-                            dst_dir_fd=locktmp_fd,
+                    # Verify neither endpoint became a symlink/reparse point right before rename.
+                    st_lock = os.lstat(path)
+                    if _is_symlink_or_reparse_point(st_lock) or not stat.S_ISDIR(st_lock.st_mode):
+                        raise NotADirectoryError(
+                            f"refusing to release lock path {path}: not a directory"
                         )
-                    else:
-                        # Windows: verify neither endpoint became a symlink/reparse point.
-                        st_lock = os.lstat(path)
-                        if _is_symlink_or_reparse_point(st_lock) or not stat.S_ISDIR(
-                            st_lock.st_mode
-                        ):
-                            raise NotADirectoryError(
-                                f"refusing to release lock path {path}: not a directory"
-                            )
-                        if bound_ino and (st_lock.st_dev, st_lock.st_ino) != (
-                            bound_dev,
-                            bound_ino,
-                        ):
-                            return False
-                        st_lt = os.lstat(locktmp)
-                        if _is_symlink_or_reparse_point(st_lt) or not stat.S_ISDIR(st_lt.st_mode):
-                            raise NotADirectoryError(
-                                f"lock administration path is not a directory: {locktmp}"
-                            )
-                        os.rename(path / owner_name, locktmp / retire_name)
+                    st_lt = os.lstat(locktmp)
+                    if _is_symlink_or_reparse_point(st_lt) or not stat.S_ISDIR(st_lt.st_mode):
+                        raise NotADirectoryError(
+                            f"lock administration path is not a directory: {locktmp}"
+                        )
+                    os.rename(path / owner_name, locktmp / retire_name)
                 except OSError as exc:
                     if exc.errno in _SPACE_EXHAUSTED_ERRNOS:
-                        if _verify_retire_receipt(path, locktmp, retire_name, token=token):
-                            if locktmp_fd >= 0:
-                                fd_c = locktmp_fd
-                                locktmp_fd = -1
-                                os.close(fd_c)
+                        if _verify_retire_receipt(locktmp, retire_name, token=token):
                             break
-                        if locktmp_fd >= 0:
-                            fd_c = locktmp_fd
-                            locktmp_fd = -1
-                            os.close(fd_c)
-                        fd_for_unlink = lock_fd
-                        lock_fd = -1
                         return _retire_via_direct_unlink(
                             path,
                             owner_name=owner_name,
-                            lock_fd=fd_for_unlink,
                             effective_deadline=effective_deadline,
                         )
                     if _is_transient_denial(exc):
                         if (remaining := effective_deadline - time.monotonic()) <= 0:
                             raise
-                        _close_fds()
                         _try_remove_empty_locktmp(path)
                         time.sleep(min(_WIN_RETRY_POLL_S, remaining))
                         continue
@@ -3622,15 +2936,10 @@ def _retire_lock(
                         sys.platform == "win32" and isinstance(exc, FileExistsError)
                     ):
                         # Guard #1 & #4: check lost-reply receipt first, else re-inspect <lock>.
-                        if _verify_retire_receipt(path, locktmp, retire_name, token=token):
-                            if locktmp_fd >= 0:
-                                fd_c = locktmp_fd
-                                locktmp_fd = -1
-                                os.close(fd_c)
+                        if _verify_retire_receipt(locktmp, retire_name, token=token):
                             break
-                        _close_fds()
                         fresh = _inspect_lock_path(path, raise_on_error=True, target_token=token)
-                        if _still_ours(fresh):
+                        if _check_release_inspection(path, fresh, token=token):
                             vanish_retries += 1
                             if vanish_retries >= _LOCKTMP_RACE_RETRIES:
                                 raise OSError(
@@ -3645,11 +2954,6 @@ def _retire_lock(
                     raise
                 break
 
-            # Step 7 (Guard #8): close `lock_fd` BEFORE calling `os.rmdir(path)`.
-            if lock_fd >= 0:
-                fd_c = lock_fd
-                lock_fd = -1
-                os.close(fd_c)
             leftover_error: _ForeignEntriesLeftoverError | None = None
             try:
                 _finalize_lock_dir_after_retire(
@@ -3658,37 +2962,19 @@ def _retire_lock(
             except _ForeignEntriesLeftoverError as exc:
                 leftover_error = exc
 
-            # Step 8 (Guard #8): unlink receipt via `locktmp_fd`, then close `locktmp_fd`
-            # BEFORE `_try_remove_empty_locktmp(path)`.
-            _unlink_retire_receipt(locktmp, retire_name, locktmp_fd=locktmp_fd)
-            if locktmp_fd >= 0:
-                fd_c = locktmp_fd
-                locktmp_fd = -1
-                os.close(fd_c)
+            _unlink_retire_receipt(locktmp, retire_name)
             _try_remove_empty_locktmp(path)
             if leftover_error is not None:
                 raise leftover_error
             return True
         finally:
-            _close_fds()
             _try_remove_empty_locktmp(path)
 
 
-def _release_checked(
-    path: Path,
-    *,
-    token: str,
-    expected_dev: int | None,
-    expected_ino: int | None,
-) -> bool:
+def _release_checked(path: Path, *, token: str) -> bool:
     """`_retire_lock()` with the cross-user hint attached to POSIX `PermissionError`."""
     try:
-        return _retire_lock(
-            path,
-            token=token,
-            expected_dev=expected_dev,
-            expected_ino=expected_ino,
-        )
+        return _retire_lock(path, token=token)
     except PermissionError as exc:
         if sys.platform == "win32":
             raise
@@ -3726,13 +3012,7 @@ def _reclaim_dead_lock(
     ):
         return "denied"
     try:
-        retired = _retire_lock(
-            lock_path,
-            token=token,
-            expected_dev=inspection.dev if inspection.ino != 0 else None,
-            expected_ino=inspection.ino if inspection.ino != 0 else None,
-            retry_deadline=deadline,
-        )
+        retired = _retire_lock(lock_path, token=token, retry_deadline=deadline)
     except OSError as exc:
         log.debug("Could not retire dead lock %s (token=%s): %s", lock_path, token, exc)
         if (
@@ -3776,9 +3056,7 @@ def _reconcile_lost_rename(
             and (insp.dev, insp.ino) == (stage_stat.st_dev, stage_stat.st_ino)
         )
         if insp.kind == "valid":
-            if insp.token == token and (stage_stat.st_ino == 0 or same_inode):
-                return insp
-            return None
+            return insp if insp.token == token else None
         if insp.kind != "unexpected" or not same_inode:
             return None
         if attempt + 1 < _RECONCILE_ATTEMPTS:
@@ -3867,19 +3145,13 @@ def _build_timeout_error(state: _AcquireState, insp: _LockInspection | None) -> 
     )
 
 
-def _finish_acquisition(state: _AcquireState, dev: int, ino: int) -> MkdirLock:
+def _finish_acquisition(state: _AcquireState) -> MkdirLock:
     """
     Complete post-commit handoff while keeping `state.rename_attempted = True` armed so any
     exception or interrupt before `acquire_mkdir_lock()` returns enters outer rollback.
     """
     state.stage_consumed = True
-    lease = MkdirLock(
-        lock_path=state.path,
-        token=state.token,
-        dev=dev,
-        ino=ino,
-        pid=os.getpid(),
-    )
+    lease = MkdirLock(lock_path=state.path, token=state.token)
     now_s: float | None = None
     if _touch_dir_nofollow(state.path):
         with contextlib.suppress(OSError):
@@ -3890,16 +3162,10 @@ def _finish_acquisition(state: _AcquireState, dev: int, ino: int) -> MkdirLock:
 
 
 def _rollback_failed_acquire(state: _AcquireState, exc: BaseException) -> None:
-    assert state.stage_stat is not None
     cleanup_error: OSError | None = None
     for attempt in range(_RECONCILE_ATTEMPTS):
         try:
-            _release_checked(
-                state.path,
-                token=state.token,
-                expected_dev=state.stage_stat.st_dev if state.stage_stat.st_ino != 0 else None,
-                expected_ino=state.stage_stat.st_ino if state.stage_stat.st_ino != 0 else None,
-            )
+            _release_checked(state.path, token=state.token)
             cleanup_error = None
             break
         except OSError as release_exc:
@@ -3917,15 +3183,7 @@ def _rollback_failed_acquire(state: _AcquireState, exc: BaseException) -> None:
 
 
 def _is_own_committed_inspection(state: _AcquireState, insp: _LockInspection) -> bool:
-    assert state.stage_stat is not None
-    return (
-        insp.kind == "valid"
-        and insp.token == state.token
-        and (
-            state.stage_stat.st_ino == 0
-            or (insp.dev, insp.ino) == (state.stage_stat.st_dev, state.stage_stat.st_ino)
-        )
-    )
+    return insp.kind == "valid" and insp.token == state.token
 
 
 def _try_commit_stage(
@@ -4150,10 +3408,7 @@ def acquire_mkdir_lock(
 
             outcome, insp = _try_commit_stage(state)
             if outcome == "committed":
-                assert state.stage_stat is not None
-                dev = insp.dev if insp is not None else state.stage_stat.st_dev
-                ino = insp.ino if insp is not None else state.stage_stat.st_ino
-                return _finish_acquisition(state, dev, ino)
+                return _finish_acquisition(state)
             if outcome == "restage":
                 if time.monotonic() >= state.deadline:
                     raise _build_timeout_error(state, None) from None
@@ -4215,7 +3470,7 @@ def release_mkdir_lock(lock_path: str | os.PathLike[str], *, token: str) -> bool
     path = _validate_lock_path(lock_path)
     if not _is_valid_token(token):
         raise ValueError(f"invalid lock token: {token!r}")
-    return _release_checked(path, token=token, expected_dev=None, expected_ino=None)
+    return _release_checked(path, token=token)
 
 
 @contextlib.contextmanager
