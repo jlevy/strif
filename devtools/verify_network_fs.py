@@ -42,7 +42,7 @@ import tempfile
 import time
 import traceback
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import asdict, dataclass
 from multiprocessing.process import BaseProcess
 from pathlib import Path
@@ -306,7 +306,7 @@ _TRACED_CALLS = ("mkdir", "rename", "rmdir", "lstat", "listdir", "unlink", "open
 
 
 @contextlib.contextmanager
-def _trace_os_calls(trace: list[tuple[float, float, str]]) -> Iterator[None]:
+def _trace_os_calls(trace: list[tuple[float, float, str]]) -> Generator[None]:
     """Record (start, seconds, description) of the filesystem calls made in this process."""
     originals = {name: getattr(os, name) for name in _TRACED_CALLS}
     began = time.monotonic()

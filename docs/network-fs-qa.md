@@ -66,7 +66,10 @@ sudo python3 devtools/netfs/multihost_lab.py run all
 ```
 
 `build` is needed once and takes a few minutes.
-KVM is used when `/dev/kvm` is available.
+It installs the current Ubuntu 24.04 hardware-enablement kernel.
+NFS client behavior changes between kernels, so test another with
+`build --kernel linux-image-virtual` and a separate `--lab-dir`. KVM is used when
+`/dev/kvm` is available.
 Without it the VMs are emulated: results are still valid, but timings are not
 meaningful.
 

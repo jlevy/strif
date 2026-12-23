@@ -127,7 +127,6 @@ diagnose() {
     sudo dmesg | grep -iE 'nfs|rpc|lockd|cifs|smb' | tail -n 40 || true
     if [ "$kind" = smb ]; then sudo sh -c "tail -n 40 $smb/log.*" || true; fi
     if [ "$kind" = nfs ]; then
-        uname -r
         sudo bash -c 'head -n 40 /proc/fs/nfsd/clients/*/{info,states}' || true
         nfsstat -c || true
     fi
@@ -144,6 +143,7 @@ nfs:all | smb:all)
     }
     trap finish EXIT
     "${kind}_down"
+    uname -r
     "${kind}_up"
     "${kind}_test"
     ;;

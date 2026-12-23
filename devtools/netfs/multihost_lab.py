@@ -36,8 +36,11 @@ from typing import final
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
+MIRROR = "http://archive.ubuntu.com/ubuntu"
+# The current Ubuntu 24.04 hardware-enablement kernel. `build --kernel` can select another.
+DEFAULT_KERNEL = "linux-image-virtual-hwe-24.04"
 PACKAGES = (
-    "linux-image-virtual,python3,nfs-kernel-server,nfs-common,iproute2,kmod,procps,util-linux"
+    "python3-minimal libpython3-stdlib nfs-kernel-server nfs-common iproute2 kmod procps".split()
 )
 TOOL = "env PYTHONPATH=/mnt/ctl/code/src python3 /mnt/ctl/code/lock_witness.py"
 SANDBOX_TOOL = "env PYTHONPATH=/mnt/code/src python3 /mnt/code/lock_witness.py"
@@ -86,7 +89,7 @@ class Lab:
 
     # ---- Image and VM lifecycle ----
 
-    def build(self) -> None:
+    def build(self, kernel: str) -> None:
         for tool in ("qemu-system-x86_64", "debootstrap", "mke2fs"):
             if shutil.which(tool) is None:
                 sys.exit(f"missing {tool}: apt-get install qemu-system-x86 debootstrap e2fsprogs")
@@ -94,21 +97,35 @@ class Lab:
         if root.exists():
             sys.exit(f"{root} exists from an interrupted build; check for mounts, then remove it")
         root.mkdir(parents=True)
-        subprocess.run(
-            ["debootstrap", "--variant=minbase", "--components=main,universe"]
-            + [f"--include={PACKAGES}", "noble", str(root), "http://archive.ubuntu.com/ubuntu"],
-            check=True,
-        )
-        mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
-        for line in reversed(mounts.splitlines()):
-            if line.split()[4].startswith(f"{root}/"):
-                subprocess.run(["umount", line.split()[4]], check=True)
-        shutil.copy(max((root / "boot").glob("vmlinuz-*")), self.kernel)
+        subprocess.run(["debootstrap", "--variant=minbase", "noble", str(root), MIRROR], check=True)
+        suites = ("noble", "noble-updates", "noble-security")
+        sources = "".join(f"deb {MIRROR} {suite} main universe\n" for suite in suites)
+        (root / "etc/apt/sources.list").write_text(sources)
+        # Keep package installs from starting services on this machine.
+        policy = root / "usr/sbin/policy-rc.d"
+        policy.write_text("#!/bin/sh\nexit 101\n")
+        policy.chmod(0o755)
+        in_root = ["chroot", str(root), "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-q"]
+        try:
+            subprocess.run(["mount", "-t", "proc", "proc", str(root / "proc")], check=True)
+            subprocess.run([*in_root, "update"], check=True)
+            install = ["install", "-y", "--no-install-recommends", kernel, *PACKAGES]
+            subprocess.run([*in_root, *install], check=True)
+            subprocess.run([*in_root, "clean"], check=True)
+        finally:
+            mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+            for line in reversed(mounts.splitlines()):
+                if line.split()[4].startswith(f"{root}/"):
+                    subprocess.run(["umount", line.split()[4]], check=True)
+        kernels = sorted((root / "boot").glob("vmlinuz-*"))
+        if len(kernels) != 1:
+            raise RuntimeError(f"expected one kernel, found {kernels}")
+        shutil.copy(kernels[0], self.kernel)
         subprocess.run(
             ["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(root), str(self.image), "3G"], check=True
         )
         shutil.rmtree(root)
-        print(f"built {self.image}")
+        print(f"built {self.image} with {kernels[0].name}")
 
     def _qemu(self, name: str, append: str, memory: int, extra: list[str]) -> None:
         accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg,thread=multi"
@@ -552,7 +569,8 @@ def main() -> int:
         help="VM image and run files (about 4 GB; default: %(default)s)",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("build", help="build the VM image")
+    build = commands.add_parser("build", help="build the VM image")
+    build.add_argument("--kernel", default=DEFAULT_KERNEL, help="package (default: %(default)s)")
     commands.add_parser("list", help="list scenarios")
     commands.add_parser("up", help="boot the VMs and leave them running")
     commands.add_parser("down", help="power off the VMs")
@@ -573,7 +591,7 @@ def main() -> int:
         sys.exit("run as root (sudo): building images and sharing directories needs it")
     match args.command:
         case "build":
-            lab.build()
+            lab.build(args.kernel)
         case "up":
             lab.up()
         case "down":
@@ -583,7 +601,9 @@ def main() -> int:
             print(out, end="")
             return code
         case _:
-            names = list(SCENARIOS) if "all" in args.scenario else list(args.scenario)
+            names: list[str] = []
+            for name in args.scenario:
+                names += list(SCENARIOS) if name == "all" else [name]
             try:
                 if not (args.keep and (lab.run_dir / "server.pid").exists()):
                     lab.up()
