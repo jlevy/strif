@@ -515,8 +515,8 @@ For kernel evidence, the full 8-alternative comparison (including `flufl.lock`,
   `/tmp` block peers from removing each other’s entries) or an equivalent ACL.
 - **Timeouts and verification boundary:** `timeout` bounds the contention loop (with
   jittered `poll_interval`), not a blocked kernel or network syscall; branch on
-  `LockTimeoutError.holder_state`. CI verifies local Linux (ext4/tmpfs/overlayfs, real
-  PID and time namespaces), macOS (APFS), and Windows (NTFS), plus live two-client-cache
+  `LockTimeoutError.holder_state`. CI verifies local Linux (ext4, real PID
+  namespaces), macOS (APFS), and Windows (NTFS), plus live two-client-cache
   loopback Linux default-option NFSv4.2, NFSv3, and SMB 3.0 (including `noserverino`
   synthetic inodes) via `.github/workflows/verify-network-fs.yml`. Independent
   multi-host network mounts (such as AWS EFS, GCP Filestore, or macOS/Windows SMB

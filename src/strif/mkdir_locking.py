@@ -1892,39 +1892,37 @@ def _may_retry_locktmp(attempt: int, deadline: float | None) -> bool:
 
 def _revalidate_parent_dir(parent: Path) -> None:
     """
-    Force POSIX/NFS close-to-open directory attribute revalidation on `parent`.
+    Make this client look at `parent` again on a network drive (best effort).
 
-    On default-caching Linux NFS, a peer removing `.<name>.locktmp` can leave a stale
-    negative dentry in this client's VFS cache for `acdirmin` (3 s): `os.mkdir(locktmp)`
-    then hits the server and returns `EEXIST`, while `os.lstat(locktmp)` still reads the
-    cached negative dentry and returns `ENOENT`. Scanning `parent` forces a `GETATTR` /
-    `READDIR` revalidation that drops stale negative dentries immediately when `parent`'s
-    change attribute moved.
+    Call this only after an operation contradicted what this client sees, for example when
+    `mkdir(.locktmp)` fails with `EEXIST` but `lstat` says it is absent. A client can keep
+    such a stale entry in two ways:
+
+    - Default NFS caching trusts a directory for `acdirmin` (30 s by default). Listing it
+      forces a check.
+    - With NFSv4 directory delegations (Linux 7.0), a client trusts its cache for as long as
+      the delegation lasts, and the server does not recall it when another mount on the same
+      host makes the change. Listing or `fsync`ing the directory does not help, but setting
+      its timestamp does. Lock operations already change the mtime of `parent`.
     """
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(OSError):
+            os.utime(parent)
     with contextlib.suppress(OSError):
         os.listdir(parent)
 
 
 def _drop_stale_dir_cache(parent: Path, *children: Path) -> None:
     """
-    Make this NFS client stop trusting cached copies of `children` and `parent` (best effort).
+    Like `_revalidate_parent_dir()`, but also refresh the directories `children` in `parent`.
 
-    With NFSv4 directory delegations (Linux 7.0), a client can keep a cached entry after
-    another mount of the same export on the same host replaced it, for as long as the
-    delegation lasts. The entry then contradicts the server: `mkdir(.locktmp)` fails with
-    `EEXIST` but using it fails with `ENOENT`, or `rename(stage, <lock>)` finds a lock that
-    `lstat` reports as absent. Listing or `fsync`ing a directory does not clear this, but
-    setting its timestamp does. A stale entry can rest on a delegation for the directory
-    itself or for its parent, so refresh both.
-
-    Call this only after such a contradiction: it changes mtimes. Lock operations already
-    change the mtime of `parent`.
+    A stale entry can rest on a delegation for the directory itself instead of its parent:
+    `lstat(.locktmp)` then succeeds on the old directory, and using it fails with `ENOENT`.
     """
     if sys.platform.startswith("linux"):
         for path in children:
             _touch_dir_nofollow(path)
-        with contextlib.suppress(OSError):
-            os.utime(parent)
+    _revalidate_parent_dir(parent)
 
 
 def _lstat_dir_or_recheck_smb(path: Path) -> os.stat_result:
@@ -2066,7 +2064,6 @@ def _probe_fs_now(lock_path: Path) -> float:
                     and lock_path.parent.is_dir()
                 ):
                     _drop_stale_dir_cache(lock_path.parent, _locktmp_dir(lock_path))
-                    _revalidate_parent_dir(lock_path.parent)
                     _locktmp_retry_backoff(attempt)
                     continue
                 return time.time()
@@ -2664,7 +2661,6 @@ def _prepare_stage_dir(
                     and lock_path.parent.is_dir()
                 ):
                     _drop_stale_dir_cache(lock_path.parent, _locktmp_dir(lock_path))
-                    _revalidate_parent_dir(lock_path.parent)
                     _locktmp_retry_backoff(attempt)
                     continue
                 if isinstance(exc, FileNotFoundError) or exc.errno == errno.ESTALE:
@@ -3396,7 +3392,6 @@ def _retire_lock(
                 return True
             loss_confirmed = True
             _drop_stale_dir_cache(path.parent, path)
-            _revalidate_parent_dir(path.parent)
             return False
 
         try:
@@ -3834,8 +3829,7 @@ def _try_commit_stage(
         state.rename_attempted = True
         os.rename(state.stage_dir, state.path)
     except FileNotFoundError:
-        _revalidate_parent_dir(state.path.parent)
-        _revalidate_parent_dir(_locktmp_dir(state.path))
+        _drop_stale_dir_cache(state.path.parent, _locktmp_dir(state.path))
         if not state.path.parent.is_dir():
             state.rename_attempted = False
             raise

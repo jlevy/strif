@@ -10286,3 +10286,37 @@ def test_invalid_lock_message_never_advises_removal(tmp_path: Path) -> None:
     with pytest.raises(LockTimeoutError, match="newer version.*do not remove it"):
         acquire_mkdir_lock(lock_path, timeout=0)
     assert held.lock_path.is_dir()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux NFS client behavior")
+@pytest.mark.parametrize("operation", ["acquire", "release"])
+def test_recovers_when_an_existing_locktmp_looks_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """`mkdir(.locktmp)` says it exists, `lstat` says absent, until the parent is touched."""
+    lock_path = tmp_path / "x.lock"
+    locktmp = tmp_path / ".x.lock.locktmp"
+    held = acquire_mkdir_lock(lock_path) if operation == "release" else None
+    locktmp.mkdir()
+    (locktmp / "retire-foreign.json").touch()
+
+    is_stale = [True]
+    real_lstat, real_utime = os.lstat, os.utime
+
+    def fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if is_stale[0] and Path(path) == locktmp:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    def fake_utime(path: Any, *args: Any, **kwargs: Any) -> None:
+        real_utime(path, *args, **kwargs)
+        if Path(path) == tmp_path:
+            is_stale[0] = False
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "utime", fake_utime)
+    if held is None:
+        held = acquire_mkdir_lock(lock_path, timeout=1)
+    assert held.release() is True
+    assert is_stale == [False]
+    assert not lock_path.exists()
