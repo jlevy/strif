@@ -1,0 +1,186 @@
+# Autonomous network-filesystem verification (loopback NFSv4.2, NFSv3, and SMB 3.0).
+#
+# Runs on demand (`workflow_dispatch`), on a weekly schedule, and as a read-only
+# pre-release gate called from `publish.yml` (`workflow_call`), keeping everyday PR CI
+# (`ci.yml`) fast while proving real kernel NFS and SMB semantics before releases.
+
+name: Verify Network Filesystems (NFS & SMB)
+
+on:
+  pull_request:
+    # Run on PRs only when locking or the network-FS verifier itself changes,
+    # keeping everyday PR CI fast while verifying live kernel NFS/SMB on lock changes.
+    paths:
+      - "src/strif/mkdir_locking.py"
+      - "devtools/verify_network_fs.py"
+      - ".github/workflows/verify-network-fs.yml"
+  workflow_dispatch:
+  workflow_call:
+  schedule:
+    # Weekly Monday early morning UTC to catch kernel/NFS/Samba runner drift.
+    - cron: "23 6 * * 1"
+
+# Deny all default permissions; each job declares only `contents: read`.
+permissions: {}
+
+# Cancel superseded PR runs; never cancel release-gating, manual, or scheduled runs.
+concurrency:
+  group: verify-network-fs-yml-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Release-safe: never restore or save GitHub Actions caches.
+cache-mode: none
+
+env:
+  UV_CONFIG_FILE: ${{ github.workspace }}/uv.toml
+
+jobs:
+  nfs-loopback:
+    name: Loopback NFSv4.2 and NFSv3 (two client caches)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    # Provisional bound for apt nfs-kernel-server setup + dual-mount NFSv4.2 & NFSv3 oracle + SIGKILL + pytest.
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv (official Astral action)
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          # uv-x86_64-unknown-linux-gnu.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          require-checksums: true
+          enable-cache: false
+          python-version: "3.14"
+
+      - name: Set up Python and dependencies
+        run: |
+          uv python install
+          uv sync --locked --all-extras --all-groups
+
+      - name: Export and mount loopback NFSv4.2 and NFSv3 shares
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nfs-kernel-server nfs-common
+          sudo mkdir -p /export/strif-lock
+          sudo chmod 1777 /export/strif-lock
+          echo "/export/strif-lock 127.0.0.1(rw,sync,no_subtree_check,no_root_squash,insecure)" | sudo tee /etc/exports
+          sudo exportfs -ra
+          sudo systemctl restart nfs-server
+          sudo systemctl enable --now rpcbind
+          sudo systemctl start rpc-statd
+          for m in nfs4a nfs4b nfs3a nfs3b; do sudo mkdir -p "/mnt/$m"; done
+          # Use default NFS attribute/lookup caching (NOT noac) with nosharecache so two
+          # independent Linux NFS client caches contend under realistic default options.
+          sudo mount -t nfs -o vers=4.2 127.0.0.1:/export/strif-lock /mnt/nfs4a
+          sudo mount -t nfs -o vers=4.2,nosharecache 127.0.0.1:/export/strif-lock /mnt/nfs4b
+          sudo mount -t nfs -o vers=3 127.0.0.1:/export/strif-lock /mnt/nfs3a
+          sudo mount -t nfs -o vers=3,nosharecache 127.0.0.1:/export/strif-lock /mnt/nfs3b
+          for m in nfs4a nfs4b nfs3a nfs3b; do sudo chmod 1777 "/mnt/$m"; done
+          # Verify independent superblocks (distinct client caches) for both pairs.
+          test "$(stat -c '%d' /mnt/nfs4a)" != "$(stat -c '%d' /mnt/nfs4b)"
+          test "$(stat -c '%d' /mnt/nfs3a)" != "$(stat -c '%d' /mnt/nfs3b)"
+          mount | grep /mnt/nfs
+
+      - name: Negative probe (verify overlap oracle catches broken lock)
+        run: uv run --locked python devtools/verify_network_fs.py --self-test-broken-lock /mnt/nfs4a /mnt/nfs4b
+
+      - name: Verify NFSv4.2 across two independent client caches
+        run: |
+          mkdir -p /mnt/nfs4a/v4test
+          uv run --locked python devtools/verify_network_fs.py --expect-non-local --processes 4 --holds 40 --sigkill-seconds 6 /mnt/nfs4a/v4test /mnt/nfs4b/v4test
+
+      - name: Verify NFSv3 across two independent client caches
+        run: |
+          mkdir -p /mnt/nfs3a/v3test
+          uv run --locked python devtools/verify_network_fs.py --expect-non-local --processes 4 --holds 40 --sigkill-seconds 6 /mnt/nfs3a/v3test /mnt/nfs3b/v3test
+
+      - name: Run targeted lock test suite on live NFSv4.2 mount
+        run: |
+          mkdir -p /mnt/nfs4a/pytest-tmp
+          uv run --locked pytest tests/test_mkdir_locking.py --basetemp=/mnt/nfs4a/pytest-tmp -k "not real_namespace and not different_boot_id and not earlier_boot" -rs
+
+      - name: Kernel diagnostics on failure (NFS)
+        if: failure()
+        run: sudo dmesg | grep -iE 'nfs|rpc|lockd' | tail -n 40 || true
+
+  smb-loopback:
+    name: Loopback SMB 3.0 (two client caches and noserverino)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    # Provisional bound for apt samba setup + dual-mount SMB 3.0 & noserverino oracle + SIGKILL.
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv (official Astral action)
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          # uv-x86_64-unknown-linux-gnu.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          require-checksums: true
+          enable-cache: false
+          python-version: "3.14"
+
+      - name: Set up Python and dependencies
+        run: |
+          uv python install
+          uv sync --locked --all-extras --all-groups
+
+      - name: Export and mount loopback SMB 3.0 shares
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y samba cifs-utils
+          sudo mkdir -p /srv/strif-lock
+          sudo chmod 1777 /srv/strif-lock
+          sudo tee -a /etc/samba/smb.conf >/dev/null <<'CONF'
+          [striflock]
+             path = /srv/strif-lock
+             writable = yes
+             guest ok = yes
+             create mask = 0666
+             directory mask = 0777
+          CONF
+          sudo sed -i '/\[global\]/a \   map to guest = Bad User\n   server min protocol = SMB2' /etc/samba/smb.conf
+          sudo systemctl restart smbd
+          sudo mkdir -p /mnt/smba /mnt/smbb /mnt/smb_noserverino
+          sudo mount -t cifs //127.0.0.1/striflock /mnt/smba \
+            -o "guest,uid=$(id -u),gid=$(id -g),file_mode=0777,dir_mode=0777,vers=3.0"
+          # Mount smbb with nosharesock so Linux CIFS allocates an independent TCP
+          # connection, SMB session, tcon, and super_block (distinct client VFS cache).
+          sudo mount -t cifs //127.0.0.1/striflock /mnt/smbb \
+            -o "guest,uid=$(id -u),gid=$(id -g),file_mode=0777,dir_mode=0777,vers=3.0,nosharesock"
+          # Separate mount with noserverino to exercise synthetic client-side inode numbers (Q7).
+          sudo mount -t cifs //127.0.0.1/striflock /mnt/smb_noserverino \
+            -o "guest,uid=$(id -u),gid=$(id -g),file_mode=0777,dir_mode=0777,vers=3.0,noserverino,nosharesock"
+          test "$(stat -c '%d' /mnt/smba)" != "$(stat -c '%d' /mnt/smbb)"
+          stat -f -c 'smba_magic=0x%t fstype=%T' /mnt/smba
+          mount | grep /mnt/smb
+
+      - name: Verify SMB 3.0 across two independent client caches
+        run: |
+          mkdir -p /mnt/smba/smbtest
+          uv run --locked python devtools/verify_network_fs.py --expect-non-local --processes 4 --holds 40 --sigkill-seconds 6 /mnt/smba/smbtest /mnt/smbb/smbtest
+
+      - name: Verify SMB 3.0 with noserverino (synthetic client inodes)
+        run: |
+          mkdir -p /mnt/smb_noserverino/noserverino
+          uv run --locked python devtools/verify_network_fs.py --expect-non-local --processes 4 --holds 25 --sigkill-seconds 4 /mnt/smb_noserverino/noserverino
+
+      - name: Kernel and Samba diagnostics on failure (SMB)
+        if: failure()
+        run: |
+          sudo dmesg | grep -iE 'cifs|smb' | tail -n 40 || true
+          sudo tail -n 40 /var/log/samba/log.smbd /var/log/samba/log.127.0.0.1 2>/dev/null || true

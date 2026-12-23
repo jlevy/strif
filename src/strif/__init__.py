@@ -1,6 +1,15 @@
 from importlib.metadata import PackageNotFoundError, version
 
 from strif.atomic_var import AtomicVar
+from strif.mkdir_locking import (
+    LockHolderState,
+    LockLostError,
+    LockTimeoutError,
+    MkdirLock,
+    acquire_mkdir_lock,
+    mkdir_lock,
+    release_mkdir_lock,
+)
 from strif.strif import (
     DEV_NULL,
     Hash,
@@ -45,6 +54,14 @@ __all__ = (
     "__version__",
     # atomic_var.py
     "AtomicVar",
+    # mkdir_locking.py
+    "LockHolderState",
+    "LockLostError",
+    "LockTimeoutError",
+    "MkdirLock",
+    "acquire_mkdir_lock",
+    "release_mkdir_lock",
+    "mkdir_lock",
     # strif.py
     "DEV_NULL",
     "iso_timestamp",
