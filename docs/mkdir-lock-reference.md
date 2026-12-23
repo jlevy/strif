@@ -528,6 +528,14 @@ runs).
   Implementations never blindly delete unknown foreign entries: after retirement,
   `rmdir(<lock>)` leaves the foreign entries in place and reports the leftovers clearly.
   Those foreign entries prevent new acquisitions until removed.
+- **Killed processes on Linux SMB mounts:** If a process is killed with `SIGKILL` during
+  file I/O, the Linux client can fail to close its handle on the server (kernel log:
+  `Close cancelled mid failed`). A deleted `owner-<token>.json` then stays in `<lock>/`
+  as `.__smb*`. The lock is free, but `rmdir` fails and every acquire times out.
+  No caller can remove the placeholder, and moving `<lock>` aside could take a
+  successor’s live lock.
+  Unmount and remount the share on the client that lost the process.
+  Seen once in about 30 CI runs that each kill about 50 processes in 6 s (`strif-kgfa`).
 - **Co-tenant metadata visibility:** `owner-<token>.json` is created with mode `0o664`
   (umask-masked), readable by anyone who can traverse `<parent>` (`host`, `pid`,
   `boot_id`, namespaces, and keyed `machine_id` hash—never the raw machine ID). Restrict
