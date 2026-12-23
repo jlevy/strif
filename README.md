@@ -44,9 +44,12 @@ The whole library (all zero-dependency):
   handling. See `temp_output_file()`, `temp_output_dir()`.
 
 - **Cross-platform file locking (`mkdir_lock`)**: a `flock`-free advisory directory
-  mutex for Linux, macOS, and Windows, designed for NFSv3/v4 and SMB mounts too, without
-  kernel `lockd` wedges or thread-scoped `fcntl` traps.
-  See `mkdir_lock()`, `acquire_mkdir_lock()`, `release_mkdir_lock()`, `MkdirLock`,
+  mutex for everyday cross-process locking on Linux, macOS, and Windows—local disks,
+  VM/container volumes, and standard network mounts—without kernel `lockd` wedges or
+  thread-scoped `fcntl` traps.
+  New in `v4.0.0`, backed by automated local and live NFS/SMB CI suites (see
+  [Supported and Tested Filesystems](#supported-and-tested-filesystems)). See
+  `mkdir_lock()`, `acquire_mkdir_lock()`, `release_mkdir_lock()`, `MkdirLock`,
   `LockTimeoutError`, `LockLostError`, `LockHolderState`.
 
 - **Random and timestamped IDs** in **base 36** (concise, case-insensitive,
@@ -490,6 +493,33 @@ For kernel evidence, the full 8-alternative comparison (including `flufl.lock`,
 `mkdir_lock/v1.0` specification, see the
 [lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md).
 
+### Supported and Tested Filesystems
+
+`mkdir_lock()` is new in `v4.0.0` and relies only on standard atomic directory
+operations (`mkdir`, `rename`, `rmdir`), so it works across local and standard network
+filesystems without OS lock daemons:
+
+- **Tested in automated CI (`ci.yml`, `verify-network-fs.yml`):** Local Linux (`ext4`,
+  Python 3.11–3.15, real PID namespaces), macOS (`APFS`), and Windows (`NTFS`), plus
+  live two-client-cache loopback Linux **NFSv4.2**, **NFSv3**, and **SMB 3.0** (both
+  default `serverino` and synthetic-inode `noserverino`, using default caching—not
+  `noac`).
+- **Tested in manual Linux and multi-host VM runs:** `tmpfs`, `overlayfs` (Docker/K8s
+  container rootfs), `btrfs`, `xfs`, and `bindfs` (FUSE passthrough), plus 3-VM QEMU
+  multi-host **NFSv4.2** (kernels 6.8 and 7.0) and **NFSv3**.
+- **Expected to work, not yet live-tested in CI:** **NFSv4.1** (AWS EFS, Azure Files,
+  GCP Filestore), **FAT/exFAT**, VM host shares (`9p`, `virtiofs`), `ZFS`, non-Linux SMB
+  clients (macOS/Windows), and remote cloud-managed filers.
+- **Unsupported:** Ad-hoc FUSE mounts over object stores or remote transports
+  (`gcsfuse`, `s3fs`, `rclone mount`, `sshfs`).
+
+See the test suites
+([`tests/test_mkdir_locking.py`](https://github.com/jlevy/strif/blob/master/tests/test_mkdir_locking.py),
+[`devtools/verify_network_fs.py`](https://github.com/jlevy/strif/blob/master/devtools/verify_network_fs.py))
+and the
+[verification boundary](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#verification-boundary)
+for exact test coverage.
+
 ### Key Semantics and Limits
 
 - **Durability (`fsync=True` default):** Flushes `owner-<token>.json` and its stage
@@ -515,14 +545,8 @@ For kernel evidence, the full 8-alternative comparison (including `flufl.lock`,
   parent’s lock. Processes sharing a lock must run as the same user, or share a group
   with umask `002` on a setgid, non-sticky parent directory (sticky directories like
   `/tmp` block peers from removing each other’s entries) or an equivalent ACL.
-- **Timeouts and verification boundary:** `timeout` bounds the contention loop (with
-  jittered `poll_interval`), not a blocked kernel or network syscall; branch on
-  `LockTimeoutError.holder_state`. CI verifies local Linux (ext4, real PID namespaces),
-  macOS (APFS), and Windows (NTFS), plus live two-client-cache loopback Linux
-  default-option NFSv4.2, NFSv3, and SMB 3.0 (including `noserverino` synthetic inodes)
-  via `.github/workflows/verify-network-fs.yml`. Independent multi-host network mounts
-  (such as AWS EFS, GCP Filestore, or macOS/Windows SMB clients) sit outside single-host
-  loopback CI.
+- **Timeouts:** `timeout` bounds the contention loop (with jittered `poll_interval`),
+  not a blocked kernel or network syscall; branch on `LockTimeoutError.holder_state`.
 - **Exclusive ownership:** `mkdir_lock()` exclusively owns `lock_path` and
   `.<name>.locktmp/`; never create or delete files inside them by hand.
 
@@ -711,12 +735,10 @@ All 49 public exports are covered by a cross-platform test suite (Linux Python
 the hardened `move_file()` and backup-rotation paths updated in `v3.2.0`. And they’re
 still small enough you can inspect them yourself.
 
-`mkdir_lock()` is new in `v4.0.0` (first published as `v4.0.0rc1`). CI exercises
-multi-process stress, real Linux namespaces, and fault-injection suites on local Linux,
-macOS, and Windows filesystems, as well as live two-client-cache loopback Linux
-default-option NFSv4.2, NFSv3, and SMB 3.0 (including `noserverino`) mounts.
-Independent multi-host cloud mounts and non-Linux SMB clients sit outside single-host
-CI.
+`mkdir_lock()` is new in `v4.0.0` (first published as `v4.0.0rc1`) and is covered by
+multi-process stress, real Linux namespace, fault-injection, and live loopback NFS/SMB
+CI suites; see [Supported and Tested Filesystems](#supported-and-tested-filesystems) for
+the exact filesystem coverage and boundaries.
 
 * * *
 
