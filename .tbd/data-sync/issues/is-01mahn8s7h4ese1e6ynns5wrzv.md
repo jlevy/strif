@@ -5,12 +5,12 @@ title: "[bug] NFSv4.2 on Linux 7.0: acquire stalls on a stale .locktmp entry (di
 kind: bug
 status: open
 priority: 1
-version: 4
+version: 5
 labels: []
 dependencies: []
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 created_at: 2026-12-23T14:35:46.801Z
-updated_at: 2026-12-23T15:05:03.493Z
+updated_at: 2026-12-23T15:13:53.306Z
 ---
 Seen once in CI on real loopback NFSv4.2 with two client caches: run 51357197054, job 158667722659, PR 25 head 90dcaea (src identical to bc282ac).
 
@@ -39,6 +39,12 @@ At the end, that mount showed lock=ESTALE and an old .locktmp listing, while the
 
 Why refresh fails (inferred): the server lists a read delegation on the parent and on .locktmp for the client, so the client trusts its cache. All four test mounts share one NFS client identity, and a server need not recall a delegation when the change comes from the same client.
 
-So one host with two separate mounts of the same export is affected (nosharecache; possibly bind-mounted containers with their own mounts). Whether separate hosts are affected is NOT known; being tested in the VM lab on kernel 7.0.
+CONFIRMED: with nfsv4 directory_delegations=N on the same runner kernel, 26 of 26 NFSv4.2 kill rounds passed (job 158693855907). With it on, 3 of 9 failed.
 
-Not a fix, but worth knowing: rmdir(.locktmp) was tried once at the end and got ENOTEMPTY, so the ESTALE workaround in _ensure_locktmp_dir would not have cleared this. The nfsv4 module has a directory_delegations parameter that could confirm the cause.
+Affected: one host with two separate mounts of the same export (nosharecache; possibly containers with their own mounts).
+Separate hosts: not reproduced. 3 of 3 contention runs between two VMs on kernel 7.0 passed, including workers killed during a hold. Those VMs are slow, about 65 holds per run, so this is weak evidence.
+
+Reproduce: devtools/netfs/loopback.sh nfs on Linux 7.0 (PR 25). KILL_ROUNDS=25 for more rounds.
+The NFS check on PR 25 and the release gate will usually fail until this is fixed or the setup is ruled out of scope.
+
+Not a fix, but worth knowing: rmdir(.locktmp) was tried once at the end and got ENOTEMPTY, so the ESTALE workaround in _ensure_locktmp_dir would not have cleared this.
