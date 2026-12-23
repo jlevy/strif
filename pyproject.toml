@@ -99,6 +99,7 @@ include = [
 ]
 exclude = [
     "/tests/test_verify_package.py",
+    "/tests/test_verify_network_fs.py",
     "/tests/test_docs_and_workflows.py",
 ]
 

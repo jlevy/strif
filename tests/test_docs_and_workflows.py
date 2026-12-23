@@ -12,6 +12,7 @@ README_PATH = REPO_ROOT / "README.md"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PUBLISH_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish.yml"
+VERIFY_NETWORK_FS_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "verify-network-fs.yml"
 
 EXPECTED_TAG_PUSH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
 
@@ -110,7 +111,7 @@ def test_publish_workflow_guards_every_privileged_job_and_checks_master_ancestry
     )
 
     jobs = _parse_workflow_jobs(text)
-    assert {"build-and-verify", "publish-pypi", "github-release"} <= set(jobs)
+    assert {"build-and-verify", "verify-network-fs", "publish-pypi", "github-release"} <= set(jobs)
 
     privileged_jobs: list[str] = []
     for job_id, block in jobs.items():
@@ -130,6 +131,7 @@ def test_publish_workflow_guards_every_privileged_job_and_checks_master_ancestry
     assert "require-checksums: true" in build_job
 
     publish_job = jobs["publish-pypi"]
+    assert {"build-and-verify", "verify-network-fs"} <= _extract_job_needs(publish_job)
     assert "actions/checkout@" not in publish_job, "publish-pypi must remain checkout-free"
     assert 'UV_NO_CONFIG: "1"' in publish_job
     assert "require-checksums: true" in publish_job
@@ -152,14 +154,25 @@ def test_publish_workflow_guards_every_privileged_job_and_checks_master_ancestry
 
 
 def test_workflows_and_makefile_keep_uv_toml_single_source_of_truth_and_aligned_build():
-    for workflow_path in (CI_WORKFLOW_PATH, PUBLISH_WORKFLOW_PATH):
+    for workflow_path in (CI_WORKFLOW_PATH, PUBLISH_WORKFLOW_PATH, VERIFY_NETWORK_FS_WORKFLOW_PATH):
         text = workflow_path.read_text(encoding="utf-8")
         assert "UV_EXCLUDE_NEWER" not in text, (
             f"{workflow_path.name} should rely on uv.toml instead of setting UV_EXCLUDE_NEWER"
         )
         assert "UV_CONFIG_FILE: ${{ github.workspace }}/uv.toml" in text
         assert "require-checksums: true" in text
-        assert "uv build --clear --no-build-isolation --offline --python" in text
+        if workflow_path != VERIFY_NETWORK_FS_WORKFLOW_PATH:
+            assert "uv build --clear --no-build-isolation --offline --python" in text
+
+    netfs_text = VERIFY_NETWORK_FS_WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert not _WRITE_PERMISSION_RE.search(netfs_text), (
+        "verify-network-fs.yml must remain strictly read-only"
+    )
+    assert "cache-mode: none" in netfs_text
+    netfs_jobs = _parse_workflow_jobs(netfs_text)
+    assert {"nfs-loopback", "smb-loopback"} <= set(netfs_jobs)
+    for job_id, block in netfs_jobs.items():
+        assert "timeout-minutes:" in block, f"{job_id!r} must declare timeout-minutes"
 
     makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
     assert re.search(r"^unexport UV_EXCLUDE_NEWER\s*$", makefile_text, re.MULTILINE)
