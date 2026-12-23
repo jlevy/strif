@@ -3,9 +3,9 @@ type: is
 id: is-01mahkmp556pz8jx020vqaj3nk
 title: "NFS QA runbook and multi-host lock testing: QEMU NFS server + two client VMs, plus cross-host witness"
 kind: task
-status: in_progress
+status: closed
 priority: 1
-version: 5
+version: 6
 delegate: claude-code@vm
 labels:
   - network-fs
@@ -17,8 +17,12 @@ parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 hold: null
 hold_until: null
 created_at: 2026-12-23T14:07:19.716Z
-updated_at: 2026-12-23T14:30:04.065Z
+updated_at: 2026-12-23T19:26:29.953Z
 started_at: 2026-12-23T14:14:34.189Z
+closed_at: 2026-12-23T19:26:29.948Z
+close_reason: "Delivered in PR #25 (1c3523c, CI green): standalone loopback nfs/smb/disks, stale-cache fuzzer, multi-host lab (13/13 at c822e72), witness, runbook, release gate."
+resolution: null
+duplicate_of: null
 ---
 User-requested: manual NFS testing in parallel with the correctness review, and a repeatable QA runbook for extensive NFS behaviour testing, also usable on a real network drive.
 

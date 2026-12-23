@@ -3,9 +3,9 @@ type: is
 id: is-01mahm1yyg6f4er5g3938t2kwb
 title: "Stacked PR on #24: standalone NFS/SMB and multi-host lock test commands, with QA runbook"
 kind: task
-status: in_progress
+status: closed
 priority: 1
-version: 3
+version: 4
 delegate: claude-code@vm
 labels:
   - network-fs
@@ -15,8 +15,12 @@ parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 hold: null
 hold_until: null
 created_at: 2026-12-23T14:14:34.704Z
-updated_at: 2026-12-23T14:34:32.497Z
+updated_at: 2026-12-23T19:26:29.966Z
 started_at: 2026-12-23T14:30:04.634Z
+closed_at: 2026-12-23T19:26:29.966Z
+close_reason: "Delivered in PR #25 (1c3523c, CI green): standalone loopback nfs/smb/disks, stale-cache fuzzer, multi-host lab (13/13 at c822e72), witness, runbook, release gate."
+resolution: null
+duplicate_of: null
 ---
 User direction: every test is standalone and directly invokable; CI and release gates are optional automation that only call the same commands.
 
