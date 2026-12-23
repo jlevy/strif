@@ -83,7 +83,7 @@ meaningful.
 | `client-power-loss` | `c2` loses power while holding, then reboots | Both hosts time out with `unknown`; release by token works |
 | `server-restart` | The NFS server restarts during a hold | The holder keeps the lock and releases it |
 | `network-partition` | The holder is offline for longer than the NFSv4 lease | The holder keeps the lock and releases it |
-| `cloned-host-nfs4`, `cloned-host-9p` | A machine with the same hostname and machine ID boots during a hold | The clone times out; **9p fails today** |
+| `cloned-host-nfs4`, `cloned-host-9p` | A machine with the same hostname and machine ID boots during a hold | The clone times out |
 | `snapshot-clone` | Two VMs restored from one memory snapshot, with the same boot ID | **Fails today**; see below |
 
 Run one scenario by name, as often as you like:
@@ -105,11 +105,6 @@ The drives are mounted at `/mnt/nfs4`, `/mnt/nfs3`, and `/mnt/9p`.
 
 ### Known Failures
 
-- **`cloned-host-9p`** fails: `strif` mistakes a 9p share for a local disk, so a cloned
-  machine can reclaim a live lock (`strif-urp7`). It is part of `all`, so it blocks the
-  release gate until fixed.
-- **`contention-9p`** can fail with a spurious `FileNotFoundError` (`strif-zc3f`). No
-  two holders overlapped.
 - **`loopback.sh nfs`** often fails on Linux 7.0, which has NFSv4 directory delegations.
   After workers are killed, one of the two mounts keeps a stale `.locktmp` entry and
   cannot acquire a free lock (`strif-67ga`). No two holders overlapped.
