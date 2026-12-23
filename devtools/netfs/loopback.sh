@@ -187,7 +187,16 @@ nfs_down() {
 
 smb_down() {
     unmount smba smbb smb_noserverino
-    if [ -e "$smb/state/smbd.pid" ]; then sudo kill "$(sudo cat "$smb/state/smbd.pid")"; fi
+    if [ ! -e "$smb/state/smbd.pid" ]; then return; fi
+    local pid
+    pid=$(sudo cat "$smb/state/smbd.pid")
+    sudo kill "$pid" 2>/dev/null || true
+    # Wait for it to exit, or the next `up` may mount from a server that is shutting down.
+    for _ in $(seq 50); do
+        if ! sudo kill -0 "$pid" 2>/dev/null; then break; fi
+        sleep 0.2
+    done
+    sudo rm -f "$smb/state/smbd.pid"
 }
 
 diagnose() {
