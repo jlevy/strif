@@ -158,6 +158,8 @@ _SMB_NOT_A_DIR_RECHECK_S = 2.0
 # lock. Each process therefore reads a record only once, and a waiter does not read it at once.
 _SMB_READ_DELAY_S = 2.0
 _SMB_MAX_REMEMBERED_RECORDS = 256
+# Failed uses of `.<name>.locktmp` before a check for a phantom; ordinary races end sooner.
+_SMB_PHANTOM_AFTER_RETRIES = 4
 # Such a leaked handle blocks the rename that releases the lock until the server gives up on
 # it (35 s on Samba). The slowest release measured with such a handle took 43 s.
 _SMB_LEAKED_HANDLE_WAIT_S = 60.0
@@ -2063,6 +2065,41 @@ def _ensure_locktmp_dir(lock_path: Path, *, deadline: float | None = None) -> Pa
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+def _replace_phantom_locktmp(lock_path: Path) -> bool:
+    """
+    On Linux SMB, replace a `.<name>.locktmp` that only this client still sees.
+
+    If the client looks up a directory while another client deletes it, it can mark its entry
+    "delete pending" and never ask the server about it again. `mkdir` then reports that the
+    directory exists, and using it fails with `ENOENT`. Touching, listing, or removing it does
+    not help, but renaming a new directory onto it does. A rename cannot replace a directory
+    that has entries, so this is safe if `.<name>.locktmp` exists after all. Returns `True`
+    if it replaced the directory.
+    """
+    if not _is_linux_smb_filesystem(lock_path):
+        return False
+    locktmp = _locktmp_dir(lock_path)
+    try:
+        if not stat.S_ISDIR(os.lstat(locktmp).st_mode):
+            return False
+        os.utime(locktmp, None, follow_symlinks=False)
+        return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    # Without the lock name, so that a long one cannot make this name too long.
+    fresh = locktmp.with_name(f".locktmp-{_new_lock_token()}")
+    with contextlib.suppress(OSError):
+        os.mkdir(fresh, _LOCK_DIR_MODE)
+        try:
+            os.rename(fresh, locktmp)
+            return True
+        except OSError:
+            os.rmdir(fresh)
+    return False
+
+
 def _try_remove_empty_locktmp(lock_path: Path) -> None:
     """Best-effort atomic removal of `<parent>/.<name>.locktmp` when empty."""
     locktmp = _locktmp_dir(lock_path)
@@ -2701,6 +2738,7 @@ def _prepare_stage_dir(
     mkdir_op = functools.partial(os.mkdir, candidate, _LOCK_DIR_MODE)
     stage_dir: Path | None = None
     fd = -1
+    replaced_phantom = False
     try:
         for attempt in range(_LOCKTMP_RACE_RETRIES):
             try:
@@ -2726,9 +2764,19 @@ def _prepare_stage_dir(
                     and lock_path.parent.is_dir()
                 ):
                     _drop_stale_dir_cache(lock_path.parent, _locktmp_dir(lock_path))
+                    if attempt >= _SMB_PHANTOM_AFTER_RETRIES:
+                        _replace_phantom_locktmp(lock_path)
                     _locktmp_retry_backoff(attempt)
                     continue
                 if isinstance(exc, FileNotFoundError) or exc.errno == errno.ESTALE:
+                    # A short timeout can end before the check above, so check here too.
+                    if (
+                        not replaced_phantom
+                        and attempt + 1 < _LOCKTMP_RACE_RETRIES
+                        and _replace_phantom_locktmp(lock_path)
+                    ):
+                        replaced_phantom = True
+                        continue
                     raise _StageVanishedError(exc) from exc
                 raise
         assert stage_dir is not None
@@ -3669,6 +3717,8 @@ def _retire_lock(
                                     f"release; lock {path} is still held (retry the release)",
                                     str(locktmp),
                                 ) from exc
+                            if vanish_retries > _SMB_PHANTOM_AFTER_RETRIES:
+                                _replace_phantom_locktmp(path)
                             _locktmp_retry_backoff(vanish_retries - 1)
                             continue
                         if not confirm_loss():

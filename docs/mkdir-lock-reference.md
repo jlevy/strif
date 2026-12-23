@@ -1222,6 +1222,13 @@ pinned-directory-fd and path-based layers:
     saw less than 2 s ago, unless its deadline has passed.
     Recovering a lock whose holder just died can take 2 s longer as a result.
     With `timeout=0`, recovery tries the rename only once, so a refusal ends the attempt.
+  - The Linux SMB client can also keep a phantom `.locktmp/` that is gone on the server, if
+    it looked the directory up while another client deleted it.
+    `mkdir` then returns `EEXIST`, and using the directory fails with `ENOENT`, with no time
+    limit.
+    After repeated failures the library renames a new `.locktmp-<token>/` onto it,
+    which clears the phantom.
+    A process killed between those two calls leaves that empty directory behind.
 
 ## Verification Boundary
 

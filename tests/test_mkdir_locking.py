@@ -10078,6 +10078,50 @@ def test_linux_smb_release_survives_missing_file_errors_between_refusals(
     assert tries[0] < 5 if record_is_gone else tries[0] == 10
 
 
+@pytest.mark.parametrize(
+    ("step", "timeout"), [("release", 5.0), ("acquire", 5.0), ("acquire", 0.0)]
+)
+def test_linux_smb_phantom_locktmp_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str, timeout: float
+) -> None:
+    """
+    The Linux SMB client can keep showing a `.locktmp` that is gone on the server. Only a
+    rename onto it clears that.
+    """
+    lock_path = tmp_path / f"{'phantom' * 32}.lock"
+    locktmp = _locktmp(lock_path)
+    a_dir = os.lstat(tmp_path)
+    real_mkdir, real_lstat, real_rename = os.mkdir, os.lstat, os.rename
+    phantom = [False]
+
+    def mkdir(target: Any, *args: Any, **kwargs: Any) -> None:
+        if phantom[0] and Path(target) == locktmp:
+            raise FileExistsError(errno.EEXIST, "File exists", str(target))
+        real_mkdir(target, *args, **kwargs)
+
+    def lstat(target: Any, **kwargs: Any) -> os.stat_result:
+        if phantom[0] and Path(target) == locktmp:
+            return a_dir
+        return real_lstat(target, **kwargs)
+
+    def rename(src: Any, dst: Any, **kwargs: Any) -> None:
+        real_rename(src, dst, **kwargs)
+        if Path(dst) == locktmp:
+            phantom[0] = False
+
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
+    monkeypatch.setattr("os.mkdir", mkdir)
+    monkeypatch.setattr("os.lstat", lstat)
+    monkeypatch.setattr("os.rename", rename)
+    phantom[0] = step == "acquire"
+    handle = acquire_mkdir_lock(lock_path, timeout=timeout)
+    assert not phantom[0]
+    phantom[0] = step == "release"
+    assert handle.release() is True
+    assert not phantom[0]
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_linux_smb_repeated_try_locks_read_the_record_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
