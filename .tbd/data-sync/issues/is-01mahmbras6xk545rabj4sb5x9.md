@@ -3,9 +3,9 @@ type: is
 id: is-01mahmbras6xk545rabj4sb5x9
 title: Snapshot-cloned VMs on shared storage reclaim each other's LIVE locks (same boot_id); reproduced on real NFSv4.2
 kind: bug
-status: in_progress
+status: closed
 priority: 1
-version: 4
+version: 5
 delegate: antigravity-72e84a5c@spud10.local
 labels:
   - network-fs
@@ -14,11 +14,15 @@ dependencies: []
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 hold: null
 hold_until: null
-review: pending
-review_changed_at: 2026-12-23T15:26:00.209Z
+review: null
+review_changed_at: 2026-12-23T16:33:23.133Z
 created_at: 2026-12-23T14:19:55.609Z
-updated_at: 2026-12-23T15:26:00.209Z
+updated_at: 2026-12-23T16:33:23.133Z
 started_at: 2026-12-23T15:12:36.411Z
+closed_at: 2026-12-23T16:33:23.133Z
+close_reason: Maintainer confirmed Option (b) (keep same-host SIGKILL recovery on NFS/SMB/overlayfs, read host and machine_id live for pre-snapshot processes in cdf874d, and document the live RAM-snapshot/CRIU and Windows sysprep requirement prominently in README.md, docs/mkdir-lock-reference.md, and docstrings). Confirmed 13/13 green CI (runs 51381673709, 51381673732).
+resolution: null
+duplicate_of: null
 ---
 Reproduced live at bc282ac. One QEMU VM was snapshotted after boot and restored twice, giving two running VMs with the same hostname, machine_id, boot_id and PID namespace inode. Both mounted one kernel NFSv4.2 export.
 1. A: acquire_mkdir_lock succeeds, pid 119, stays alive and holding.
