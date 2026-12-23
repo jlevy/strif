@@ -37,6 +37,7 @@ import random
 import shutil
 import signal
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -388,6 +389,7 @@ def run_sigkill_stress(
         active: list[tuple[int, BaseProcess]] = []
         kill_times: dict[int, float] = {}
         kills = 0
+        hung = 0
         seq = 0
 
         def spawn_worker(slot: int) -> BaseProcess:
@@ -432,7 +434,7 @@ def run_sigkill_stress(
             for _, proc in active:
                 proc.join(timeout=10.0)
                 if proc.is_alive() and proc.pid is not None:
-                    print(f"worker {proc.pid} was still blocked 10 s after the stop signal")
+                    hung += 1
                     try:
                         os.kill(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
@@ -440,26 +442,27 @@ def run_sigkill_stress(
                     proc.join(timeout=5.0)
 
         completed, overlaps, first_error = _parse_sigkill_logs(log_dir, kill_times)
+        if hung and first_error is None:
+            first_error = f"{hung} worker(s) still blocked 10 s after the stop signal"
 
-    # Confirm the lock is cleanly acquirable (no wedge) after all kills stop.
-    recovery_start = time.monotonic()
+    # Confirm that the lock is free through every mount (no wedge) after all kills stop.
     recovery_error: str | None = None
-    trace: list[tuple[float, float, str]] = []
-    try:
-        with (
-            _trace_os_calls(trace),
-            strif.mkdir_lock(
-                mounts[0] / lock_name,
-                timeout=10.0,
-                poll_interval=0.01,
-                fsync=fsync,
-            ),
-        ):
-            pass
-    except Exception as exc:  # noqa: BLE001
-        recovery_error = f"Post-kill recovery failed: {type(exc).__name__}: {exc}"
-        print(_describe_stall(trace, mounts, lock_name), flush=True)
-    recovery_ms = (time.monotonic() - recovery_start) * 1000.0
+    recovery_ms = 0.0
+    for mount in mounts:
+        recovery_start = time.monotonic()
+        trace: list[tuple[float, float, str]] = []
+        try:
+            with (
+                _trace_os_calls(trace),
+                strif.mkdir_lock(mount / lock_name, timeout=10.0, poll_interval=0.01, fsync=fsync),
+            ):
+                pass
+        except Exception as exc:  # noqa: BLE001
+            recovery_error = f"Post-kill recovery failed: {type(exc).__name__}: {exc}"
+            print(_describe_stall(trace, mounts, lock_name), flush=True)
+            break
+        finally:
+            recovery_ms = max(recovery_ms, (time.monotonic() - recovery_start) * 1000.0)
 
     # Clean up locktmp directory left over from killed stagers/retirers.
     locktmp = mounts[0] / f".{lock_name}.locktmp"
@@ -479,6 +482,20 @@ def run_sigkill_stress(
         recovery_ms=round(recovery_ms, 2),
         error=first_error or recovery_error,
     )
+
+
+def describe_mount(path: Path) -> str:
+    """Return the filesystem type and options that `findmnt` reports, for the record."""
+    findmnt = shutil.which("findmnt")
+    if findmnt is None:
+        return "unknown (findmnt is not installed)"
+    result = subprocess.run(
+        [findmnt, "-n", "-o", "FSTYPE,OPTIONS", "-T", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return " ".join(result.stdout.split()) or "unknown"
 
 
 def _measure_cycle_ms(lock_path: Path, *, fsync: bool, iterations: int = 15) -> float:
@@ -622,6 +639,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0 if ok else 1
 
+        mount_info = {str(mount): describe_mount(mount) for mount in mounts}
+        for name, info in mount_info.items():
+            print(f"mount: {name} {info}")
         oracle = run_overlap_oracle(
             mounts,
             processes=args.processes,
@@ -684,6 +704,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         summary: dict[str, Any] = {
+            "mounts": mount_info,
             "overlap_oracle": asdict(oracle),
             "invariants": asdict(invariants),
             "sigkill_stress": asdict(sigkill) if sigkill is not None else None,

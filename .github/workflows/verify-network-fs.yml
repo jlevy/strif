@@ -111,6 +111,42 @@ jobs:
       - name: Test SMB 3.0, with and without server inode numbers
         run: devtools/netfs/loopback.sh smb
 
+  disk-formats:
+    name: Local disk formats (btrfs, xfs, FAT, tmpfs, overlayfs)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv (official Astral action)
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          # uv-x86_64-unknown-linux-gnu.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          require-checksums: true
+          enable-cache: false
+          python-version: "3.14"
+
+      - name: Set up Python and dependencies
+        run: |
+          uv python install
+          uv sync --locked --all-extras --all-groups
+
+      - name: Install disk format tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs xfsprogs dosfstools exfatprogs
+
+      - name: Test each disk format
+        run: devtools/netfs/loopback.sh disks
+
   multi-host:
     name: Multi-host NFS and 9p (separate VMs)
     # Slow, so not part of PR CI. Runs before releases, weekly, and on demand.

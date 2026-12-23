@@ -1254,7 +1254,7 @@ pinned-directory-fd and path-based layers:
   touching lock or harness files, on a weekly schedule, and as a pre-release gate in
   `publish.yml` without slowing down everyday `ci.yml` runs.
   On Ubuntu 24.04 against real Linux kernel `nfsd` and Samba 4.19,
-  [`devtools/verify_network_fs.py`](../devtools/verify_network_fs.py) verifies four live
+  [`devtools/verify_network_fs.py`](../devtools/verify_network_fs.py) verifies five live
   mounts with distinct kernel superblocks:
   - **Default-option NFSv4.2** across two client caches (`nosharecache`; one host, so
     the server sees a single NFSv4 client; default `acdirmin`/`acregmin` — *not*
@@ -1263,6 +1263,14 @@ pinned-directory-fd and path-based layers:
     `45+` kills, `0` overlaps, ~7–8 ms recovery), non-local Q3 / foreign-sibling Q5 /
     operator-release invariants (~6.8 ms uncontended cycle), and the targeted lock
     pytest suite on live NFSv4.2 (`215` passed, `5` local-only skipped, `0` failed).
+  - **Default-option NFSv4.1** (offered by AWS EFS, Azure Files, and GCP Filestore)
+    across two client caches on one host: overlap oracle (`160/160` holds, `0`
+    overlaps), `SIGKILL` stress (`590` holds, `49` kills, `0` overlaps, ~4 ms recovery),
+    and invariants. This tests the protocol version on Linux `nfsd`, not those services.
+  - **Stale-cache search** on NFSv4.2, NFSv4.1, and NFSv3
+    ([`devtools/netfs/stale_cache_fuzz.py`](../devtools/netfs/stale_cache_fuzz.py)): one
+    lock operation at a time through either mount, with process deaths at each stage,
+    for 60 s each (39,697 steps on 2026-12-23, none stalled).
   - **Default-option NFSv3** across two independent client caches (`nosharecache`):
     overlap oracle (`160/160` holds, `0` overlaps), `SIGKILL` stress (`460+` holds,
     `45+` kills, `0` overlaps, ~7 ms recovery), and invariants (~5.7 ms uncontended

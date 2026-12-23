@@ -12,6 +12,7 @@ For what the lock guarantees, see the [lock reference](mkdir-lock-reference.md).
 | --- | --- | --- |
 | `devtools/verify_network_fs.py DIR` | One host, any mounted directory | Python and the mounted drive |
 | `devtools/netfs/loopback.sh nfs` or `smb` | Real kernel NFS or SMB, one host, separate client caches | Linux with sudo and NFS or CIFS support |
+| `devtools/netfs/loopback.sh disks` | btrfs, xfs, vfat, exfat, tmpfs, and overlayfs on this machine | Linux with sudo |
 | `devtools/netfs/stale_cache_fuzz.py A B` | One process at a time on two mounts of one directory, to find stale-cache stalls; part of `loopback.sh nfs` | Two mounts with separate caches |
 | `devtools/netfs/multihost_lab.py run all` | Separate machines: remote holders, crashes, reboots, clones, server restarts, partitions | Linux with root and QEMU |
 | `devtools/netfs/lock_witness.py` | Your own machines sharing a real network drive | Two or more hosts and the drive |
@@ -44,12 +45,14 @@ uv run --locked pytest tests/test_mkdir_locking.py --basetemp="$DRIVE/pytest-tmp
 
 Expected: `PASS` on every line, `overlaps=0`, and `local_fs=False`.
 
-## Test Loopback NFS and SMB
+## Test Loopback NFS and SMB, and Local Disk Formats
 
 ```bash
-sudo apt-get install -y nfs-kernel-server nfs-common samba cifs-utils
+sudo apt-get install -y nfs-kernel-server nfs-common samba cifs-utils \
+  btrfs-progs xfsprogs dosfstools exfatprogs
 devtools/netfs/loopback.sh nfs
 devtools/netfs/loopback.sh smb
+devtools/netfs/loopback.sh disks
 ```
 
 Each command sets up its server and mounts, tests them, and cleans up.
@@ -166,9 +169,27 @@ Record a new filesystem type in the lock reference’s
 [Verification Boundary](mkdir-lock-reference.md#verification-boundary), listing only
 what was run.
 
+## Before a Release
+
+Run these on the exact commit you will tag.
+All must pass:
+
+```bash
+make check
+devtools/netfs/loopback.sh nfs
+devtools/netfs/loopback.sh smb
+devtools/netfs/loopback.sh disks
+sudo python3 devtools/netfs/multihost_lab.py build
+sudo python3 devtools/netfs/multihost_lab.py run all
+```
+
+`publish.yml` runs the same checks and does not publish if one fails.
+Also test a real shared drive between your own hosts if one is available.
+That step is manual, because CI has no such drive.
+
 ## Automation
 
 [`verify-network-fs.yml`](../.github/workflows/verify-network-fs.yml) calls these
-commands: the loopback tests on lock-related pull requests, and all of them weekly, on
-demand, and before each release.
+commands: the loopback and disk tests on lock-related pull requests, and all of them
+weekly, on demand, and before each release.
 Keep test logic in the scripts, never in the workflow.

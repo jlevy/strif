@@ -1,19 +1,22 @@
 #!/bin/bash
-# Test strif.mkdir_lock on loopback NFS or SMB mounts on this Linux machine.
+# Test strif.mkdir_lock on loopback NFS or SMB mounts, or on local disk formats, on this
+# Linux machine.
 #
 #   devtools/netfs/loopback.sh nfs          # set up, test, and tear down
 #   devtools/netfs/loopback.sh smb
+#   devtools/netfs/loopback.sh disks        # btrfs, xfs, vfat, exfat, tmpfs, and overlayfs
 #   devtools/netfs/loopback.sh nfs up       # or one step: up, test, down
 #   KILL_ROUNDS=50 devtools/netfs/loopback.sh nfs    # more NFSv4.2 kill rounds (default 6)
 #   FUZZ_SECONDS=600 devtools/netfs/loopback.sh nfs  # longer stale-cache search (default 60)
 #   DIR_DELEGATIONS=N devtools/netfs/loopback.sh nfs # turn off NFSv4 directory delegations
 #                                                     (Linux 7.0; lasts until reboot)
 #
-# Each filesystem is mounted twice with separate client caches. Both mounts are on one
+# NFS and SMB are mounted twice with separate client caches. Both mounts are on one
 # host; use multihost_lab.py for tests that need separate hosts.
 #
 # Needs sudo, uv, kernel NFS or CIFS support, and these packages (Ubuntu or Debian):
 #   nfs: nfs-kernel-server nfs-common      smb: samba cifs-utils
+#   disks: btrfs-progs xfsprogs dosfstools exfatprogs
 # `up` starts the system NFS server, or a private Samba server on port 1445. `down` removes
 # only what `up` added; the NFS server is left running.
 set -euo pipefail
@@ -120,10 +123,51 @@ CONF
 smb_test() {
     local run=run-$$
     mkdir -p "$base/smba/$run" "$base/smb_noserverino/$run-ino"
+    harness --self-test-broken-lock "$base/smba/$run" "$base/smbb/$run"
     harness --expect-non-local --processes 4 --holds 40 --sigkill-seconds 6 \
         "$base/smba/$run" "$base/smbb/$run"
     harness --expect-non-local --processes 4 --holds 25 --sigkill-seconds 4 \
         "$base/smb_noserverino/$run-ino"
+}
+
+disk_formats="btrfs xfs vfat exfat"
+
+disks_up() {
+    local t opts
+    for t in $disk_formats; do
+        sudo mkdir -p "$base/disk-$t"
+        sudo rm -f "$base/$t.img"
+        sudo truncate -s 512M "$base/$t.img"
+        sudo "mkfs.$t" "$base/$t.img" >/dev/null
+        opts=loop
+        case $t in *fat) opts="loop,uid=$(id -u),gid=$(id -g)" ;; esac
+        sudo mount -o "$opts" "$base/$t.img" "$base/disk-$t"
+    done
+    sudo mkdir -p "$base"/{disk-tmpfs,disk-overlay,overlay-store}
+    sudo mount -t tmpfs tmpfs "$base/disk-tmpfs"
+    # Overlay layers cannot be on every disk format, so keep them on a second tmpfs.
+    sudo mount -t tmpfs tmpfs "$base/overlay-store"
+    sudo mkdir "$base"/overlay-store/{lower,upper,work}
+    sudo mount -t overlay overlay "$base/disk-overlay" \
+        -o "lowerdir=$base/overlay-store/lower,upperdir=$base/overlay-store/upper,workdir=$base/overlay-store/work"
+    sudo chmod 1777 "$base"/disk-{btrfs,xfs,tmpfs,overlay}
+}
+
+disks_test() {
+    local t run=run-$$
+    for t in $disk_formats tmpfs overlay; do
+        harness --processes 4 --holds 40 --sigkill-seconds 6 "$base/disk-$t/$run"
+    done
+    # FAT has no symlinks, modes, or FIFOs, which much of the test suite needs.
+    for t in btrfs xfs tmpfs overlay; do
+        uv run --locked pytest tests/test_mkdir_locking.py -q --basetemp="$base/disk-$t/$run-pytest"
+    done
+}
+
+disks_down() {
+    local t
+    unmount disk-{btrfs,xfs,vfat,exfat,tmpfs,overlay} overlay-store
+    for t in $disk_formats; do sudo rm -f "$base/$t.img"; done
 }
 
 unmount() {
@@ -157,8 +201,8 @@ diagnose() {
 }
 
 case "$kind:$step" in
-nfs:up | nfs:test | nfs:down | smb:up | smb:test | smb:down) "${kind}_$step" ;;
-nfs:all | smb:all)
+nfs:up | nfs:test | nfs:down | smb:up | smb:test | smb:down | disks:up | disks:test | disks:down) "${kind}_$step" ;;
+nfs:all | smb:all | disks:all)
     finish() {
         local code=$?
         if [ "$code" != 0 ]; then diagnose; fi
