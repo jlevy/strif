@@ -150,6 +150,9 @@ _LOCK_DIR_MODE = 0o775
 _STAGE_REFRESH_INTERVAL_S = _SIDECAR_RETENTION_S / 4.0
 _WIN_RETRY_S = 1.0
 _WIN_RETRY_POLL_S = 0.01
+# Linux SMB mounts cache attributes for 1 s by default (`actimeo=1`), so a false
+# "not a directory" can last that long.
+_SMB_NOT_A_DIR_RECHECK_S = 2.0
 _WIN_DELETE_PENDING_RETRIES = 5
 _INSPECT_TRANSITION_RETRIES = 4
 _MAX_OWNER_BYTES = 65_536
@@ -3576,6 +3579,17 @@ def _retire_lock(
                                 effective_deadline=effective_deadline,
                             )
                         if (remaining := effective_deadline - time.monotonic()) <= 0:
+                            if is_smb_eio:
+                                # A slow server can use up the time before the third try. A
+                                # release that gives up leaves the lock held, so allow the
+                                # fallback its own time, unless the caller set a deadline.
+                                if retry_deadline is None:
+                                    effective_deadline = time.monotonic() + _WIN_RETRY_S
+                                return _retire_via_direct_unlink(
+                                    path,
+                                    owner_name=owner_name,
+                                    effective_deadline=effective_deadline,
+                                )
                             raise
                         time.sleep(min(_WIN_RETRY_POLL_S, remaining))
                         continue
@@ -3856,6 +3870,27 @@ def _is_own_committed_inspection(state: _AcquireState, insp: _LockInspection) ->
     return insp.kind == "valid" and insp.token == state.token
 
 
+def _recheck_smb_not_a_dir(state: _AcquireState, insp: _LockInspection) -> _LockInspection:
+    """
+    Inspect `<lock>` again while a Linux SMB mount says it is not a directory.
+
+    Waits up to `_SMB_NOT_A_DIR_RECHECK_S`, but never past the caller's deadline. Returns at
+    once for other results, other filesystems, and symlinks.
+    """
+    if insp.kind != "not_a_dir" or not _is_linux_smb_filesystem(state.path):
+        return insp
+    give_up = min(state.deadline, time.monotonic() + _SMB_NOT_A_DIR_RECHECK_S)
+    while (
+        insp.kind == "not_a_dir"
+        and not state.path.is_symlink()
+        and (remaining := give_up - time.monotonic()) > 0
+    ):
+        time.sleep(min(5 * _WIN_RETRY_POLL_S, remaining))
+        _revalidate_parent_dir(state.path.parent)
+        insp = _inspect_lock_path(state.path)
+    return insp
+
+
 def _try_commit_stage(
     state: _AcquireState,
 ) -> tuple[
@@ -3896,7 +3931,7 @@ def _try_commit_stage(
             # directory-to-directory rename when the target dentry cache is stale or
             # a reused server inode briefly collides with an unlinked regular file.
             _revalidate_parent_dir(state.path.parent)
-            insp = _inspect_lock_path(state.path)
+            insp = _recheck_smb_not_a_dir(state, _inspect_lock_path(state.path))
             if _is_own_committed_inspection(state, insp):
                 state.rename_attempted = True
                 return "committed", insp
@@ -3962,6 +3997,7 @@ def _handle_contention(
     state.restage_retries = 0
     if insp is None:
         insp = _inspect_lock_path(state.path)
+    insp = _recheck_smb_not_a_dir(state, insp)
 
     if _is_own_committed_inspection(state, insp):
         # Lost-reply `EEXIST`/`ENOTEMPTY`: our staged rename already committed at `state.path`.

@@ -9810,6 +9810,84 @@ def test_linux_smb_transient_non_directory_lstat_is_rechecked(
     assert enotdir_hits == [1]
 
 
+def _always_smb(_path: Path) -> bool:
+    return True
+
+
+@pytest.mark.parametrize("refusal", [errno.ENOTDIR, errno.ENOTEMPTY])
+def test_linux_smb_acquire_waits_out_a_cached_non_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: int
+) -> None:
+    """
+    An SMB client can cache a wrong file type for `<lock>` for a second. `acquire` must not
+    raise `NotADirectoryError` for it, but must for a real regular file.
+    """
+    lock_path = tmp_path / "cached.lock"
+    reg_file = tmp_path / "regular"
+    reg_file.write_text("x", encoding="utf-8")
+    real_lstat = os.lstat
+    real_rename = os.rename
+    stale_until = [0.0]
+
+    def stale_lstat(p: Any, *, dir_fd: int | None = None) -> os.stat_result:
+        if Path(p) == lock_path and time.monotonic() < stale_until[0]:
+            return real_lstat(reg_file)
+        return real_lstat(p, dir_fd=dir_fd)
+
+    def refuse_once(src: Any, dst: Any, **kwargs: Any) -> None:
+        if Path(dst) == lock_path and stale_until[0] == 0.0:
+            stale_until[0] = time.monotonic() + 0.3
+            raise OSError(refusal, os.strerror(refusal), str(src), None, str(dst))
+        real_rename(src, dst, **kwargs)
+
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_smb)
+    monkeypatch.setattr("os.lstat", stale_lstat)
+    monkeypatch.setattr("os.rename", refuse_once)
+    with mkdir_lock(lock_path, timeout=5.0):
+        assert time.monotonic() >= stale_until[0] > 0.0
+
+    began = time.monotonic()
+    with pytest.raises(NotADirectoryError):
+        acquire_mkdir_lock(reg_file, timeout=0.2)
+    assert time.monotonic() - began < 1.5, "the recheck ignored the timeout"
+
+
+def test_linux_smb_release_uses_the_direct_unlink_when_renames_are_slow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    On a slow SMB server, one refused rename can use up the release's time. The release must
+    still try the direct unlink: giving up leaves the lock held until this process exits.
+    """
+    lock_path = tmp_path / "slow_smb.lock"
+    handle = acquire_mkdir_lock(lock_path, timeout=5.0)
+    owner_path = lock_path / f"owner-{handle.token}.json"
+    real_rename = os.rename
+    real_unlink = os.unlink
+    refused = {"rename": 0, "unlink": 0}
+
+    def slow_refused_rename(src: Any, dst: Any, **kwargs: Any) -> None:
+        if Path(src) == owner_path:
+            refused["rename"] += 1
+            time.sleep(0.06)
+            raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+        real_rename(src, dst, **kwargs)
+
+    def unlink_refused_once(target: Any, **kwargs: Any) -> None:
+        if Path(target) == owner_path and refused["unlink"] == 0:
+            refused["unlink"] += 1
+            raise OSError(errno.EIO, "Input/output error", str(target))
+        real_unlink(target, **kwargs)
+
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_smb)
+    monkeypatch.setattr(ml, "_WIN_RETRY_S", 0.05)
+    monkeypatch.setattr("os.rename", slow_refused_rename)
+    monkeypatch.setattr("os.unlink", unlink_refused_once)
+    assert handle.release() is True
+    assert refused == {"rename": 1, "unlink": 1}
+    assert not lock_path.exists()
+
+
 def test_linux_smb_release_rechecks_transient_non_directory_lstat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
