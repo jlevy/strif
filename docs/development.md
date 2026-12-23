@@ -133,6 +133,11 @@ Its key defaults:
   `pip-audit`) after dependency changes.
   Advisory audits catch known vulnerabilities but are not malware scanners.
 
+## Testing on Network Filesystems
+
+See [network-fs-qa.md](network-fs-qa.md) for testing `mkdir_lock` on NFS, SMB, and other
+network filesystems.
+
 ## Publishing Releases
 
 See [publishing.md](publishing.md) for instructions on publishing to PyPI.

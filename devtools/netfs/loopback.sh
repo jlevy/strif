@@ -1,0 +1,149 @@
+#!/bin/bash
+# Test strif.mkdir_lock on loopback NFS or SMB mounts on this Linux machine.
+#
+#   devtools/netfs/loopback.sh nfs          # set up, test, and tear down
+#   devtools/netfs/loopback.sh smb
+#   devtools/netfs/loopback.sh nfs up       # or one step: up, test, down
+#
+# Each filesystem is mounted twice with separate client caches. Both mounts are on one
+# host; use multihost_lab.py for tests that need separate hosts.
+#
+# Needs sudo, uv, kernel NFS or CIFS support, and these packages (Ubuntu or Debian):
+#   nfs: nfs-kernel-server nfs-common      smb: samba cifs-utils
+# `up` starts the system NFS server, or a private Samba server on port 1445. `down` removes
+# only what `up` added; the NFS server is left running.
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+export UV_CONFIG_FILE="$PWD/uv.toml"
+kind=${1:-}
+step=${2:-all}
+base=/var/tmp/strif-loopback
+exports=/etc/exports.d/strif-loopback.exports
+smb=$base/smb-server
+
+harness() { uv run --locked python devtools/verify_network_fs.py "$@"; }
+separate_caches() { test "$(stat -c %d "$1")" != "$(stat -c %d "$2")"; }
+
+nfs_up() {
+    sudo mkdir -p "$base/nfs-export" "$base"/{nfs4a,nfs4b,nfs3a,nfs3b} /etc/exports.d
+    sudo chmod 1777 "$base/nfs-export"
+    echo "$base/nfs-export 127.0.0.1(rw,sync,no_subtree_check,no_root_squash,insecure)" |
+        sudo tee "$exports" >/dev/null
+    sudo systemctl start rpcbind rpc-statd nfs-server
+    sudo exportfs -ra
+    # Default caching (not noac). nosharecache gives the second mount its own client cache.
+    for v in 4.2 3; do
+        sudo mount -t nfs -o "vers=$v" "127.0.0.1:$base/nfs-export" "$base/nfs${v%%.*}a"
+        sudo mount -t nfs -o "vers=$v,nosharecache" "127.0.0.1:$base/nfs-export" "$base/nfs${v%%.*}b"
+        separate_caches "$base/nfs${v%%.*}a" "$base/nfs${v%%.*}b"
+    done
+    mount | grep "$base/nfs"
+}
+
+nfs_test() {
+    local run=run-$$
+    harness --self-test-broken-lock "$base/nfs4a/$run" "$base/nfs4b/$run"
+    for v in 4 3; do
+        mkdir -p "$base/nfs${v}a/$run-v$v"
+        harness --expect-non-local --processes 4 --holds 40 --sigkill-seconds 6 \
+            "$base/nfs${v}a/$run-v$v" "$base/nfs${v}b/$run-v$v"
+    done
+    uv run --locked pytest tests/test_mkdir_locking.py --basetemp="$base/nfs4a/$run-pytest" \
+        -k "not real_namespace and not different_boot_id and not earlier_boot" -rs
+}
+
+smb_up() {
+    sudo mkdir -p "$smb"/{share,state} "$base"/{smba,smbb,smb_noserverino}
+    sudo chmod 1777 "$smb/share"
+    sudo tee "$smb/smb.conf" >/dev/null <<CONF
+[global]
+   map to guest = Bad User
+   server min protocol = SMB2
+   smb ports = 1445
+   bind interfaces only = yes
+   interfaces = lo
+   private dir = $smb/state
+   lock directory = $smb/state
+   state directory = $smb/state
+   cache directory = $smb/state
+   pid directory = $smb/state
+   log file = $smb/log.%m
+[striflock]
+   path = $smb/share
+   writable = yes
+   guest ok = yes
+   create mask = 0666
+   directory mask = 0777
+CONF
+    sudo smbd --daemon --configfile="$smb/smb.conf"
+    for _ in $(seq 50); do
+        if (exec 3<>/dev/tcp/127.0.0.1/1445) 2>/dev/null; then break; fi
+        sleep 0.2
+    done
+    local opts
+    opts="guest,port=1445,uid=$(id -u),gid=$(id -g),file_mode=0777,dir_mode=0777,vers=3.0"
+    # nosharesock gives each further mount its own connection, session, and client cache.
+    # noserverino makes the client invent inode numbers.
+    sudo mount -t cifs //127.0.0.1/striflock "$base/smba" -o "$opts"
+    sudo mount -t cifs //127.0.0.1/striflock "$base/smbb" -o "$opts,nosharesock"
+    sudo mount -t cifs //127.0.0.1/striflock "$base/smb_noserverino" \
+        -o "$opts,noserverino,nosharesock"
+    separate_caches "$base/smba" "$base/smbb"
+    mount | grep "$base/smb"
+}
+
+smb_test() {
+    local run=run-$$
+    mkdir -p "$base/smba/$run" "$base/smb_noserverino/$run-ino"
+    harness --expect-non-local --processes 4 --holds 40 --sigkill-seconds 6 \
+        "$base/smba/$run" "$base/smbb/$run"
+    harness --expect-non-local --processes 4 --holds 25 --sigkill-seconds 4 \
+        "$base/smb_noserverino/$run-ino"
+}
+
+unmount() {
+    local m
+    for m in "$@"; do
+        if mountpoint -q "$base/$m"; then sudo umount "$base/$m"; fi
+    done
+}
+
+nfs_down() {
+    unmount nfs4a nfs4b nfs3a nfs3b
+    if [ -e "$exports" ]; then
+        sudo rm "$exports"
+        sudo exportfs -ra
+    fi
+}
+
+smb_down() {
+    unmount smba smbb smb_noserverino
+    if [ -e "$smb/state/smbd.pid" ]; then sudo kill "$(sudo cat "$smb/state/smbd.pid")"; fi
+}
+
+diagnose() {
+    echo "--- kernel messages"
+    sudo dmesg | grep -iE 'nfs|rpc|lockd|cifs|smb' | tail -n 40 || true
+    if [ "$kind" = smb ]; then sudo sh -c "tail -n 40 $smb/log.*" || true; fi
+}
+
+case "$kind:$step" in
+nfs:up | nfs:test | nfs:down | smb:up | smb:test | smb:down) "${kind}_$step" ;;
+nfs:all | smb:all)
+    finish() {
+        local code=$?
+        if [ "$code" != 0 ]; then diagnose; fi
+        "${kind}_down"
+        exit "$code"
+    }
+    trap finish EXIT
+    "${kind}_down"
+    "${kind}_up"
+    "${kind}_test"
+    ;;
+*)
+    sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//'
+    exit 2
+    ;;
+esac
