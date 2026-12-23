@@ -110,9 +110,11 @@ The drives are mounted at `/mnt/nfs4`, `/mnt/nfs3`, and `/mnt/9p`.
   release gate until fixed.
 - **`contention-9p`** can fail with a spurious `FileNotFoundError` (`strif-zc3f`). No
   two holders overlapped.
-- **`loopback.sh nfs`** fails occasionally on NFSv4.2: after workers are killed,
-  acquiring a free lock times out (`strif-67ga`). No two holders overlapped.
-  The output shows the slow calls and what each mount sees; add it to the bead.
+- **`loopback.sh nfs`** often fails on Linux 7.0, which has NFSv4 directory delegations.
+  After workers are killed, one of the two mounts keeps a stale `.locktmp` entry and
+  cannot acquire a free lock (`strif-67ga`). No two holders overlapped.
+  It passes with `DIR_DELEGATIONS=N`, which turns the kernel feature off.
+  Tests between separate hosts have not shown it.
 - **`snapshot-clone`** is not part of `all`. VMs restored from one snapshot look like
   the same machine in the same boot, so one can reclaim the other’s live lock
   (`strif-s8au`). The lock reference requires unique machine IDs or `reclaim_dead=False`

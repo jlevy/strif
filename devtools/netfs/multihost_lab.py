@@ -481,7 +481,16 @@ def snapshot_clone(lab: Lab) -> None:
 
     try:
         start("sandbox", [])
-        _serial(run / "sandbox.sock", "cat /proc/sys/kernel/random/boot_id", 180)
+        # Linux creates the boot ID when it is first read, so read it before the snapshot, as
+        # any booted system has. The first command can be lost while the shell starts.
+        deadline = time.monotonic() + 180
+        while not re.search(
+            r"^[0-9a-f-]{36}$",
+            _serial(run / "sandbox.sock", "cat /proc/sys/kernel/random/boot_id", 180),
+            re.MULTILINE,
+        ):
+            if time.monotonic() > deadline:
+                raise ScenarioFailed("the sandbox VM has no usable shell")
         _monitor(run / "sandbox.mon", "stop")
         _monitor(run / "sandbox.mon", f'migrate "exec:cat > {state}"')
         deadline = time.monotonic() + 120
