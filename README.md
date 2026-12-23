@@ -4,11 +4,9 @@ Strif is a focused, zero-dependency library of 49 string, file, and concurrency
 utilities for modern Python (3.11+)—core string, hashing, and atomic-file helpers (~2.7k
 LOC) alongside a hardened cross-platform `mkdir_lock` module (~4.4k LOC).
 
-It provides a minimal set of primitives for filesystem and concurrency work that is easy
-to get subtly wrong—atomic file writes, safe temp files, portable file locking, sortable
-IDs, and stable hashing—saving the extensive development, debugging, and testing cycles
-that otherwise recur across projects as non-atomicity, locking, and edge-case bugs keep
-cropping up.
+It covers primitives that are easy to get subtly wrong—atomic file writes, safe temp
+files, portable file locking, sortable IDs, and stable hashing—so you avoid recurring
+development, debugging, and testing cycles as non-atomicity and locking bugs crop up.
 
 > [!TIP]
 >
@@ -25,13 +23,11 @@ cropping up.
 
 ## Why Use strif (Especially with Coding Agents)
 
-Strif is designed so any coding agent that reads it can either install it directly or
-learn and copy from it to level up its Python code—avoiding pitfalls and common
-confusions (non-atomic writes, broken network-mount locking, temp-file leaks, unstable
-hashes) that otherwise take expensive testing or production incidents to surface.
-Its surface area is focused and self-contained enough that once you point an agent to
-it, it breaks the recurring cycle of re-implementing, debugging, and re-testing the same
-subtle helpers across projects.
+Pointing a coding agent at strif—to install directly or copy from—gives you
+**correctness by construction** instead of correctness by policy.
+Agents reach for tested, zero-dependency primitives instead of reinventing subtle
+filesystem and locking code whose pitfalls otherwise surface only under expensive
+testing or production load.
 A prompt as simple as this is usually enough:
 
 > Run `uv add strif` and review its docs, then always use it for atomic file writes,
