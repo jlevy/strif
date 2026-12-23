@@ -5601,6 +5601,8 @@ def test_initial_pid_namespace_still_reclaims_an_earlier_boot_owner(tmp_path: Pa
     """In the initial PID namespace the same driver reclaims a dead owner of an earlier boot."""
     if ml._local_pidns() != ml._INITIAL_PIDNS:
         _skip_namespace_test("the test process does not run in the initial PID namespace")
+    if not ml._is_verified_local_filesystem(tmp_path):
+        pytest.skip("earlier-boot reclaim fails closed off verified local filesystems (Q3)")
     out = _run_namespace_scenarios(
         tmp_path / "host",
         fresh_pidns=False,
@@ -9687,3 +9689,64 @@ def test_nfs4_estale_on_locktmp_purges_dentry_and_falls_back_on_release(
     monkeypatch.setattr(ml, "_ensure_locktmp_dir", always_estale)
     assert lease.release() is True
     assert not lock_path.exists()
+
+
+def test_linux_smb_transient_non_directory_lstat_is_rechecked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Live Linux SMB 3.0 `SIGKILL` stress regression: a contended `os.rename(stage, lock)` raised
+    `ENOTDIR` and the follow-up inspection briefly saw a non-directory at `<lock>`, so `acquire`
+    raised `NotADirectoryError` although no regular file ever existed there. A non-directory
+    reading on SMB must persist across rechecks before acquire trusts it; a real regular file
+    still raises, and other filesystems still fail on the first reading.
+    """
+    lock_path = tmp_path / "smb_non_dir.lock"
+    reg_file = tmp_path / "regular"
+    reg_file.write_text("x", encoding="utf-8")
+    real_lstat = os.lstat
+    real_rename = os.rename
+    stale_reads = [0]
+    enotdir_hits = [0]
+    on_smb = [True]
+
+    def _smb_mount(_p: Path) -> bool:
+        return on_smb[0]
+
+    def stale_lstat(p: os.PathLike[str] | str, *, dir_fd: int | None = None) -> os.stat_result:
+        if Path(p) == lock_path and stale_reads[0] > 0:
+            stale_reads[0] -= 1
+            return real_lstat(reg_file)
+        return real_lstat(p, dir_fd=dir_fd)
+
+    def fail_enotdir_once(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        if Path(dst) == lock_path and enotdir_hits[0] == 0:
+            enotdir_hits[0] += 1
+            stale_reads[0] = 2
+            raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(src), None, str(dst))
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _smb_mount)
+    monkeypatch.setattr("os.lstat", stale_lstat)
+    monkeypatch.setattr("os.rename", fail_enotdir_once)
+    with mkdir_lock(lock_path, timeout=5.0):
+        assert enotdir_hits == [1]
+        assert stale_reads == [0]
+    assert not lock_path.exists()
+
+    # A real regular file on SMB is still refused.
+    with pytest.raises(NotADirectoryError):
+        acquire_mkdir_lock(reg_file, timeout=5.0)
+
+    # Off SMB, the first ENOTDIR is authoritative.
+    on_smb[0] = False
+    enotdir_hits[0] = 0
+    with pytest.raises(NotADirectoryError):
+        acquire_mkdir_lock(lock_path, timeout=5.0)
+    assert enotdir_hits == [1]
