@@ -780,9 +780,8 @@ def _win_drive_root(path: Path) -> str | None:
     return None
 
 
-@functools.lru_cache(maxsize=1)
-def _linux_statfs_fn() -> Any:
-    """Return cached Linux libc `statfs64`/`statfs` function, or `None` if unavailable."""
+def _linux_statfs_magic(path: Path) -> int | None:
+    """Return Linux `struct statfs.f_type` magic for `path`, or `None` if unavailable."""
     if not sys.platform.startswith("linux"):
         return None
     ct = _import_ctypes()
@@ -799,20 +798,6 @@ def _linux_statfs_fn() -> Any:
             return None
         statfs_fn.argtypes = [ct.c_char_p, ct.c_void_p]
         statfs_fn.restype = ct.c_int
-        return statfs_fn
-    except (OSError, AttributeError, ValueError):
-        return None
-
-
-def _linux_statfs_magic(path: Path) -> int | None:
-    """Return Linux `struct statfs.f_type` magic for `path`, or `None` if unavailable."""
-    statfs_fn = _linux_statfs_fn()
-    if statfs_fn is None:
-        return None
-    ct = _import_ctypes()
-    if ct is None:
-        return None
-    try:
         buf = ct.create_string_buffer(256)
         if statfs_fn(os.fsencode(path), buf) != 0:
             return None
