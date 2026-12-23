@@ -3,14 +3,18 @@ type: is
 id: is-01mahn8s7h4ese1e6ynns5wrzv
 title: "[bug] NFSv4.2 on Linux 7.0: acquire stalls on a stale .locktmp entry (directory delegations) and times out on a free lock"
 kind: bug
-status: open
+status: in_progress
 priority: 1
-version: 5
+version: 6
+delegate: claude-code@vm
 labels: []
 dependencies: []
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
+hold: null
+hold_until: null
 created_at: 2026-12-23T14:35:46.801Z
-updated_at: 2026-12-23T15:13:53.306Z
+updated_at: 2026-12-23T15:24:17.917Z
+started_at: 2026-12-23T15:24:17.917Z
 ---
 Seen once in CI on real loopback NFSv4.2 with two client caches: run 51357197054, job 158667722659, PR 25 head 90dcaea (src identical to bc282ac).
 
