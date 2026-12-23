@@ -3,16 +3,20 @@ type: is
 id: is-01mahtg5vyd47x8t0vaax39zj6
 title: Add explicit NFSv4.1 (vers=4.1) coverage to loopback/pre-release gate (AWS EFS / Azure Files / GCP Filestore)
 kind: task
-status: open
+status: in_progress
 priority: 1
-version: 1
+version: 2
+delegate: claude-code@vm
 labels:
   - network-fs
   - mkdir-lock-followup
 dependencies: []
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
+hold: null
+hold_until: null
 created_at: 2026-12-23T16:07:11.997Z
-updated_at: 2026-12-23T16:07:11.997Z
+updated_at: 2026-12-23T16:08:50.947Z
+started_at: 2026-12-23T16:08:50.947Z
 ---
 User request (2026-12-23): this is a pre-release gate, so explicitly cover NFSv4.1 (vers=4.1) in addition to NFSv4.2 and NFSv3 because AWS EFS, Azure Files (NFS), and GCP Filestore Enterprise use NFSv4.1.
 
