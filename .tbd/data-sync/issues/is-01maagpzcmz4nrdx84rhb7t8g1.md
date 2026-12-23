@@ -5,7 +5,7 @@ title: "Stabilize and simplify strif.mkdir_lock before v4.0.0 / mkdir_lock/v1.0 
 kind: epic
 status: in_progress
 priority: 1
-version: 24
+version: 26
 delegate: antigravity-72e84a5c@192.168.2.128
 labels: []
 dependencies:
@@ -32,10 +32,12 @@ child_order_hints:
   - is-01mah31r8j58qn14v0h5gf0e7v
   - is-01mah31rjt6abf2wdqt2df5p3m
   - is-01mah31rxrrdyd6463vqtxp5bf
+  - is-01maj68tfy3yyxq7dw778qrpnh
+  - is-01maj68v2wwhk23qdpjnq1nt30
 hold: null
 hold_until: null
 created_at: 2026-12-20T20:01:27.954Z
-updated_at: 2026-12-23T09:17:22.743Z
+updated_at: 2026-12-23T19:32:54.490Z
 started_at: 2026-12-20T20:02:09.016Z
 ---
 Unified pre-freeze stabilization, token-named owner-file protocol (owner-<token>.json + retire-<attempt_id>.json), and Audit A + Astra Review P (P1-P9) fixes on top of jlevy/strif#17 (feat/file-locking @ 1e8555e3). Delivered as a formal 3-layer GitHub Stack so the author and Astra can review cleanly before squash-merging and cutting v4.0.0 (strif-2ydv): Layer 1 feat/file-locking (#17 @ 1e8555e3) -> Layer 2 docs/mkdir-lock-v1-spec (4044321, first-principles design & normative mkdir_lock/v1.0 spec) -> Layer 3 refactor/mkdir-lock-v1-impl (unified implementation, regression suite, README). Related: strif-u6p5, strif-zbpl.
