@@ -25,13 +25,13 @@ cropping up.
 
 ## Why Use strif (Especially with Coding Agents)
 
-Strif is a simple way to get better Python out of coding agents and break the recurring
-cycle of agents re-implementing, debugging, and re-testing the same subtle filesystem
-and concurrency helpers across projects.
-Its surface area is focused and self-contained enough that once you tell an agent to use
-it, it adopts it consistently—reaching straight for atomic file writes, portable file
-locking, sortable timestamped IDs, and stable hashing instead of introducing
-non-atomicity or locking bugs that resurface again and again.
+Strif is designed so any coding agent that reads it can either install it directly or
+learn and copy from it to level up its Python code—avoiding pitfalls and common
+confusions (non-atomic writes, broken network-mount locking, temp-file leaks, unstable
+hashes) that otherwise take expensive testing or production incidents to surface.
+Its surface area is focused and self-contained enough that once you point an agent to
+it, it breaks the recurring cycle of re-implementing, debugging, and re-testing the same
+subtle helpers across projects.
 A prompt as simple as this is usually enough:
 
 > Run `uv add strif` and review its docs, then always use it for atomic file writes,
