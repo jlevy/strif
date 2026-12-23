@@ -5,7 +5,7 @@ title: "[bug] NFSv4.2 on Linux 7.0: acquire stalls on a stale .locktmp entry (di
 kind: bug
 status: in_progress
 priority: 1
-version: 6
+version: 7
 delegate: claude-code@vm
 labels: []
 dependencies: []
@@ -13,7 +13,7 @@ parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 hold: null
 hold_until: null
 created_at: 2026-12-23T14:35:46.801Z
-updated_at: 2026-12-23T15:24:17.917Z
+updated_at: 2026-12-23T15:36:37.771Z
 started_at: 2026-12-23T15:24:17.917Z
 ---
 Seen once in CI on real loopback NFSv4.2 with two client caches: run 51357197054, job 158667722659, PR 25 head 90dcaea (src identical to bc282ac).
@@ -32,23 +32,14 @@ Next: this session is trying to reproduce it in the VM lab and will add results 
 
 ## Notes
 
-CAUSE FOUND 2026-12-23 (replaces the earlier notes here). CI job 158686905348 on PR 25 (head 9d5ad68, src same as bc282ac) failed with diagnostics on. Runner kernel: 7.0.0-1020-azure, which has NFSv4 directory delegations.
+FIXED in 5f7b859 on feat/mkdir-lock-v1 (this session).
 
-What the stuck mount did, over and over for 13 s (1,033 calls, none slow):
-1. os.mkdir(.locktmp) -> EEXIST (it exists on the server)
-2. os.lstat(.locktmp) -> ok, but this is a stale cached copy of an older, deleted .locktmp
-3. os.mkdir(.locktmp/stage-...) -> ENOENT
-4. os.listdir(parent) -> ok. This is _revalidate_parent_dir, and it does not clear the stale entry.
-At the end, that mount showed lock=ESTALE and an old .locktmp listing, while the second mount showed the lock absent. Three workers were also stuck for over 10 s. No overlap: this is a liveness bug, not an exclusion bug.
+Cause: on Linux 7.0, NFSv4 directory delegations let one mount keep a cached .locktmp after another mount of the same export on the same host replaced it. mkdir gave EEXIST, lstat succeeded, and every use gave ENOENT.
 
-Why refresh fails (inferred): the server lists a read delegation on the parent and on .locktmp for the client, so the client trusts its cache. All four test mounts share one NFS client identity, and a server need not recall a delegation when the change comes from the same client.
+Also affected release(): it raised OSError and left the lock held. Found while reproducing; not seen in CI.
 
-CONFIRMED: with nfsv4 directory_delegations=N on the same runner kernel, 26 of 26 NFSv4.2 kill rounds passed (job 158693855907). With it on, 3 of 9 failed.
+Fix: after such a failure, set the timestamp of .locktmp (and of <lock> during release). Of 14 operations tried, only this cleared the stale entry; listdir, fsync, forced statx and rmdir did not.
 
-Affected: one host with two separate mounts of the same export (nosharecache; possibly containers with their own mounts).
-Separate hosts: not reproduced. 3 of 3 contention runs between two VMs on kernel 7.0 passed, including workers killed during a hold. Those VMs are slow, about 65 holds per run, so this is weak evidence.
+Verified: deterministic reproduction on kernel 7.0 fails on 5ee7042 and passes with the fix (multihost_lab.py run stale-directory, PR 25). Two regression tests fail without the fix. Lock behavior between two separate hosts recovered even on the old code (one acquire and one release tried).
 
-Reproduce: devtools/netfs/loopback.sh nfs on Linux 7.0 (PR 25). KILL_ROUNDS=25 for more rounds.
-The NFS check on PR 25 and the release gate will usually fail until this is fixed or the setup is ruled out of scope.
-
-Not a fix, but worth knowing: rmdir(.locktmp) was tried once at the end and got ENOTEMPTY, so the ESTALE workaround in _ensure_locktmp_dir would not have cleared this.
+CI kill rounds on the fixed code: see PR 25 checks.
