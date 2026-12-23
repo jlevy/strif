@@ -5,7 +5,7 @@ title: "Stacked PR on #24: standalone NFS/SMB and multi-host lock test commands,
 kind: task
 status: in_progress
 priority: 1
-version: 2
+version: 3
 delegate: claude-code@vm
 labels:
   - network-fs
@@ -15,7 +15,7 @@ parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 hold: null
 hold_until: null
 created_at: 2026-12-23T14:14:34.704Z
-updated_at: 2026-12-23T14:30:04.635Z
+updated_at: 2026-12-23T14:34:32.497Z
 started_at: 2026-12-23T14:30:04.634Z
 ---
 User direction: every test is standalone and directly invokable; CI and release gates are optional automation that only call the same commands.
@@ -27,3 +27,13 @@ Scope:
 4. The slow multi-host suite stays out of standard CI and is included in the release gate.
 
 Will not touch src/strif/mkdir_locking.py; defects found get their own beads.
+
+## Notes
+
+Owner: Claude Code Cloud session. PR: https://github.com/jlevy/strif/pull/25 (branch claude/festive-gauss-5xyi5d), formal GitHub stack 26 on top of PR 24.
+
+Tests, docs and workflow only; src/ is unchanged, so it should not conflict with fixes on feat/mkdir-lock-v1. If that branch moves, this session rebases the stack.
+
+The release gate now includes the multi-host job. It will fail on cloned-host-9p until strif-urp7 is fixed. To check a fix: sudo python3 devtools/netfs/multihost_lab.py run cloned-host-9p
+
+Status 2026-12-23: full run through the new driver in progress.
