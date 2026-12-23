@@ -5,12 +5,17 @@ title: Verify or drop the 'Safe on FAT/exFAT' claim for mkdir_lock
 kind: task
 status: open
 priority: 2
-version: 1
+version: 2
 labels:
   - mkdir-lock-followup
+  - claude-cloud
 dependencies: []
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 created_at: 2026-12-23T16:10:01.356Z
-updated_at: 2026-12-23T16:10:01.356Z
+updated_at: 2026-12-23T16:21:53.228Z
 ---
 README and docs/mkdir-lock-reference.md claim FAT/exFAT safety; no test or run supports it (review X6). The cloud container kernel has no FAT driver. Plan: run verify_network_fs.py on a vfat loop mount in the VM lab.
+
+## Notes
+
+Assigned to claude-code@vm (has QEMU Linux VM kernel with vfat loop mount).

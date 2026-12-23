@@ -5,12 +5,17 @@ title: "Network harness: fail on hung workers, check recovery on every mount, SM
 kind: task
 status: open
 priority: 2
-version: 1
+version: 2
 labels:
   - mkdir-lock-followup
+  - claude-cloud
 dependencies: []
 parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 created_at: 2026-12-23T16:10:00.898Z
-updated_at: 2026-12-23T16:10:00.898Z
+updated_at: 2026-12-23T16:21:52.911Z
 ---
 Review finding X8 on PR 24. devtools/verify_network_fs.py joins kill-phase workers for 10 s, then kills them without failing; checks recovery through mounts[0] only. The SMB job has no broken-lock probe and no pytest run. Also record FSTYPE and mount options in the output (X20).
+
+## Notes
+
+Assigned to claude-code@vm (owner of PR #25 / verify_network_fs.py harness).
