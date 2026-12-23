@@ -69,6 +69,10 @@ three concrete advantages:
   path-based filesystem operations, error classification, prune throttling, identity
   caching, fork and signal ownership), platform verification boundary, and the public
   Python API surface.
+- **Appendix: Implementing `mkdir_lock/v1.0` in Rust**—critical Rust standard-library
+  syscall traps (`std::fs::rename` on Windows, `File::sync_all()` on macOS, `File::drop`
+  on NFS), fork/async guidance, and minimal crate footprint for a wire-interoperable
+  port.
 
 This document’s URL
 (`https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md`) is stable
@@ -87,10 +91,17 @@ Match the concurrency mechanism to the workload and mount topology:
    `strif.atomic_write_text()`) when each key has one owner, writes are idempotent, or
    last-writer-wins is valid.
    - **Write-once or generation files:** Commit with a no-replace primitive
-     (`renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS, or
+     (`renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS—note
+     that macOS ExFAT rejects `RENAME_EXCL` with `ENOTSUP`, encountered by Astral `uv`
+     in [`astral-sh/uv#16859`](https://github.com/astral-sh/uv/issues/16859) and fixed
+     with a fallback in PR [`#17115`](https://github.com/astral-sh/uv/pull/17115)—or
      `link(2)` then `unlink(temp)` on POSIX/NFS, noting that a crash before `unlink`
      leaves a residual hard link); for lock-free read-modify-write, commit `key/000123`
      and have losers re-read and retry.
+     Production tools such as [`astral-sh/uv`](https://github.com/astral-sh/uv) apply
+     this pattern first—content-addressed wheel files (`files-v0`) and atomic
+     directory/symlink swaps (`archive-v0`, `uv.lock`)—so locks protect only mutable
+     shared directories.
    - **Per-writer append logs:** Give each writer its own file and merge on read.
      Never append concurrently from multiple NFS clients with `O_APPEND`: NFS has no
      wire-level append RPC, so Linux `nfs_file_write` (`fs/nfs/file.c`) revalidates
@@ -153,13 +164,17 @@ or wedge:
   without error.
 - **Linux NFS regular-file traps and mount-option degradation:** Since Linux 2.6.12,
   `nfs_file_operations` (`fs/nfs/file.c`) emulates `flock` with whole-file byte-range
-  locks on the server, making `flock` and `fcntl` interact on NFS. On **NFSv4**,
+  locks on the server, making `flock` and `fcntl` interact on NFS—and breaking mutual
+  exclusion between an NFS client (whose `flock` becomes a POSIX `fcntl` lock on the
+  server) and a process running directly on the NFS server using local `flock`
+  ([`astral-sh/uv#18073`](https://github.com/astral-sh/uv/issues/18073)). On **NFSv4**,
   `nfs4_proc_lock` (`fs/nfs/nfs4proc.c`, commit `55725513`) enforces `FMODE_WRITE` for
-  `F_WRLCK` (`-EBADF` on `O_RDONLY`). On **NFSv3**, `nfs3_proc_lock` delegates to
-  `nlmclnt_proc` (`fs/lockd/clntproc.c`), where server `nlm_fopen` (`fs/nfsd/lockd.c`)
-  checks write permission and maps failures to `-ENOLCK` or `-ESTALE`. Mounting with
-  `nolock` or `local_lock=flock`/`all` sets `NFS_MOUNT_LOCAL_FLOCK` and silently makes
-  `flock` host-local.
+  `F_WRLCK` (`-EBADF` on `O_RDONLY`, which broke `uv 0.10.3` in
+  [`astral-sh/uv#18061`](https://github.com/astral-sh/uv/issues/18061)). On **NFSv3**,
+  `nfs3_proc_lock` delegates to `nlmclnt_proc` (`fs/lockd/clntproc.c`), where server
+  `nlm_fopen` (`fs/nfsd/lockd.c`) checks write permission and maps failures to `-ENOLCK`
+  or `-ESTALE`. Mounting with `nolock` or `local_lock=flock`/`all` sets
+  `NFS_MOUNT_LOCAL_FLOCK` and silently makes `flock` host-local.
 - **NFSv3 NLM (Network Lock Manager, `lockd`/`statd`) dead-client wedges and hangs:**
   The server’s NLM grace period (`fs/lockd/svclock.c`) covers *server* restarts.
   If an NFSv3 *client* crashes without rebooting to send an NSM (Network Status Monitor,
@@ -185,6 +200,22 @@ or wedge:
   systemd `PrivateTmp`, and containers.
   On Windows and SMB, mandatory `LockFileEx` locking and default handles lacking
   `FILE_SHARE_DELETE` trigger `EPERM`/`EACCES`/`EBUSY`.
+- **Real-world production evidence (`astral-sh/uv`):** Even a modern Rust CLI that
+  avoids locks on its hottest paths (`uv` v0.14.0, using Rust 1.89+
+  `std::fs::File::lock` in `crates/uv-fs/src/locked_file.rs` only for mutable cache,
+  environment, and tool directories) encounters this entire catalog in the wild: leaving
+  `.lock` files on disk permanently—even across `uv cache clean`—to avoid the `flock`
+  inode-unlink race ([`#8032`](https://github.com/astral-sh/uv/issues/8032)), NFSv4
+  read-only `EBADF` ([`#18061`](https://github.com/astral-sh/uv/issues/18061)), silent
+  mutual-exclusion breaks between NFS clients and server-local `flock` processes
+  ([`#18073`](https://github.com/astral-sh/uv/issues/18073)), hard failures on Lustre
+  mounts without `flock` (`ENOSYS`,
+  [`#13626`](https://github.com/astral-sh/uv/issues/13626)) and Aliyun `ossfs`
+  (`EOPNOTSUPP`, [`#13302`](https://github.com/astral-sh/uv/issues/13302)), NFS `.nfs*`
+  silly-rename cleanup errors
+  ([`#12036`](https://github.com/astral-sh/uv/issues/12036)), and blocking `flock`
+  waiters exhausting Tokio’s 512-thread blocking pool past `UV_LOCK_TIMEOUT`
+  ([`#22348`](https://github.com/astral-sh/uv/issues/22348)).
 
 ### Comparison with Alternative Locking Mechanisms
 
@@ -635,7 +666,10 @@ until an operator releases them by token.
   [`libfuse/sshfs`](https://github.com/libfuse/sshfs) (`sshfs-3.7.3`: `sshfs.c`,
   `cache.c`), [`openssh/openssh-portable`](https://github.com/openssh/openssh-portable)
   (`sftp-server.c`), [SQLite URI (`immutable=1`)](https://www.sqlite.org/uri.html),
-  [`Stebalien/tempfile`](https://github.com/Stebalien/tempfile) (`persist_noclobber`).
+  [`Stebalien/tempfile`](https://github.com/Stebalien/tempfile) (`persist_noclobber`),
+  [`astral-sh/uv`](https://github.com/astral-sh/uv) (v0.14.0, commit `088beee1`:
+  `crates/uv-fs/src/locked_file.rs`, `crates/uv-cache/src/lib.rs`, issues `#8032`,
+  `#12036`, `#13302`, `#13626`, `#16859`, `#18061`, `#18073`, `#22348`).
 
 * * *
 
@@ -722,7 +756,9 @@ Before performing filesystem mutations, implementations MUST validate the lock p
    dereferencing a final symlink, so later working-directory changes cannot strand
    release and a symlink at `<lock>` fails as not a directory.
 3. Validate `<name>`:
-   - Non-empty valid **text**, not `.` or `..`, containing neither `/` nor `\`.
+   - Non-empty valid **text** (non-UTF-8 POSIX byte sequences and unpaired Windows
+     UTF-16 surrogates MUST be rejected), not `.` or `..`, containing neither `/` nor
+     `\`.
    - **No trailing `.` or `' '` (ASCII space):** Rejected cross-platform to avoid
      POSIX/Win32/SMB alias divergence.
    - **No Windows DOS reserved device names:** Reject `CON`, `PRN`, `AUX`, `NUL`,
@@ -733,14 +769,18 @@ Before performing filesystem mutations, implementations MUST validate the lock p
      `.locktmp` under ASCII case folding plus U+212A KELVIN SIGN (`\u212a` → `k`).
    - **Filesystem length limit:** Reject `<name>` whose UTF-8 byte length exceeds the
      target filesystem’s `NAME_MAX - 9` (246 bytes on `NAME_MAX = 255`; 134 bytes on
-     eCryptfs `143`) with a name-too-long error (`ENAMETOOLONG`).
+     eCryptfs `143`) with a name-too-long error (`ENAMETOOLONG`); implementations MAY
+     enforce this either up front (via `pathconf`) or by propagating `ENAMETOOLONG` when
+     creating `.<name>.locktmp`.
 
 ## 2.2 Owner Record JSON Schema and Versioning
 
-`owner-<token>.json` is the sole JSON record format in `mkdir_lock/v1.0`: a UTF-8 JSON
-object whose serialized byte length MUST NOT exceed **64 KiB** (65,536 bytes).
-Readers MUST reject records larger than 64 KiB, invalid UTF-8, malformed JSON, or
-non-object top-level values.
+`owner-<token>.json` is the sole JSON record format in `mkdir_lock/v1.0`: a strict RFC
+8259 UTF-8 JSON object (no non-standard `NaN`, `Infinity`, or `-Infinity` tokens
+anywhere, including unknown keys) whose serialized byte length MUST NOT exceed **64
+KiB** (65,536 bytes).
+Readers MUST reject records larger than 64 KiB, invalid UTF-8, malformed or non-standard
+JSON, or non-object top-level values.
 
 ```json
 {
@@ -782,13 +822,13 @@ non-object top-level values.
 
 | Field | Requirement | Type and Normative Semantics |
 | --- | --- | --- |
-| `host` | REQUIRED | Non-empty valid **text**: node name (`uname().nodename` on POSIX; computer name on Windows). Generic names (`localhost`, `localhost.localdomain`, `localhost6`, `localhost6.localdomain6`, `(none)`, case-insensitive) never qualify for earlier-boot reclaim. If the OS returns an empty or text-invalid node name, writers MUST emit `"(none)"` and readers whose own node name is empty or invalid MUST NOT match local scope. |
+| `host` | REQUIRED | Non-empty valid **text**: node name (`uname().nodename` on POSIX; `GetHostNameW` or `GetComputerNameExW(ComputerNameDnsHostname)` on Windows—the mixed-case, untruncated DNS host label matching CPython `socket.gethostname()`, not 15-char uppercase NetBIOS `GetComputerNameW` and not an FQDN). Generic names (`localhost`, `localhost.localdomain`, `localhost6`, `localhost6.localdomain6`, `(none)`, case-insensitive) never qualify for earlier-boot reclaim. If the OS returns an empty or text-invalid node name, writers MUST emit `"(none)"` and readers whose own node name is empty or invalid MUST NOT match local scope. |
 | `pid` | REQUIRED | Integer in `[1, 2^32 - 1]` (JSON booleans excluded): process identifier. |
 | `machine_id` | OPTIONAL nullable | Non-empty valid **text** or `null`: keyed HMAC-SHA256 digest of the platform machine identifier (defined below). |
 | `boot_id` | OPTIONAL nullable | Non-empty valid **text** or `null`: authentic Linux `/proc/sys/kernel/random/boot_id` UUID (rejected if bind-mounted), macOS `sysctl kern.bootsessionuuid` UUID (or `boot:<kern.boottime seconds>`), or Windows diagnostic `boot:<floor(now - GetTickCount64() / 1000)>`. |
 | `pidns` | OPTIONAL nullable | Non-empty valid **text** or `null`: Linux `readlink("/proc/self/ns/pid")` when `/proc` belongs to the writer’s PID namespace (below); `null` elsewhere. |
 | `timens` | OPTIONAL nullable | Non-empty valid **text** or `null`: Linux `readlink("/proc/thread-self/ns/time")` (falling back to `/proc/self/ns/time` on `ENOENT`); `null` elsewhere. |
-| `start_ticks` | OPTIONAL nullable | Integer `>= 0` (JSON booleans excluded) or `null`: Linux field 22 (`starttime`) of `/proc/<pid>/stat` in the writer’s time namespace. |
+| `start_ticks` | OPTIONAL nullable | Integer in `[0, 2^64 - 1]` (JSON booleans excluded) or `null`: Linux field 22 (`starttime`) of `/proc/<pid>/stat` in the writer’s time namespace. |
 | `create_time` | OPTIONAL nullable | Finite number `> 0` (JSON booleans excluded) or `null`: process start time in Unix seconds (Linux `btime + start_ticks / CLK_TCK`; macOS `proc_pidinfo(PROC_PIDTBSDINFO)`; Windows `GetProcessTimes`). |
 
 Readers MUST treat omitted optional nullable keys identically to `null`, while strictly
@@ -805,12 +845,14 @@ Writers MUST emit `null` for `start_ticks` or `create_time` unless computed accu
 - **`machine_id` derivation (normative):** Strip surrounding ASCII whitespace from the
   raw platform identifier bytes and encode the first 32 lowercase hex digits of
   `HMAC-SHA256(key=identifier_bytes, msg=UTF8("strif.mkdir_lock/v1.0 machine_id"))`:
-  - **Linux:** `/etc/machine-id`, else `/var/lib/dbus/machine-id` (32 lowercase hex
-    digits, not all zeros).
-  - **macOS:** Hardware UUID (`gethostuuid()`) formatted as an uppercase hyphenated
-    UUID.
+  - **Linux:** `/etc/machine-id`, falling through to `/var/lib/dbus/machine-id` if
+    `/etc/machine-id` is missing, unreadable, malformed, uninitialized, or all zeros (32
+    lowercase hex digits, not all zeros).
+  - **macOS:** Hardware UUID (`gethostuuid()`, not all zeros) formatted as an uppercase
+    hyphenated UUID (`XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`).
   - **Windows:** `MachineGuid` under `HKLM\SOFTWARE\Microsoft\Cryptography` (64-bit
-    registry view, UTF-8).
+    registry view, read as `REG_SZ`, stripping any trailing NULs and surrounding ASCII
+    whitespace, preserving case verbatim, encoded as UTF-8).
   - **Test vectors:** `0123456789abcdef0123456789abcdef` →
     `5a9a182042c56695cf713a69f79b8cd2`; `B5C3A1E2-7F4D-4E21-9A6B-3C8D2E1F0A9B` →
     `fd8f00f2013789e0b3f44fe997729a41`.
@@ -965,7 +1007,7 @@ Evaluate in order:
    - On Linux, `owner.pidns` equals local `pidns` (both non-null, with own-PID-namespace
      `/proc`), and `owner.timens` equals local `timens` (distinguishing absent `ENOENT`
      on kernels `< 5.6`, which matches `null`, from unreadable errors such as `EACCES`,
-     which MUST fail closed to `unknown`).
+     which MUST fail closed to `unknown`). On non-Linux, `owner.pidns` MUST be `null`.
    - On non-Windows, both `boot_id` values are non-null and match (exact kernel UUIDs
      compared lowercase, or `boot:<seconds>` within `±5` s; on Linux,
      `/proc/sys/kernel/random/boot_id` MUST be rejected as `null` if its `st_dev`
@@ -992,7 +1034,6 @@ Evaluate in order:
        spoofing a local host `statfs` magic (such as `EXT4_SUPER_MAGIC`).
      - **macOS:** `statfs` sets `MNT_LOCAL` and the filesystem type excludes virtual,
        network, and shared-VM types.
-     - **Windows:** `GetDriveTypeW` returns `DRIVE_FIXED` on a non-UNC local path.
    - **Boot-time margin:** `token_utc_time` parsed from `<token>` is a valid UTC
      timestamp and strictly precedes the local machine’s current boot time minus a
      60-second clock-skew margin: `token_utc_time < boot_time - 60s`.
@@ -1288,6 +1329,83 @@ class LockLostError(RuntimeError):
     lock_path: Path
     token: str
 ```
+
+* * *
+
+# Appendix: Implementing `mkdir_lock/v1.0` in Rust
+
+> **Non-Normative:** Notes for a wire-interoperable Rust crate implementing Part 2 so
+> Rust and Python (`strif`) processes can share the same lock directories safely on
+> Linux, macOS, Windows, NFS, and SMB.
+
+Part 2 is language-neutral: no `v1.0` wire-format changes are required for a Rust port.
+A self-contained crate needs only two OS-binding crates (`libc` on Unix and a narrow
+feature set of `windows-sys` on Windows) with zero transitive dependencies (or
+optionally `serde_json` and `getrandom`).
+
+## Critical Rust Standard-Library Syscall Traps
+
+Audited against Rust’s `library/std/src/sys/fs/{windows,unix}.rs` (`rustc 1.100.1`),
+three `std::fs` defaults diverge silently from `mkdir_lock/v1.0` requirements and MUST
+be bypassed with direct OS calls:
+
+1. **Do NOT use `std::fs::rename` on Windows (`sys/fs/windows.rs`):** Python’s
+   `os.rename` calls `MoveFileExW(src, dst, 0)` (no replace flag).
+   Rust’s `std::fs::rename` calls `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` and, on
+   `ERROR_ACCESS_DENIED`, falls back to `SetFileInformationByHandle(FileRenameInfoEx)`
+   with `FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS`. That
+   fallback can silently overwrite an existing directory symlink or NTFS junction at
+   `<lock>` instead of failing, and lets file-to-file retire renames overwrite an
+   existing destination.
+   Call Win32 `MoveFileExW(src, dst, 0)` directly on Windows for all three protocol
+   renames (`stage -> lock`, `owner -> retire`, `stage -> clean`). (On Unix,
+   `std::fs::rename` calls plain `libc::rename`.)
+2. **Do NOT use `std::fs::File::sync_all()` or `sync_data()` on macOS
+   (`sys/fs/unix.rs`):** On Apple targets, both methods invoke `fcntl(fd, F_FULLFSYNC)`
+   rather than `fsync(2)`. `F_FULLFSYNC` costs ~10–40 ms per call on APFS and returns
+   `ENOTSUP`/`ENOTTY` on some external and network mounts.
+   Call `libc::fsync(fd)` directly on Unix (suppressing only `EINVAL`, `ENOTSUP`,
+   `EOPNOTSUPP`, and `ENOSYS`). On Windows, `File::sync_all()` maps directly to
+   `FlushFileBuffers` and is safe.
+3. **Do NOT rely on `File::drop` when closing staged `owner-<token>.json` on Unix NFS:**
+   On NFS close-to-open cache coherence, `close(2)` flushes dirty pages and can return
+   `ENOSPC`, `EDQUOT`, or `EIO`. `File::drop` ignores `close(2)` errors.
+   Transfer ownership via `into_raw_fd()`, call `libc::fsync(fd)` when `fsync` is
+   enabled, and explicitly check `libc::close(fd) == 0` once (never double-closing on
+   error).
+
+## Platform, Drop, Fork, and Async Notes
+
+- **Windows `OpenOptions` and long paths (`\\?\`):** Rust’s `std::fs::OpenOptions`
+  already defaults to `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` and
+  supports `OpenOptionsExt::custom_flags(FILE_FLAG_OPEN_REPARSE_POINT |
+  FILE_FLAG_BACKUP_SEMANTICS)` plus `GetFileInformationByHandle` on `as_raw_handle()`.
+  Because `.<name>.locktmp/stage-<token>/owner-<token>.json` adds ~100+ characters below
+  `<parent>`, normalizing long Windows paths to `\\?\` verbatim paths (as in
+  `astral-sh/uv` PR `#21627`) avoids legacy `MAX_PATH` (260) failures.
+- **No-follow `utimensat` and Linux `statfs` + `mnt_id`:** Use
+  `libc::utimensat(AT_FDCWD, c_path, ptr::null(), AT_SYMLINK_NOFOLLOW)` for stale-cache
+  timestamp refreshes on Linux NFSv4.2 without opening directory fds.
+  Cast `statfs.f_type as u64 & 0xFFFF_FFFF` (handling signed/unsigned `f_type`
+  differences across Linux ABIs/musl), open with `O_PATH | O_CLOEXEC`, read `mnt_id`
+  from `/proc/self/fdinfo/<fd>`, and match against `/proc/self/mountinfo` splitting
+  strictly on `b'\n'`.
+- **Drop and unwinding safety:** Never panic inside `Drop` (panicking during unwind
+  aborts the process).
+  Expose consuming `MkdirLock::release(self) -> Result<bool, ...>`, a closure helper
+  `with_mkdir_lock(path, opts, |lock| ...)` matching Python’s context manager
+  (`LockLostError` on normal return; preserving body errors/panics on failure), and a
+  best-effort non-panicking `Drop`.
+- **Fork safety (`pthread_atfork`):** Register one `pthread_atfork` child handler via
+  `std::sync::Once` that performs *only* an async-signal-safe
+  `FORK_GEN.fetch_add(1, Ordering::Release)`—never lock a `Mutex` or allocate inside the
+  child handler. Key process-local caches and release-lock tables by `(fork_gen, pid)`
+  and replace stale entries lazily after fork.
+- **Async runtimes:** If wrapping `mkdir_lock` for `tokio` or another async runtime, do
+  not sleep inside `spawn_blocking` across the retry loop (which risks blocking-pool
+  starvation under high contention, as seen in
+  [`astral-sh/uv#22348`](https://github.com/astral-sh/uv/issues/22348)); run short
+  single-attempt filesystem steps and sleep on the async timer between polls.
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

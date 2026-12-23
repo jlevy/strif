@@ -307,6 +307,7 @@ _LOCKTMP_FALLBACK_ERRNOS: frozenset[int] = _SPACE_EXHAUSTED_ERRNOS | frozenset(
 )
 _MAX_POSIX_PID = 0x7FFF_FFFF
 _MAX_WIN_PID = 0xFFFF_FFFF
+_MAX_START_TICKS = 0xFFFF_FFFF_FFFF_FFFF
 # Fixed inode number for Linux's initial PID namespace (PROC_PID_INIT_INO / PID_NS_INIT_INO).
 _INITIAL_PIDNS = f"pid:[{0xEFFFFFFC}]"
 # Sentinel returned by `_local_timens()` when Linux reports ENOENT (kernel < 5.6, no timens).
@@ -884,7 +885,7 @@ def _linux_mount_id(path: Path) -> str | None:
         return None
     finally:
         os.close(fd)
-    for line in info.splitlines():
+    for line in info.split("\n"):
         key, _, value = line.partition(":")
         if key == "mnt_id":
             return value.strip()
@@ -904,7 +905,7 @@ def _linux_mount_fstype(path: Path) -> str | None:
     raw = _read_proc_mountinfo()
     if mount_id is None or raw is None:
         return None
-    for line in raw.splitlines():
+    for line in raw.split("\n"):
         # mount_id parent_id major:minor root mount_point options [opt...] - fstype source opts
         parts = line.split(" ")
         if parts[0] == mount_id and "-" in parts[6:]:
@@ -1541,7 +1542,9 @@ def _validate_owner(raw_owner: object) -> dict[str, object] | None:
         return None
     owner.setdefault("create_time", None)
     start_ticks = owner.get("start_ticks")
-    if start_ticks is not None and not (_is_int(start_ticks) and cast(int, start_ticks) >= 0):
+    if start_ticks is not None and not (
+        _is_int(start_ticks) and 0 <= cast(int, start_ticks) <= _MAX_START_TICKS
+    ):
         return None
     owner.setdefault("start_ticks", None)
     return owner
@@ -2220,6 +2223,11 @@ def _remove_flat_dir(detached: Path, *, owner_file: str | None = None) -> None:
 # ---- Owner Record Parsing and Verification ----
 
 
+def _reject_json_constant(token: str) -> object:
+    """Reject non-standard JSON constants (`NaN`, `Infinity`, `-Infinity`) per RFC 8259."""
+    raise ValueError(f"Non-standard JSON constant: {token!r}")
+
+
 def _parse_owner_record_with_detail(
     raw: bytes,
     *,
@@ -2233,7 +2241,9 @@ def _parse_owner_record_with_detail(
     readability, never a reason to reject a record if missing or renamed).
     """
     try:
-        decoded = cast(object, json.loads(raw.decode("utf-8")))
+        decoded = cast(
+            object, json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+        )
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None, f"invalid {filename}"
     if not isinstance(decoded, dict):

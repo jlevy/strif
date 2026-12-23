@@ -10505,3 +10505,37 @@ def test_fqkj_enotdir_after_committed_rename_restage_sleep_and_reentrant_prune_g
         acquire_mkdir_lock(spin_lock, timeout=0.06)
     assert len(sleeps) >= 1
     assert stage_attempts[0] < 30
+
+
+def test_ka9m_strict_rfc8259_json_and_u64_start_ticks() -> None:
+    """
+    strif-ka9m cross-language wire parity:
+    - Reject non-standard RFC 8259 JSON constants (`NaN`/`Infinity`/`-Infinity`) everywhere,
+      including unknown `v1.x` keys.
+    - Bound `owner.start_ticks` to `[0, 2^64 - 1]`.
+    """
+    tok = "20261223T193000Z-123456-abc123def456"
+    base_prefix = (
+        f'{{"format":"mkdir_lock/v1.0","token":"{tok}",'
+        f'"owner":{{"host":"worker-01","pid":42,"start_ticks":'
+    )
+    max_u64 = (1 << 64) - 1
+    valid_raw = f"{base_prefix}{max_u64}}}}}".encode()
+    parsed = ml._parse_owner_record(valid_raw, filename_token=tok)
+    assert parsed is not None
+    assert cast(dict[str, object], parsed["owner"])["start_ticks"] == max_u64
+
+    overflow_raw = f"{base_prefix}{max_u64 + 1}}}}}".encode()
+    assert ml._parse_owner_record(overflow_raw, filename_token=tok) is None
+
+    for bad_const in ("NaN", "Infinity", "-Infinity"):
+        raw = (
+            f'{{"format":"mkdir_lock/v1.0","token":"{tok}",'
+            f'"extra":{bad_const},"owner":{{"host":"worker-01","pid":42}}}}'
+        ).encode()
+        assert ml._parse_owner_record(raw, filename_token=tok) is None
+        nested_raw = (
+            f'{{"format":"mkdir_lock/v1.0","token":"{tok}",'
+            f'"owner":{{"host":"worker-01","pid":42,"extra":{bad_const}}}}}'
+        ).encode()
+        assert ml._parse_owner_record(nested_raw, filename_token=tok) is None
