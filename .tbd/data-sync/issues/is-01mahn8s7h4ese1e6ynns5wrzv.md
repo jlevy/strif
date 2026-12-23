@@ -5,7 +5,7 @@ title: "[bug] NFSv4.2 on Linux 7.0: acquire stalls on a stale .locktmp entry (di
 kind: bug
 status: in_progress
 priority: 1
-version: 7
+version: 8
 delegate: claude-code@vm
 labels: []
 dependencies: []
@@ -13,7 +13,7 @@ parent_id: is-01mah5wpx0qjm0wwdhhr7n5f06
 hold: null
 hold_until: null
 created_at: 2026-12-23T14:35:46.801Z
-updated_at: 2026-12-23T15:36:37.771Z
+updated_at: 2026-12-23T15:40:02.839Z
 started_at: 2026-12-23T15:24:17.917Z
 ---
 Seen once in CI on real loopback NFSv4.2 with two client caches: run 51357197054, job 158667722659, PR 25 head 90dcaea (src identical to bc282ac).
@@ -32,7 +32,7 @@ Next: this session is trying to reproduce it in the VM lab and will add results 
 
 ## Notes
 
-FIXED in 5f7b859 on feat/mkdir-lock-v1 (this session).
+PARTLY FIXED in 5f7b859 on feat/mkdir-lock-v1. CI still failed once on that commit (PR 24, first kill round), while 7 of 7 rounds passed on PR 25 with the same lock code. A second stuck state remains; this session is on it.
 
 Cause: on Linux 7.0, NFSv4 directory delegations let one mount keep a cached .locktmp after another mount of the same export on the same host replaced it. mkdir gave EEXIST, lstat succeeded, and every use gave ENOENT.
 
@@ -41,5 +41,3 @@ Also affected release(): it raised OSError and left the lock held. Found while r
 Fix: after such a failure, set the timestamp of .locktmp (and of <lock> during release). Of 14 operations tried, only this cleared the stale entry; listdir, fsync, forced statx and rmdir did not.
 
 Verified: deterministic reproduction on kernel 7.0 fails on 5ee7042 and passes with the fix (multihost_lab.py run stale-directory, PR 25). Two regression tests fail without the fix. Lock behavior between two separate hosts recovered even on the old code (one acquire and one release tried).
-
-CI kill rounds on the fixed code: see PR 25 checks.
