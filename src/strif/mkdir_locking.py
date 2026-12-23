@@ -30,7 +30,10 @@ Contract in brief (full specification in the reference below):
   on a setgid, non-sticky parent directory (or an equivalent POSIX/NFSv4 ACL).
 - Machines sharing a lock directory have unique machine IDs (`/etc/machine-id`, the macOS
   hardware UUID, or the Windows `MachineGuid`; only a keyed hash is recorded), or pass
-  `reclaim_dead=False`, which acts on no liveness inference.
+  `reclaim_dead=False`, which acts on no liveness inference. Cold-booted VM/container
+  clones with distinct kernel `boot_id`s fail closed on shared mounts (including `9p` and
+  FUSE), whereas live RAM-snapshot-cloned VMs or `CRIU` restores sharing a mount under the
+  same `boot_id` still require unique machine IDs or `reclaim_dead=False`.
 - `fsync` defaults to `True` so a power cut on delayed-allocation filesystems (such as
   ext4) leaves a complete, reboot-recoverable owner record rather than a zero-length
   wedge (~1–2 ms on local SSDs); pass `fsync=False` to opt out in fast try-lock loops.
@@ -40,8 +43,8 @@ Contract in brief (full specification in the reference below):
 - The library exclusively owns `lock_path`, `<lock_path>/owner-<token>.json`, and
   `.<name>.locktmp/`; never create, edit, or delete entries there by hand. Operators
   release a stuck lock with `release_mkdir_lock(lock_path, token=...)`.
-- Not for object-store FUSE mounts (`gcsfuse`, `s3fs`), which lack atomic directory
-  rename.
+- Not for object-store FUSE mounts (`gcsfuse`, `s3fs`, `rclone mount`) or SFTP FUSE mounts
+  (`sshfs`), which lack atomic directory rename or POSIX status/cache guarantees.
 
 Design rationale, the `mkdir_lock/v1.0` specification, semantics and limits, and the
 verification boundary:
@@ -247,6 +250,26 @@ _LINUX_LOCAL_FS_MAGICS: frozenset[int] = frozenset(
         0x3153464A,  # jfs
         0x3434,  # nilfs2
         0x42535041,  # apfs
+    }
+)
+# Matching Linux `/proc/self/mountinfo` filesystem type allow-list (Rule 6.2).
+# Passthrough filesystems such as `9p` (`v9fs`) forward the host server's `statfs.f_type`
+# (e.g. `EXT4_SUPER_MAGIC`), so Linux must verify BOTH `statfs` magic AND mount `fstype`.
+_LINUX_LOCAL_FSTYPES: frozenset[str] = frozenset(
+    {
+        "ext2",
+        "ext3",
+        "ext4",
+        "xfs",
+        "btrfs",
+        "tmpfs",
+        "zfs",
+        "f2fs",
+        "bcachefs",
+        "reiserfs",
+        "jfs",
+        "nilfs2",
+        "apfs",
     }
 )
 # Linux CIFS/SMB kernel magics where `cifs_rename2` maps transient SMB2
@@ -829,13 +852,56 @@ def _is_linux_smb_silly_rename(name: str, path: Path) -> bool:
     return name.startswith(".__smb") and _is_linux_smb_filesystem(path)
 
 
+def _read_proc_mountinfo() -> str | None:
+    """Read `/proc/self/mountinfo` on Linux, returning `None` if unavailable."""
+    try:
+        return Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _linux_mountinfo_fstypes(path: Path) -> set[str] | None:
+    """
+    Return the set of Linux `/proc/self/mountinfo` filesystem types matching `path`'s
+    `st_dev` (`major:minor`), or `None` if `path` or mountinfo cannot be resolved.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    major_fn = getattr(os, "major", None)
+    minor_fn = getattr(os, "minor", None)
+    if major_fn is None or minor_fn is None:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    target_dev = f"{major_fn(st.st_dev)}:{minor_fn(st.st_dev)}"
+    raw = _read_proc_mountinfo()
+    if raw is None:
+        return None
+    matched: set[str] = set()
+    for line in raw.splitlines():
+        parts = line.split(" ")
+        # Format: mount_id parent_id major:minor root mount_point options [opt...] - fstype source super_opts
+        if len(parts) < 9 or parts[2] != target_dev:
+            continue
+        try:
+            sep = parts.index("-", 6)
+        except ValueError:
+            continue
+        if sep + 1 < len(parts) and parts[sep + 1]:
+            matched.add(parts[sep + 1])
+    return matched or None
+
+
 def _is_verified_local_filesystem(path: Path) -> bool:
     """
     Return `True` iff `path` is proven to reside on a local, non-shared filesystem.
 
     Used to gate earlier-boot reclaim (Rule 6.2): cloned VMs sharing a baked machine ID
     (e.g. `/etc/machine-id`) can only collide across boots on a shared/network mount.
-    Fails closed (`False`) on any unrecognized filesystem type or OS error.
+    Fails closed (`False`) on any unrecognized filesystem type, passthrough mount
+    (such as `9p` forwarding the host's `statfs` magic), or OS error.
     """
     ct = _import_ctypes()
     if ct is None:
@@ -843,7 +909,10 @@ def _is_verified_local_filesystem(path: Path) -> bool:
 
     if sys.platform.startswith("linux"):
         fs_magic = _linux_statfs_magic(path)
-        return fs_magic in _LINUX_LOCAL_FS_MAGICS
+        if fs_magic not in _LINUX_LOCAL_FS_MAGICS:
+            return False
+        fstypes = _linux_mountinfo_fstypes(path)
+        return fstypes is not None and all(ft in _LINUX_LOCAL_FSTYPES for ft in fstypes)
 
     if sys.platform == "darwin":
         libc = _macos_libc()
@@ -3263,6 +3332,7 @@ def _retire_lock(
         locktmp = _locktmp_dir(path)
         vanish_retries = 0
         smb_rename_eio_retries = 0
+        touched = False
 
         try:
             while True:
@@ -3296,6 +3366,36 @@ def _retire_lock(
                     )
                     return False
 
+                # Best-effort timestamp refresh and lock-dir check before creating `.locktmp/`
+                # so `.locktmp/` sits empty for zero intervening syscalls before `os.rename()`.
+                if not touched:
+                    _touch_owner_file_best_effort(path, owner_name)
+                    touched = True
+                try:
+                    _retry_win_permission(
+                        functools.partial(
+                            _require_real_dir,
+                            path,
+                            f"refusing to release lock path {path}: not a directory",
+                        ),
+                        deadline=effective_deadline,
+                    )
+                except FileNotFoundError:
+                    if smb_rename_eio_retries > 0:
+                        _revalidate_parent_dir(locktmp)
+                        if _verify_retire_receipt(locktmp, retire_name, token=token):
+                            break
+                    return False
+                except OSError as exc:
+                    if (
+                        _is_linux_smb_transient_error(exc, path)
+                        and (remaining := effective_deadline - time.monotonic()) > 0
+                    ):
+                        _revalidate_parent_dir(path.parent)
+                        time.sleep(min(_WIN_RETRY_POLL_S, remaining))
+                        continue
+                    raise
+
                 try:
                     locktmp = _ensure_locktmp_dir(path)
                 except OSError as exc:
@@ -3325,19 +3425,7 @@ def _retire_lock(
                         )
                     raise
 
-                # Best-effort timestamp refresh before retire rename so receipts stay fresh.
-                _touch_owner_file_best_effort(path, owner_name)
-
-                rename_started = False
                 try:
-                    # Verify neither endpoint became a symlink/reparse point right before rename.
-                    _require_real_dir(
-                        path, f"refusing to release lock path {path}: not a directory"
-                    )
-                    _require_real_dir(
-                        locktmp, f"lock administration path is not a directory: {locktmp}"
-                    )
-                    rename_started = True
                     os.rename(path / owner_name, locktmp / retire_name)
                 except OSError as exc:
                     if exc.errno in _SPACE_EXHAUSTED_ERRNOS:
@@ -3349,11 +3437,9 @@ def _retire_lock(
                             effective_deadline=effective_deadline,
                         )
                     is_smb_eio = _is_linux_smb_transient_error(exc, path)
-                    is_smb_enotdir = (
-                        rename_started
-                        and isinstance(exc, NotADirectoryError)
-                        and _is_linux_smb_filesystem(path)
-                    )
+                    is_smb_enotdir = isinstance(
+                        exc, NotADirectoryError
+                    ) and _is_linux_smb_filesystem(path)
                     if _is_transient_denial(exc) or is_smb_eio or is_smb_enotdir:
                         if is_smb_eio or is_smb_enotdir:
                             _revalidate_parent_dir(locktmp)
@@ -3558,6 +3644,7 @@ class _AcquireState:
     denied_while_absent: bool = False
     retried_after_absent: bool = False
     retried_after_empty: bool = False
+    rename_enoent_retries: int = 0
     reclaim_denied_logged: bool = False
     reclaim_denied_token: str | None = None
 
@@ -3666,16 +3753,29 @@ def _try_commit_stage(
         state.rename_attempted = True
         os.rename(state.stage_dir, state.path)
     except FileNotFoundError:
-        if state.stage_dir.exists():
+        _revalidate_parent_dir(state.path.parent)
+        _revalidate_parent_dir(_locktmp_dir(state.path))
+        if not state.path.parent.is_dir():
             state.rename_attempted = False
             raise
         committed = _reconcile_lost_rename(state.path, state.token, state.stage_stat)
         if committed is not None:
             return "committed", committed
+        if not state.stage_dir.exists():
+            state.rename_attempted = False
+            state.stage_dir = None
+            state.stage_stat = None
+            return "restage", None
+        if state.rename_enoent_retries < 3:
+            # Shared/virtualized mounts (such as 9p) can surface a transient `ENOENT` on
+            # `rename(stage, lock)` while both `<parent>` and `stage` remain intact.
+            state.rename_enoent_retries += 1
+            state.rename_attempted = False
+            if state.rename_enoent_retries > 1:
+                time.sleep(_WIN_RETRY_POLL_S)
+            return "retry_now", None
         state.rename_attempted = False
-        state.stage_dir = None
-        state.stage_stat = None
-        return "restage", None
+        raise
     except NotADirectoryError as exc:
         state.rename_attempted = False
         if _is_linux_smb_filesystem(state.path):
@@ -3742,6 +3842,7 @@ def _handle_contention(
     """Handle one contention cycle after `os.rename()` did not commit."""
     assert state.stage_stat is not None
     state.denied_while_absent = False
+    state.rename_enoent_retries = 0
     if insp is None:
         insp = _inspect_lock_path(state.path)
 
@@ -3867,8 +3968,12 @@ def acquire_mkdir_lock(
         reclaim_dead: When `True` (default), automatically reclaim a lock whose owner is
             strictly proven dead on this machine and in this PID namespace (in this boot,
             or in an earlier boot on verified local filesystems on macOS and Linux's
-            initial PID namespace when the token predates this boot). Pass `False` for
-            operator-only mode.
+            initial PID namespace when the token predates this boot). Cold-booted VM or
+            container clones with distinct kernel `boot_id`s fail closed on shared mounts,
+            but live RAM-snapshot-cloned VMs or `CRIU` restores sharing a mount under an
+            identical `boot_id` must use unique machine IDs or pass `reclaim_dead=False`.
+            Object-store (`gcsfuse`, `s3fs`, `rclone mount`) and SFTP (`sshfs`) FUSE mounts
+            are unsupported. Pass `False` for operator-only mode.
         make_parents: When `True`, create missing parent directories (default `False`).
         fsync: When `True` (default), flush `owner-<token>.json` and `stage-<token>/` to
             storage before committing `os.rename()` so a power cut on delayed-allocation
@@ -4022,7 +4127,10 @@ def mkdir_lock(
             `LockTimeoutError`.
         poll_interval: Mean seconds to sleep between contention retries.
         reclaim_dead: Whether to automatically reclaim proven-dead local holders
-            (default `True`). Pass `False` for operator-only mode.
+            (default `True`). Pass `False` for operator-only mode, or whenever live
+            RAM-snapshot-cloned VMs / `CRIU` restores share a mount under the same
+            `boot_id` without unique machine IDs. Object-store (`gcsfuse`, `s3fs`,
+            `rclone mount`) and SFTP (`sshfs`) FUSE mounts are unsupported.
         make_parents: Whether to create missing parent directories (default `False`).
         fsync: Whether to flush staged files/directories before committing (default
             `True` for ext4 power-cut safety; pass `False` to opt out in try-lock loops).

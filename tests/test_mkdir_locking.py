@@ -2350,7 +2350,17 @@ def test_fifo_owner_file_respects_zero_timeout_without_blocking(tmp_path: Path) 
     lock_path = tmp_path / "fifo.lock"
     lock_path.mkdir()
     fifo_path = _owner_file(lock_path, ml._new_lock_token())
-    mkfifo(fifo_path)
+    try:
+        mkfifo(fifo_path)
+    except OSError as exc:
+        if exc.errno in {
+            errno.EPERM,
+            errno.EOPNOTSUPP,
+            getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+            errno.ENOSYS,
+        }:
+            pytest.skip(f"filesystem does not support named pipes: {exc}")
+        raise
 
     script = (
         "import sys, time\n"
@@ -8526,10 +8536,27 @@ def test_q3_cloned_vm_earlier_boot_requires_local_fs_and_token_before_boot_time(
     live_boot = ml._get_current_boot_time_utc()
     assert live_boot is not None and 0 < live_boot <= time.time() + 1.0
 
-    # 3. Platform local-FS verifier unit checks (Linux statfs, macOS statfs, Windows GetDriveTypeW).
+    # 3. Platform local-FS verifier unit checks (Linux statfs + mountinfo, macOS statfs, Windows).
     with monkeypatch.context() as m:
         m.setattr(sys, "platform", "linux")
         magic_box = [0xEF53]  # EXT4_SUPER_MAGIC
+        st_dev = os.stat(tmp_path).st_dev
+        dev_major = os.major(st_dev) if hasattr(os, "major") else 8
+        dev_minor = os.minor(st_dev) if hasattr(os, "minor") else 1
+        if not hasattr(os, "major"):
+
+            def _fake_major(_dev: int) -> int:
+                return dev_major
+
+            def _fake_minor(_dev: int) -> int:
+                return dev_minor
+
+            m.setattr(os, "major", _fake_major, raising=False)
+            m.setattr(os, "minor", _fake_minor, raising=False)
+        dev_str = f"{dev_major}:{dev_minor}"
+        mountinfo_box: list[str | None] = [
+            f"29 1 {dev_str} / /my\\040work rw,relatime shared:1 - ext4 /dev/vda1 rw\n"
+        ]
 
         def fake_linux_statfs(_path: bytes, buf: Any) -> int:
             ctypes.c_ulong.from_buffer(buf).value = magic_box[0]
@@ -8541,13 +8568,51 @@ def test_q3_cloned_vm_earlier_boot_requires_local_fs_and_token_before_boot_time(
             return fake_linux_libc
 
         m.setattr(ctypes, "CDLL", _fake_cdll)
+        m.setattr(ml, "_read_proc_mountinfo", lambda: mountinfo_box[0])
         assert ml._is_verified_local_filesystem(tmp_path) is True
         magic_box[0] = 0x01021994  # TMPFS_MAGIC
+        mountinfo_box[0] = f"30 1 {dev_str} / /tmp rw,nosuid - tmpfs tmpfs rw\n"
         assert ml._is_verified_local_filesystem(tmp_path) is True
         for non_local_magic in (0x6969, 0xFF534D42, 0x65735546, 0x794C7630, 0x01021997):
             # NFS, SMB2, FUSE/virtiofs, overlayfs, 9p -> all fail closed!
             magic_box[0] = non_local_magic
+            mountinfo_box[0] = f"29 1 {dev_str} / / rw - ext4 /dev/vda1 rw\n"
             assert ml._is_verified_local_filesystem(tmp_path) is False
+
+        # strif-urp7 regression: passthrough filesystems (e.g. QEMU v9fs/9p) forward host
+        # `statfs` magic (0xEF53 ext4), so `/proc/self/mountinfo` fstype must also be local.
+        magic_box[0] = 0xEF53
+        for non_local_fstype in (
+            "9p",
+            "virtiofs",
+            "fuse.sshfs",
+            "fuse.bindfs",
+            "nfs4",
+            "cifs",
+            "overlay",
+            "shiftfs",
+        ):
+            mountinfo_box[0] = (
+                f"55 29 {dev_str} / /mnt/share rw,relatime shared:4 - {non_local_fstype} share rw\n"
+            )
+            assert ml._is_verified_local_filesystem(tmp_path) is False
+
+        # Missing/unreadable mountinfo, unmatched st_dev, malformed line, or mixed fstypes fail closed.
+        mountinfo_box[0] = None
+        assert ml._is_verified_local_filesystem(tmp_path) is False
+        mountinfo_box[0] = f"29 1 {dev_major + 1}:{dev_minor + 1} / / rw - ext4 /dev/vda1 rw\n"
+        assert ml._is_verified_local_filesystem(tmp_path) is False
+        mountinfo_box[0] = f"29 1 {dev_str} / / rw no_separator ext4 /dev/vda1 rw\n"
+        assert ml._is_verified_local_filesystem(tmp_path) is False
+        mountinfo_box[0] = (
+            f"29 1 {dev_str} / / rw - ext4 /dev/vda1 rw\n"
+            f"55 29 {dev_str} / /mnt/9p rw - 9p share rw\n"
+        )
+        assert ml._is_verified_local_filesystem(tmp_path) is False
+
+    if sys.platform.startswith("linux"):
+        live_fstypes = ml._linux_mountinfo_fstypes(tmp_path)
+        assert live_fstypes is not None and len(live_fstypes) >= 1
 
     with monkeypatch.context() as m:
         m.setattr(sys, "platform", "darwin")
@@ -9927,3 +9992,94 @@ def test_linux_smb_release_rechecks_transient_non_directory_lstat(
         lease3.release()
     monkeypatch.setattr("os.lstat", real_lstat)
     assert release_mkdir_lock(lock_path, token=lease3.token) is True
+
+
+def test_commit_rename_transient_enoent_revalidates_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    strif-zc3f regression: shared/virtualized mounts (such as 9p) can return a transient
+    `FileNotFoundError` from `os.rename(stage, lock)` while both `<parent>` and `stage`
+    remain intact. Revalidating and retrying up to 3 times recovers cleanly; lost-reply
+    commits reconcile even if `stage` looked cached; persistent `ENOENT` or a missing
+    parent still raises `FileNotFoundError`.
+    """
+    real_rename = os.rename
+    real_exists = Path.exists
+
+    # 1. Transient ENOENT (2x) while parent and stage exist -> retries and acquires cleanly.
+    lock_path = tmp_path / "ninep.lock"
+    enoent_left = [2]
+
+    def transient_enoent_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst) == lock_path and enoent_left[0] > 0:
+            enoent_left[0] -= 1
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(src))
+        real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("os.rename", transient_enoent_rename)
+    lease = acquire_mkdir_lock(lock_path, timeout=2.0)
+    monkeypatch.setattr("os.rename", real_rename)
+    assert enoent_left == [0]
+    assert lease.release() is True
+    assert list(tmp_path.iterdir()) == []
+
+    # 2. Lost-reply commit where rename actually succeeded on server while stale cache says stage exists.
+    lost_lock = tmp_path / "ninep_lost.lock"
+    stale_stage: list[Path | None] = [None]
+
+    def lost_reply_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst) == lost_lock:
+            real_rename(src, dst, *args, **kwargs)
+            stale_stage[0] = Path(src)
+            raise FileNotFoundError(errno.ENOENT, "lost reply", str(src))
+        real_rename(src, dst, *args, **kwargs)
+
+    def stale_cached_exists(self: Path) -> bool:
+        if stale_stage[0] is not None and self == stale_stage[0]:
+            return True
+        return real_exists(self)
+
+    monkeypatch.setattr("os.rename", lost_reply_rename)
+    monkeypatch.setattr(Path, "exists", stale_cached_exists)
+    lease2 = acquire_mkdir_lock(lost_lock, timeout=2.0)
+    monkeypatch.setattr("os.rename", real_rename)
+    monkeypatch.setattr(Path, "exists", real_exists)
+    assert lease2.release() is True
+    assert list(tmp_path.iterdir()) == []
+
+    # 3. Persistent ENOENT (>3 retries) raises FileNotFoundError loudly and cleans up stage.
+    stuck_lock = tmp_path / "ninep_stuck.lock"
+    calls = [0]
+
+    def always_enoent_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst) == stuck_lock:
+            calls[0] += 1
+            raise FileNotFoundError(errno.ENOENT, "persistent enoent", str(src))
+        real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("os.rename", always_enoent_rename)
+    with pytest.raises(FileNotFoundError):
+        acquire_mkdir_lock(stuck_lock, timeout=2.0)
+    monkeypatch.setattr("os.rename", real_rename)
+    assert calls == [4]
+    assert list(tmp_path.iterdir()) == []
+
+    # 4. Missing parent directory raises FileNotFoundError immediately on attempt 1.
+    gone_parent = tmp_path / "vanishing_parent"
+    gone_parent.mkdir()
+    gone_lock = gone_parent / "app.lock"
+    gone_calls = [0]
+
+    def remove_parent_and_enoent(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst) == gone_lock:
+            gone_calls[0] += 1
+            shutil.rmtree(gone_parent)
+            raise FileNotFoundError(errno.ENOENT, "parent gone", str(dst))
+        real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("os.rename", remove_parent_and_enoent)
+    with pytest.raises(FileNotFoundError):
+        acquire_mkdir_lock(gone_lock, timeout=2.0)
+    monkeypatch.setattr("os.rename", real_rename)
+    assert gone_calls == [1]

@@ -12,17 +12,27 @@ premature eviction of paused processes.
 Because public codebases and training data contain decades of buggy or flaky lock
 recipes, file locking is especially confusing and error-prone for coding agents asked to
 implement or review concurrency code.
-Yet the research documented here shows that for many common workloads, a cleaner general
-solution is possible: `strif.mkdir_lock` provides a drop-in zero-dependency
-implementation, paired with the primary-source justification and language-neutral
-`mkdir_lock/v1.0` specification so humans and coding agents can validate the
-implementation, verify its boundaries, or adapt it as needed without rediscovering the
-same pitfalls.
+Yet the research documented here boils down to four straightforward takeaways that
+should not get lost in the protocol details:
 
-`strif.mkdir_lock` is designed for **everyday lower-bandwidth cross-process file
-locking**—such as CLIs, developer tools, and coding-agent applications—where local disks
-and virtualized or network-backed mounts (VM and container volumes, SMB, FAT/exFAT, and
-default-option NFSv3/v4) routinely sit behind ordinary user paths.
+1. **NFS and enterprise/cloud network drives are normal infrastructure:** They are
+   stable, standard, and widely deployed—and code written for a “local” path rarely
+   stays on a strictly local disk as deployments evolve.
+2. **OS advisory locks (`flock`, `fcntl`, `LockFileEx`) generally do not work reliably
+   on network drives:** They silently degrade to host-local locks, wedge when a client
+   crashes, or break across mounts.
+3. **Ad-hoc FUSE mounts over object stores or remote transports (`gcsfuse`, `s3fs`,
+   `rclone mount`, `sshfs`) are generally unreliable for file locking** and should be
+   avoided for lock paths (use native conditional writes on object storage, or a real
+   local/NFS/SMB volume or database).
+4. **Atomic directory operations (`strif.mkdir_lock`) cover the common ground cleanly:**
+   `strif.mkdir_lock` provides a drop-in zero-dependency mutex for everyday
+   lower-bandwidth cross-process locking (CLIs, developer tools, coding-agent apps)
+   across local disks, VM/container volumes, SMB, FAT/exFAT, and default-option
+   NFSv3/v4, paired with the primary-source justification and language-neutral
+   `mkdir_lock/v1.0` specification so humans and coding agents can validate or adapt it
+   without rediscovering the same pitfalls.
+
 It intentionally chooses a **fail-closed** point in the design space (blocking rather
 than guessing a holder is dead): automatic crash and reboot recovery for proven-dead
 local holders with zero unlocked clutter, while a crashed holder on another host stays
@@ -487,6 +497,25 @@ runs).
   `mtime` is untracked, flat-bucket directory rename is disabled, hierarchical rename
   onto an empty target uses a non-atomic two-step `DeleteChildDir` then `RenameFolder`,
   and cross-mount flushes return `ESTALE`.
+- **Not for `sshfs` / SFTP FUSE mounts:** Explicitly **unsupported**, verified against
+  `libfuse/sshfs` (`sshfs-3.7.3`: `sshfs.c`, `cache.c`) and OpenSSH `sftp-server.c`:
+  - **Mutual-exclusion break with `workaround=rename`:** `sshfs` enables
+    `rename_workaround = 1` by default on macOS (`sshfs.c:4176`) and disables it only
+    when the server advertises `posix-rename@openssh.com`. Without that extension, a
+    contended `rename(stage, <lock>)` renames the live holder’s `<lock>` directory aside
+    to `<lock><10-random-digits>` (`sshfs.c:2506-2522`) and grants a second holder the
+    lock.
+  - **20-second uninvalidated directory cache:** `sshfs` defaults to `dir_cache = 1`
+    with 20 s `stat`/`dir` timeouts (`cache.c:607-609`), serves `os.listdir()` from RAM
+    without close-to-open revalidation, and never invalidates cache entries on a failed
+    `rename` (`cache.c:454-460`), blinding peer mounts to holder turnover and recovery.
+  - **Lossy SFTP v3 errors and missing POSIX metadata:** OpenSSH `errno_to_portable()`
+    (`sftp-server.c:261-292`) collapses `ENOTEMPTY`, `EEXIST`, `ENOSPC`, `EDQUOT`, and
+    `EXDEV` into `SSH2_FX_FAILURE` (mapped by `sshfs` to `EPERM`, breaking cross-user
+    and absent-lock contention handling) and maps `ENAMETOOLONG` to
+    `SSH2_FX_BAD_MESSAGE` (`EBADMSG`); SFTP v3 carries no `ctime`
+    (`st_ctime = st_mtime`, `sshfs.c:913`), applies `sftp-server`’s own `umask`, lacks
+    `fsyncdir` and `mkfifo`, and uses 1-second timestamp granularity.
 - **SQLite on NFS and SMB:** Keep mutable SQLite databases on local storage.
   Per the SQLite URI spec, `file:<path>?mode=ro&immutable=1` disables all locking and
   change detection and is safe **only** on strictly write-once snapshot files.
@@ -596,7 +625,9 @@ until an operator releases them by token.
   [`GoogleCloudPlatform/gcsfuse`](https://github.com/GoogleCloudPlatform/gcsfuse)
   (`docs/semantics.md`, `cmd/mount.go`, `internal/fs/fs.go`),
   [`jacobsa/fuse`](https://github.com/jacobsa/fuse) (`connection.go`),
-  [SQLite URI (`immutable=1`)](https://www.sqlite.org/uri.html),
+  [`libfuse/sshfs`](https://github.com/libfuse/sshfs) (`sshfs-3.7.3`: `sshfs.c`,
+  `cache.c`), [`openssh/openssh-portable`](https://github.com/openssh/openssh-portable)
+  (`sftp-server.c`), [SQLite URI (`immutable=1`)](https://www.sqlite.org/uri.html),
   [`Stebalien/tempfile`](https://github.com/Stebalien/tempfile) (`persist_noclobber`).
 
 * * *
@@ -945,9 +976,12 @@ Evaluate in order:
      Linux, verified not bind-mounted) whose lowercase forms differ.
    - **Verified local-only filesystem:** The lock resides on a filesystem verified to be
      strictly local (non-network, non-shared-VM):
-     - **Linux:** `statfs` filesystem magic belongs to a strict local-only allow-list
-       (excluding NFS, CIFS/SMB, FUSE, virtiofs, 9p, shared VM folders, and unknown
-       types).
+     - **Linux:** Both `statfs` filesystem magic AND the mount’s filesystem type in
+       `/proc/self/mountinfo` (matched by the path’s `st_dev` `major:minor`) MUST belong
+       to a strict local-only allow-list (excluding NFS, CIFS/SMB, FUSE, virtiofs, 9p,
+       overlayfs, shared VM folders, and unknown types), failing closed if mountinfo
+       cannot be resolved. Checking both prevents passthrough filesystems such as `9p`
+       (`v9fs`) from spoofing a local host `statfs` magic (such as `EXT4_SUPER_MAGIC`).
      - **macOS:** `statfs` sets `MNT_LOCAL` and the filesystem type excludes virtual,
        network, and shared-VM types.
      - **Windows:** `GetDriveTypeW` returns `DRIVE_FIXED` on a non-UNC local path.
@@ -1153,11 +1187,13 @@ pinned-directory-fd and path-based layers:
   - **ext4 power cut** (`EXT4_IOC_SHUTDOWN` without a journal flush, then remount): with
     `fsync=True`, no zero-byte or partial owner record in 80 locks; with `fsync=False`,
     all 40 locks cut 2.5 s after acquisition kept a zero-byte owner record.
-  - **FUSE:** `bindfs` (one mount) and `sshfs` (two mounts of one local directory over a
-    local SFTP pipe) passed the `verify_network_fs.py` oracle, `SIGKILL`, and invariant
-    checks with `0` overlaps.
-    The lock pytest suite passes on `bindfs` but not on `sshfs` (9 failures), so `sshfs`
-    is not a verified mount.
+  - **FUSE:** `bindfs` (one mount) passed `verify_network_fs.py` (`0` overlaps) and the
+    full lock pytest suite.
+    `sshfs` (two mounts of one local directory over a local OpenSSH SFTP pipe) passed
+    `verify_network_fs.py` in that narrow same-user `posix-rename@openssh.com` setup,
+    but failed the lock pytest suite on SFTP v3 semantics (`EPERM` errno collapse,
+    forged `ctime`, server `umask`, missing `mkfifo`, `EBADMSG` on long names) and is
+    explicitly **unsupported** (see [Operational Boundaries](#operational-boundaries)).
 - **Outside single-host CI:** Independent multi-host cloud and LAN mounts (such as AWS
   EFS, GCP Filestore, Azure Files, or multi-machine SMB servers) and non-Linux SMB
   clients (macOS/Windows clients writing AppleDouble `._*` sidecars on xattr-less

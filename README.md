@@ -407,22 +407,28 @@ On Windows, it guards against different-file FD reuse via `samestat`. Use `path`
 ## File Locking (`mkdir_lock`)
 
 Simple, portable file locking has been a notoriously messy systems problem for decades,
-spanning OS advisory-lock quirks, network-mount pitfalls, and crash-recovery races.
-That long trail of buggy and flaky lock code also makes file locking unusually confusing
-and error-prone for coding agents trying to roll a lock from scratch.
-Based on the primary-source research and specification in the
-[lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md),
-`mkdir_lock` offers a general drop-in solution for everyday lower-bandwidth
-cross-process locking—CLIs, developer tools, and coding-agent apps where local disks and
-virtualized or network-backed mounts (VM/container volumes, SMB, FAT/exFAT,
-default-option NFSv3/v4) routinely sit behind ordinary user paths—along with the
-justification and wire spec coding agents can use to validate or adapt it.
+and decades of buggy lock recipes make it especially confusing for coding agents.
+Before getting into protocol details, four basic facts govern most real-world file
+locking:
 
-Rather than OS advisory locks (`flock`/`fcntl`/`LockFileEx`), `mkdir_lock` uses one
-atomic directory rename (`mkdir_lock/v1.0`): it leaves zero unlocked clutter on disk and
-automatically recovers from proven-dead local holders, while crashed holders on another
-host stay **fail-closed** (blocking rather than guessing the holder is dead) until
-released by token.
+1. **Network drives are normal infrastructure:** NFS, SMB, and cloud/enterprise shared
+   volumes are stable, standard infrastructure, and code written for a “local” path
+   rarely stays on a local disk forever as deployments change.
+2. **OS advisory locks (`flock` / `fcntl` / `LockFileEx`) generally do not work reliably
+   on network drives:** They silently degrade to host-local locks, wedge on crashed
+   clients, or fail across mounts.
+3. **Ad-hoc FUSE mounts over object stores or remote transports (`gcsfuse`, `s3fs`,
+   `rclone mount`, `sshfs`) are generally unreliable for file locking:** Avoid them for
+   lock paths (use native conditional writes on object storage, or a local/NFS/SMB
+   volume or database).
+4. **`mkdir_lock` uses standard atomic directory operations instead:** Based on the
+   primary-source research and `mkdir_lock/v1.0` specification in the
+   [lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md),
+   it gives CLIs, developer tools, and coding-agent apps one zero-dependency drop-in
+   mutex that works safely across local disks, VM/container volumes, SMB, FAT/exFAT, and
+   default-option NFSv3/v4—with zero unlocked clutter, automatic recovery from
+   proven-dead local holders, and **fail-closed** safety across hosts (blocking until
+   released by token rather than guessing a remote holder is dead).
 
 - **`mkdir_lock(lock_path, *, timeout=30.0, poll_interval=0.05, reclaim_dead=True,
   make_parents=False, fsync=True)`**: Context manager yielding a `MkdirLock`
@@ -474,8 +480,10 @@ attribute caching; **TTL** is time-to-live expiry.)*
 - **Everyday cross-process CLI and agent-app locking:** Use `strif.mkdir_lock` whenever
   user-chosen paths may span local disks, VM/container volumes, SMB, FAT/exFAT, or
   NFSv3/v4, or when you want a zero-dependency, crash-inspectable multi-file mutex.
-  (No file lock works safely on object-store FUSE [userspace filesystem] mounts like
-  `gcsfuse` or `s3fs`; use native conditional writes there.)
+  (Avoid ad-hoc FUSE mounts over object stores or remote transports—`gcsfuse`, `s3fs`,
+  `rclone mount`, and `sshfs` are unsupported; see the
+  [lock reference](https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#operational-boundaries)
+  for why.)
 
 For kernel evidence, the full 8-alternative comparison (including `flufl.lock`,
 `proper-lockfile`, Git `.lock`, Mercurial, and `SoftFileLease`), and the
@@ -494,6 +502,12 @@ For kernel evidence, the full 8-alternative comparison (including `flufl.lock`,
   Crashed holders on another host (or across container restarts) stay fail-closed until
   you confirm the holder is gone and run
   `release_mkdir_lock(lock_path, token="<holder_token>")`—never `rm -r` `<lock_path>`.
+  Cold-booted VM and container clones (distinct kernel `boot_id`s) fail closed on shared
+  mounts including NFS, SMB, `9p`, and FUSE; however, if **live RAM-snapshot-cloned
+  microVMs or checkpoint/restore (`CRIU`) restores** run concurrently against a shared
+  mount with an identical hostname, machine ID, and `boot_id`, ensure unique machine IDs
+  or pass `reclaim_dead=False` (otherwise same-boot liveness cannot distinguish the two
+  clones).
 - **Process and user boundaries:** Not **reentrant** (one process or thread cannot
   acquire the same lock twice concurrently); forked children never hold or release a
   parent’s lock. Processes sharing a lock must run as the same user, or share a group
