@@ -8,6 +8,8 @@
 #   devtools/netfs/loopback.sh nfs up       # or one step: up, test, down
 #   KILL_ROUNDS=50 devtools/netfs/loopback.sh nfs    # more NFSv4.2 kill rounds (default 6)
 #   FUZZ_SECONDS=600 devtools/netfs/loopback.sh nfs  # longer stale-cache search (default 60)
+#   SMB_BUG_SECONDS=600 devtools/netfs/loopback.sh smb  # try longer to trigger each known
+#                                                       # SMB client bug (default 90)
 #   DIR_DELEGATIONS=N devtools/netfs/loopback.sh nfs # turn off NFSv4 directory delegations
 #                                                     (Linux 7.0; lasts until reboot)
 #
@@ -128,6 +130,8 @@ smb_test() {
         "$base/smba/$run" "$base/smbb/$run"
     harness --expect-non-local --processes 4 --holds 25 --sigkill-seconds 4 \
         "$base/smb_noserverino/$run-ino"
+    uv run --locked python devtools/netfs/smb_client_bugs.py --seconds "${SMB_BUG_SECONDS:-90}" \
+        --server-dir "$smb/share/$run" --smb-conf "$smb/smb.conf" "$base/smba/$run" "$base/smbb/$run"
 }
 
 disk_formats="btrfs xfs vfat exfat"

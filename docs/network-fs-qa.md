@@ -57,6 +57,10 @@ devtools/netfs/loopback.sh disks
 
 Each command sets up its server and mounts, tests them, and cleans up.
 Set `KILL_ROUNDS` to repeat the NFSv4.2 kill test more often, for rare failures.
+The SMB command also triggers two known bugs of the Linux SMB client on purpose
+(`smb_client_bugs.py`) and checks that locks survive them.
+If a bug did not occur in time, it prints `NOT TESTED`; set `SMB_BUG_SECONDS=600` and
+repeat.
 To keep the mounts for manual work, run the steps separately: `up`, `test`, `down`.
 
 ## Test Separate Hosts With Virtual Machines
@@ -172,7 +176,7 @@ what was run.
 ## Before a Release
 
 Run these on the exact commit you will tag.
-All must pass:
+All must pass, and the SMB run must not print `NOT TESTED`:
 
 ```bash
 make check
