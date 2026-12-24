@@ -5,7 +5,7 @@ title: Claude Code Cloud (Linux + network drive) verification pass for strif.mkd
 kind: epic
 status: open
 priority: 1
-version: 30
+version: 31
 labels:
   - claude-cloud
   - linux
@@ -34,8 +34,9 @@ child_order_hints:
   - is-01mahtnaazryd8aa5d50zdbqdy
   - is-01mahtnat2angg5e002t1taaep
   - is-01mahtnb8cvs2zfdkw45g2rmz7
+  - is-01makq462b8nefj915dmbfx1ga
 created_at: 2026-12-23T10:07:02.559Z
-updated_at: 2026-12-23T16:10:01.356Z
+updated_at: 2026-12-24T09:46:42.123Z
 ---
 End-to-end Linux and live network-drive test pass designed to be executed by a Claude Code Cloud session on Linux (with a real network drive attached) once the standalone PR feat/mkdir-lock-v1 (strif-v12k) is open, then handed back to the coordinating Antigravity session before tagging strif v4.0.0 (strif-2ydv).
 
