@@ -111,7 +111,7 @@ jobs:
           retention-days: 7
 
   verify-network-fs:
-    name: Verify loopback NFSv4.2, NFSv3, and SMB 3.0
+    name: Verify loopback NFSv4.2, NFSv4.1, NFSv3, and SMB 3.0
     # Pre-release gate: prove real kernel NFS/SMB exclusion and crash recovery on
     # this immutable commit before promoting artifacts to PyPI (keeps PR CI fast).
     permissions:

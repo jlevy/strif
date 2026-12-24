@@ -51,6 +51,14 @@ def test_overlap_oracle_passes_real_lock_and_catches_broken_lock(tmp_path: Path)
     assert bad.completed_holds == 48
 
 
+def test_overlap_oracle_reports_blocked_workers(tmp_path: Path):
+    result = verify_network_fs.run_overlap_oracle(
+        [tmp_path], processes=2, holds=1000, hold_seconds=0.05, time_limit=1.0
+    )
+    assert result.error == "workers did not finish within 1 s"
+    assert result.completed_holds < result.expected_holds
+
+
 def test_verify_network_fs_cli_negative_probe_and_json_summary(tmp_path: Path):
     assert verify_network_fs.main(["--self-test-broken-lock", str(tmp_path)]) == 0
 
