@@ -9585,7 +9585,7 @@ def test_smb_synthetic_inode_change_silly_rename_and_enotdir_resilience(
        trigger `_ForeignEntriesLeftoverError` on release or `"unexpected"` on inspection.
     3. Transient `NotADirectoryError` (`ENOTDIR`) on Linux SMB `os.rename(stage, lock)` when
        `<lock>` is a real directory or absent retries as contention while real regular files
-       still raise `NotADirectoryError` immediately.
+       still raise `NotADirectoryError`.
     """
     # 1. Mid-inspection st_ino change (like CIFS autodisabling serverino between lstat calls).
     lock_ino = tmp_path / "ino_shift.lock"
@@ -9667,7 +9667,8 @@ def test_smb_synthetic_inode_change_silly_rename_and_enotdir_resilience(
     with mkdir_lock(lock_enotdir, timeout=1.0):
         assert enotdir_hits == [1]
 
-    # Real regular file at lock path on SMB still raises NotADirectoryError immediately.
+    # A real regular file at the lock path on SMB still raises NotADirectoryError after a recheck.
+    monkeypatch.setattr(ml, "_SMB_NOT_A_DIR_RECHECK_S", 0.2)
     monkeypatch.setattr("os.rename", real_rename)
     reg_file = tmp_path / "real_file.lock"
     reg_file.write_text("not a dir", encoding="utf-8")
@@ -9878,7 +9879,8 @@ def test_linux_smb_acquire_waits_out_a_cached_non_directory(
 ) -> None:
     """
     An SMB client can cache a wrong file type for `<lock>` for a second. `acquire` must not
-    raise `NotADirectoryError` for it, but must for a real regular file.
+    raise `NotADirectoryError` for it, but must for a real regular file. If the timeout ends
+    before the two can be told apart, it is a timeout.
     """
     lock_path = tmp_path / "cached.lock"
     reg_file = tmp_path / "regular"
@@ -9904,10 +9906,24 @@ def test_linux_smb_acquire_waits_out_a_cached_non_directory(
     with mkdir_lock(lock_path, timeout=5.0):
         assert time.monotonic() >= stale_until[0] > 0.0
 
-    began = time.monotonic()
+    for timeout in (0.0, 0.2):
+        stale_until[0] = 0.0
+        began = time.monotonic()
+        with pytest.raises(LockTimeoutError, match="SMB mount can say so wrongly") as caught:
+            acquire_mkdir_lock(lock_path, timeout=timeout)
+        assert caught.value.holder_state == "unknown"
+        assert time.monotonic() - began < timeout + 1.0, "the recheck ignored the timeout"
+        assert not getattr(caught.value, "__notes__", [])
+    stale_until[0] = 0.0
+    assert acquire_mkdir_lock(lock_path, timeout=5.0).release() is True
+
+    monkeypatch.setattr(ml, "_SMB_NOT_A_DIR_RECHECK_S", 0.2)
     with pytest.raises(NotADirectoryError):
-        acquire_mkdir_lock(reg_file, timeout=0.2)
-    assert time.monotonic() - began < 1.5, "the recheck ignored the timeout"
+        acquire_mkdir_lock(reg_file, timeout=5.0)
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(NotADirectoryError):
+        acquire_mkdir_lock(link, timeout=0.0)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows handles a refused rename itself")
@@ -10689,6 +10705,112 @@ def test_release_on_a_full_disk_survives_one_wrong_missing_file_answer(
     assert held.release() is True
     assert wrong == [1]
     assert not lock_path.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")
+@pytest.mark.parametrize("full_disk", [False, True])
+def test_release_survives_two_wrong_missing_file_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full_disk: bool
+) -> None:
+    lock_path = tmp_path / "x.lock"
+    held = acquire_mkdir_lock(lock_path)
+    real_mkdir, real_lstat = os.mkdir, os.lstat
+    wrong = [0]
+    armed = [not full_disk]
+
+    def mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
+        if full_disk and Path(path) == _locktmp(lock_path):
+            armed[0] = True
+            raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        real_mkdir(path, *args, **kwargs)
+
+    def lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if armed[0] and Path(path) == lock_path and wrong[0] < 2:
+            wrong[0] += 1
+            raise FileNotFoundError(errno.ENOENT, "No such file", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    monkeypatch.setattr(os, "lstat", lstat)
+    assert held.release() is True
+    assert wrong == [2]
+    assert not lock_path.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")
+def test_full_disk_release_finds_the_receipt_of_its_own_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The retire rename runs but reports `ENOSPC`, and the first read of the receipt fails."""
+    lock_path = tmp_path / "x.lock"
+    held = acquire_mkdir_lock(lock_path)
+    real_rename, real_receipt = os.rename, ml._verify_retire_receipt
+    reads = [0]
+
+    def rename(src: Any, dst: Any, **kwargs: Any) -> None:
+        real_rename(src, dst, **kwargs)
+        raise OSError(errno.ENOSPC, "No space left on device", str(src), None, str(dst))
+
+    def receipt(locktmp: Path, retire_name: str, *, token: str) -> bool:
+        reads[0] += 1
+        return reads[0] > 1 and real_receipt(locktmp, retire_name, token=token)
+
+    monkeypatch.setattr(os, "rename", rename)
+    monkeypatch.setattr(ml, "_verify_retire_receipt", receipt)
+    assert held.release() is True
+    assert reads == [2]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")
+@pytest.mark.parametrize("wrong_parent", [False, True])
+@pytest.mark.parametrize("timeout", [0.0, 5.0])
+def test_acquire_never_leaves_its_own_lock_behind_after_a_lost_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: float, wrong_parent: bool
+) -> None:
+    """
+    The publishing rename runs but reports `ENOENT`, and the next look at `<lock>` or its parent
+    wrongly says "missing". `acquire` must then hold that lock, or fail and leave it free.
+    """
+    lock_path = tmp_path / "x.lock"
+    wrong_path = tmp_path if wrong_parent else lock_path
+    real_rename, real_lstat, real_stat = os.rename, os.lstat, os.stat
+    published: list[str] = []
+    wrong = [0]
+
+    def rename(src: Any, dst: Any, **kwargs: Any) -> None:
+        real_rename(src, dst, **kwargs)
+        if Path(dst) == lock_path and not published:
+            published.append(Path(src).name.removeprefix("stage-"))
+            raise FileNotFoundError(errno.ENOENT, "No such file", str(src), None, str(dst))
+
+    def looks_missing(path: Any) -> bool:
+        if isinstance(path, int) or not published or wrong[0] or Path(path) != wrong_path:
+            return False
+        wrong[0] += 1
+        return True
+
+    def lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if not wrong_parent and looks_missing(path):
+            raise FileNotFoundError(errno.ENOENT, "No such file", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    def is_dir(path: Path) -> bool:
+        return not (wrong_parent and looks_missing(path)) and stat.S_ISDIR(real_stat(path).st_mode)
+
+    monkeypatch.setattr(os, "rename", rename)
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    expect = FileNotFoundError if wrong_parent else LockTimeoutError if timeout == 0 else None
+    if expect is None:
+        held = acquire_mkdir_lock(lock_path, timeout=timeout)
+        assert [held.token] == published, "acquire did not adopt the lock that it had published"
+        assert held.release() is True
+    else:
+        with pytest.raises(expect):
+            acquire_mkdir_lock(lock_path, timeout=timeout)
+    assert wrong == [1]
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")

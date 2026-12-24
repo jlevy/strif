@@ -154,6 +154,9 @@ _WIN_RETRY_POLL_S = 0.01
 # "not a directory" can last that long.
 _SMB_NOT_A_DIR_RECHECK_S = 2.0
 
+# How often release looks again, each time with a refreshed view, before it reports a loss.
+_LOSS_RECHECKS = 2
+
 # How long a Linux SMB mount may refuse to publish a free lock before that is a permission error.
 _SMB_DENIED_GRACE_S = 2.0
 # On Linux SMB, killing a process while it opens a file can leave the file open on the server
@@ -1683,6 +1686,10 @@ class LockLostError(RuntimeError):
     The critical section may not have been exclusive. When the block itself raised,
     the loss is logged as a warning instead so the original exception propagates.
 
+    Repeated wrong answers from a network filesystem can also cause this error. The lock may
+    then still be held: `release_mkdir_lock(exc.lock_path, token=exc.token)` is safe to call
+    either way.
+
     Attributes:
         lock_path: The absolute lock path.
         token: The token of the acquisition that was lost.
@@ -1744,7 +1751,9 @@ class MkdirLock:
 
         Returns:
             `True` if this call released the lock; `False` if the lock was no longer
-            held by this acquisition.
+            held by this acquisition. Repeated wrong answers from a network filesystem can
+            also cause `False`: the lock may then still be held, and calling `release()`
+            again is safe.
 
         Raises:
             RuntimeError: If called from a process other than the acquiring process
@@ -3449,15 +3458,19 @@ def _retire_via_direct_unlink(
     *,
     owner_name: str,
     effective_deadline: float,
+    has_receipt: Callable[[], bool] = lambda: False,
 ) -> bool:
     """
     Degraded full-filesystem / inaccessible-`.locktmp` release fallback:
     directly unlink our exact token-named `<lock>/owner-<token>.json`, then attempt
     `rmdir(<lock>)` and clean up empty `.<name>.locktmp/`.
+
+    `has_receipt` tells whether an earlier retire rename of the same release ran after all.
+    An unlink leaves no receipt: if it ran but reported `ENOENT`, this returns `False`.
     """
     target = path / owner_name
     smb_unlink_eio_attempted = False
-    absence_rechecked = False
+    absence_rechecks = 0
     while True:
         unlink_started = False
         try:
@@ -3473,9 +3486,11 @@ def _retire_via_direct_unlink(
                 # A previous Linux CIFS/SMB `os.unlink` executed `DELETE_ON_CLOSE` on the
                 # server before returning `-EIO` (e.g. compound `Close unmatched open`).
                 break
-            if not absence_rechecked:
-                # One stale answer must not end a release that still holds the lock.
-                absence_rechecked = True
+            if has_receipt():
+                break
+            if absence_rechecks < _LOSS_RECHECKS:
+                # Stale answers must not end a release that still holds the lock.
+                absence_rechecks += 1
                 _drop_stale_dir_cache(path.parent, path)
                 continue
             log.debug("Direct-unlink retire saw FileNotFoundError for %s", target)
@@ -3540,19 +3555,38 @@ def _retire_lock(
         smb_rename_eio_retries = 0
         rename_tried = False  # It may have run on the server even if it reported an error.
         touched = False
-        loss_confirmed = False
+        loss_rechecks = 0
 
         def confirm_loss() -> bool:
             """
-            Return `False` once, after refreshing this client's view, so that one stale or
-            transient answer about `<lock>` is checked again before release reports a loss.
+            Return `False` the first `_LOSS_RECHECKS` times, after refreshing this client's view,
+            so that stale or transient answers about `<lock>` are checked again before release
+            reports a loss.
             """
-            nonlocal loss_confirmed
-            if loss_confirmed:
+            nonlocal loss_rechecks
+            if loss_rechecks >= _LOSS_RECHECKS:
                 return True
-            loss_confirmed = True
+            loss_rechecks += 1
             _drop_stale_dir_cache(path.parent, path)
             return False
+
+        def has_receipt() -> bool:
+            """Whether a retire rename of this release ran although it reported an error."""
+            if not rename_tried:
+                return False
+            _revalidate_parent_dir(locktmp)
+            return _verify_retire_receipt(locktmp, retire_name, token=token)
+
+        def release_in_place() -> bool:
+            released = _retire_via_direct_unlink(
+                path,
+                owner_name=owner_name,
+                effective_deadline=effective_deadline,
+                has_receipt=has_receipt,
+            )
+            if released and rename_tried:
+                _unlink_retire_receipt(locktmp, retire_name)
+            return released
 
         try:
             while True:
@@ -3573,10 +3607,8 @@ def _retire_lock(
                         continue
                     raise
                 if not _check_release_inspection(path, insp, token=token):
-                    if rename_tried:
-                        _revalidate_parent_dir(locktmp)
-                        if _verify_retire_receipt(locktmp, retire_name, token=token):
-                            break
+                    if has_receipt():
+                        break
                     if not confirm_loss():
                         continue
                     log.debug(
@@ -3603,10 +3635,8 @@ def _retire_lock(
                         deadline=effective_deadline,
                     )
                 except FileNotFoundError:
-                    if rename_tried:
-                        _revalidate_parent_dir(locktmp)
-                        if _verify_retire_receipt(locktmp, retire_name, token=token):
-                            break
+                    if has_receipt():
+                        break
                     if not confirm_loss():
                         continue
                     return False
@@ -3624,11 +3654,7 @@ def _retire_lock(
                     locktmp = _ensure_locktmp_dir(path)
                 except OSError as exc:
                     if exc.errno in _SPACE_EXHAUSTED_ERRNOS or exc.errno == errno.ESTALE:
-                        return _retire_via_direct_unlink(
-                            path,
-                            owner_name=owner_name,
-                            effective_deadline=effective_deadline,
-                        )
+                        return release_in_place()
                     is_smb_eio = _is_linux_smb_transient_error(exc, path)
                     if (
                         _is_transient_denial(exc) or is_smb_eio
@@ -3642,11 +3668,7 @@ def _retire_lock(
                         )
                         continue
                     if exc.errno in _LOCKTMP_FALLBACK_ERRNOS:
-                        return _retire_via_direct_unlink(
-                            path,
-                            owner_name=owner_name,
-                            effective_deadline=effective_deadline,
-                        )
+                        return release_in_place()
                     raise
 
                 try:
@@ -3656,11 +3678,7 @@ def _retire_lock(
                     if exc.errno in _SPACE_EXHAUSTED_ERRNOS:
                         if _verify_retire_receipt(locktmp, retire_name, token=token):
                             break
-                        return _retire_via_direct_unlink(
-                            path,
-                            owner_name=owner_name,
-                            effective_deadline=effective_deadline,
-                        )
+                        return release_in_place()
                     is_smb_eio = _is_linux_smb_transient_error(exc, path)
                     is_smb_enotdir = isinstance(
                         exc, NotADirectoryError
@@ -3691,11 +3709,7 @@ def _retire_lock(
                             and locktmp.exists()
                             and not os.access(locktmp, os.W_OK | os.X_OK)
                         ):
-                            return _retire_via_direct_unlink(
-                                path,
-                                owner_name=owner_name,
-                                effective_deadline=effective_deadline,
-                            )
+                            return release_in_place()
                         if (remaining := effective_deadline - time.monotonic()) <= 0:
                             raise
                         # Back off to 0.25 s while a refusal on SMB lasts.
@@ -3877,6 +3891,8 @@ class _AcquireState:
     stage_stat: os.stat_result | None = None
     stage_consumed: bool = False
     rename_attempted: bool = False
+    # Tokens of abandoned stages that may have been published although their rename failed.
+    unsettled_tokens: list[str] = field(default_factory=list)
     post_deadline_reclaim_retries: int = 0
     post_deadline_empty_retries: int = 0
     last_refresh_mono: float = field(default_factory=time.monotonic)
@@ -3915,6 +3931,18 @@ def _stage_for_acquire(state: _AcquireState) -> tuple[str, Path, os.stat_result]
     return stage_token, stage_dir, stage_stat
 
 
+def _abandon_vanished_stage(state: _AcquireState) -> None:
+    """
+    Give up a stage that is gone. It may have become `<lock>`: a rename can run on the server
+    and still report `ENOENT`, and one wrong "absent" about `<lock>` then hides that. So its
+    token is kept, to adopt `<lock>` if it turns up there, or to release it on failure.
+    """
+    state.unsettled_tokens.append(state.token)
+    state.rename_attempted = False
+    state.stage_dir = None
+    state.stage_stat = None
+
+
 def _ensure_fresh_stage(state: _AcquireState) -> bool:
     if state.stage_dir is None or state.stage_stat is None:
         staged = _stage_for_acquire(state)
@@ -3925,9 +3953,7 @@ def _ensure_fresh_stage(state: _AcquireState) -> bool:
         return True
     if (time.monotonic() - state.last_refresh_mono) >= _STAGE_REFRESH_INTERVAL_S:
         if not _touch_dir_nofollow(state.stage_dir):
-            state.stage_dir = None
-            state.stage_stat = None
-            state.rename_attempted = False
+            _abandon_vanished_stage(state)
             return False
         state.last_refresh_mono = time.monotonic()
     return True
@@ -3969,27 +3995,54 @@ def _finish_acquisition(state: _AcquireState) -> MkdirLock:
 
 
 def _rollback_failed_acquire(state: _AcquireState, exc: BaseException) -> None:
-    cleanup_error: OSError | None = None
+    """Release `<lock>` if it holds, or may hold, a token of this call."""
     # All attempts share one limit, so that a refused rename on SMB cannot delay the caller's
     # exception by several times 60 s.
     give_up_at = time.monotonic() + _SMB_LEAKED_HANDLE_WAIT_S
+    if state.rename_attempted and state.stage_stat is not None:
+        if _rollback_token(state.path, state.token, exc, give_up_at=give_up_at):
+            return
+    if (token := _find_unsettled_token(state)) is not None:
+        _rollback_token(state.path, token, exc, give_up_at=give_up_at)
+
+
+def _find_unsettled_token(state: _AcquireState) -> str | None:
+    """
+    The unsettled token that `<lock>` holds, or `None`. If `<lock>` stays unreadable, returns the
+    latest one, so that the attempt to release it reports the problem.
+    """
+    if not state.unsettled_tokens:
+        return None
+    insp = _inspect_lock_path(state.path)
+    for attempt in range(1 + _LOSS_RECHECKS):
+        if attempt > 0:
+            _drop_stale_dir_cache(state.path.parent, state.path)
+            insp = _inspect_lock_path(state.path)
+        if insp.token in state.unsettled_tokens:
+            return insp.token
+        if insp.kind == "valid":
+            return None
+    return None if insp.kind in {"absent", "empty"} else state.unsettled_tokens[-1]
+
+
+def _rollback_token(path: Path, token: str, exc: BaseException, *, give_up_at: float) -> bool:
+    """Release `token` if `<lock>` holds it. Returns whether it did."""
+    cleanup_error: OSError | None = None
     for attempt in range(_RECONCILE_ATTEMPTS):
         try:
-            _release_checked(state.path, token=state.token, retry_deadline=give_up_at)
-            cleanup_error = None
-            break
+            return _release_checked(path, token=token, retry_deadline=give_up_at)
         except OSError as release_exc:
             cleanup_error = release_exc
             if attempt + 1 < _RECONCILE_ATTEMPTS:
                 time.sleep(_RECONCILE_POLL_S)
-    if cleanup_error is not None:
-        note = (
-            f"lock {state.path} may still hold this process's record (token={state.token}): "
-            f"other processes wait until this process exits, or until "
-            f"release_mkdir_lock({str(state.path)!r}, token={state.token!r}) releases it"
-        )
-        log.warning("Could not undo a failed acquisition: %s (%s)", note, cleanup_error)
-        exc.add_note(note)
+    note = (
+        f"lock {path} may still hold this process's record (token={token}): "
+        f"other processes wait until this process exits, or until "
+        f"release_mkdir_lock({str(path)!r}, token={token!r}) releases it"
+    )
+    log.warning("Could not undo a failed acquisition: %s (%s)", note, cleanup_error)
+    exc.add_note(note)
+    return False
 
 
 def _inspect_as_waiter(state: _AcquireState) -> _LockInspection:
@@ -4001,7 +4054,11 @@ def _inspect_as_waiter(state: _AcquireState) -> _LockInspection:
         state.on_linux_smb = _is_linux_smb_filesystem(state.path)
 
     def defer_read(token: str) -> bool:
-        if token == state.token or state.timeout < _SMB_READ_DELAY_S:
+        if (
+            token == state.token
+            or token in state.unsettled_tokens
+            or state.timeout < _SMB_READ_DELAY_S
+        ):
             return False
         now = time.monotonic()
         if token != state.smb_holder:
@@ -4012,17 +4069,35 @@ def _inspect_as_waiter(state: _AcquireState) -> _LockInspection:
 
 
 def _is_own_committed_inspection(state: _AcquireState, insp: _LockInspection) -> bool:
-    return insp.kind == "valid" and insp.token == state.token
+    """Whether `<lock>` holds a record of this call. Adopts an unsettled earlier one."""
+    if insp.kind != "valid" or insp.token is None:
+        return False
+    if insp.token == state.token:
+        return True
+    if insp.token not in state.unsettled_tokens:
+        return False
+    if state.stage_dir is not None:
+        with contextlib.suppress(OSError):
+            _remove_flat_dir(state.stage_dir, owner_file=_owner_filename(state.token))
+    state.unsettled_tokens.remove(insp.token)
+    state.token = insp.token
+    return True
 
 
 def _recheck_smb_not_a_dir(state: _AcquireState, insp: _LockInspection) -> _LockInspection:
     """
     Inspect `<lock>` again while a Linux SMB mount says it is not a directory.
 
-    Waits up to `_SMB_NOT_A_DIR_RECHECK_S`, but never past the caller's deadline. Returns at
-    once for other results, other filesystems, and symlinks.
+    Waits up to `_SMB_NOT_A_DIR_RECHECK_S`, but never past the caller's deadline. If the
+    deadline comes first, the answer may still be wrong, so it is returned as `io_error`:
+    `acquire` then times out instead of raising `NotADirectoryError`. Returns at once for other
+    results, other filesystems, and symlinks.
     """
-    if insp.kind != "not_a_dir" or not _is_linux_smb_filesystem(state.path):
+    if (
+        insp.kind != "not_a_dir"
+        or not _is_linux_smb_filesystem(state.path)
+        or state.path.is_symlink()
+    ):
         return insp
     give_up = min(state.deadline, time.monotonic() + _SMB_NOT_A_DIR_RECHECK_S)
     while (
@@ -4033,6 +4108,12 @@ def _recheck_smb_not_a_dir(state: _AcquireState, insp: _LockInspection) -> _Lock
         time.sleep(min(5 * _WIN_RETRY_POLL_S, remaining))
         _revalidate_parent_dir(state.path.parent)
         insp = _inspect_as_waiter(state)
+    if insp.kind == "not_a_dir" and not state.path.is_symlink() and give_up == state.deadline:
+        return _LockInspection(
+            kind="io_error",
+            detail=f"{insp.detail}, but an SMB mount can say so wrongly for up to "
+            f"{_SMB_NOT_A_DIR_RECHECK_S:g} s, and the timeout ended before that",
+        )
     return insp
 
 
@@ -4050,15 +4131,12 @@ def _try_commit_stage(
     except FileNotFoundError:
         _drop_stale_dir_cache(state.path.parent, _locktmp_dir(state.path))
         if not state.path.parent.is_dir():
-            state.rename_attempted = False
-            raise
+            raise  # The rename may have run, so the outer cleanup checks.
         committed = _reconcile_lost_rename(state.path, state.token, state.stage_stat)
         if committed is not None:
             return "committed", committed
         if not state.stage_dir.exists():
-            state.rename_attempted = False
-            state.stage_dir = None
-            state.stage_stat = None
+            _abandon_vanished_stage(state)
             return "restage", None
         if state.rename_enoent_retries < 3:
             # Shared/virtualized mounts (such as 9p) can surface a transient `ENOENT` on
@@ -4375,8 +4453,7 @@ def acquire_mkdir_lock(
             if remaining > 0 and state.poll_interval > 0:
                 time.sleep(min(state.poll_interval * _poll_jitter(), remaining))
     except BaseException as exc:
-        if state.rename_attempted and state.stage_stat is not None:
-            _rollback_failed_acquire(state, exc)
+        _rollback_failed_acquire(state, exc)
         raise
     finally:
         if not state.stage_consumed and state.stage_dir is not None:

@@ -1203,7 +1203,8 @@ pinned-directory-fd and path-based layers:
   - On Linux `cifs.ko` mounts (`SMB_SUPER_MAGIC`, `CIFS_SUPER_MAGIC`,
     `SMB2_SUPER_MAGIC`), transient `EIO` (`STATUS_SHARING_VIOLATION`) and `ENOTDIR`
     contended rename collisions are retried (a symlink fails at once, and a real regular
-    file after about 2 s or at the caller’s deadline); release retries a refused
+    file after about 2 s; if the timeout ends first, `acquire` raises `LockTimeoutError`,
+    because the answer may be wrong); release retries a refused
     retire rename for up to 60 s, or until the acquire deadline when it reclaims a dead
     holder’s lock, and does not unlink the record in place; mid-inspection
     synthetic `st_ino` shifts (`noserverino` or `cifs_autodisable_serverino`) never trigger

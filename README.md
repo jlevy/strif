@@ -456,7 +456,8 @@ locking:
   token)`**: Split acquire/release handle and operator recovery path.
   Acquisition raises `LockTimeoutError` (`.lock_path`, `.holder_token`,
   `.holder_state: LockHolderState`) on timeout, or `NotADirectoryError` if `lock_path`
-  is a symlink, Windows junction/reparse point, or regular file.
+  is a symlink, Windows junction/reparse point, or regular file (on Linux SMB, a regular
+  file needs a timeout above 2 s to be told apart from a wrong answer).
   Top-level `strif` exports these seven runtime symbols; protocol constants
   (`LOCK_FORMAT_VERSION`, `LOCK_OWNER_FILE_PREFIX`, default timeouts) live on
   `strif.mkdir_locking`.
