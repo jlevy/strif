@@ -3,17 +3,21 @@ type: is
 id: is-01maj5hwfe2xxar42gtd6wtcmt
 title: "mkdir_lock on Linux SMB: SIGKILL can leak a server handle and leave the free lock unavailable (.__smb* placeholder)"
 kind: bug
-status: in_progress
+status: closed
 priority: 2
-version: 8
+version: 9
 delegate: claude-code@vm
 labels: []
 dependencies: []
 hold: null
 hold_until: null
 created_at: 2026-12-23T19:20:22.254Z
-updated_at: 2026-12-24T00:19:49.225Z
+updated_at: 2026-12-24T01:05:54.847Z
 started_at: 2026-12-23T19:28:15.423Z
+closed_at: 2026-12-24T01:05:54.846Z
+close_reason: "Fixed on PR 24 (2717f21, 4af59ae, 1249d62); CI green at 58e6850 and on PR 25 at 9c6eb3c. Real SMB in a VM: 772 random kills with no blocked lock, leaked handle recovered 2/2, phantom directory recovered 2/2. The bug check printed NOT TESTED on the GitHub runner, so run it on a machine where the bugs occur before a release. Remaining rare cases are in strif-ictz."
+resolution: null
+duplicate_of: null
 ---
 CI SMB job at da60c44 (lock code c822e72): after the kill test, <lock>/ held only .__smb0016 and every acquire timed out. Kernel log: 'Close cancelled mid failed rc:-9'. Likely cause: the killed process's open handle was never closed on the server, so the delete stays pending until the SMB session ends. VM test with a handle held open: unlink and rename of the placeholder give ENOENT, rmdir ENOTEMPTY; renaming <lock> works only from another SMB session and is unsafe (it could move a successor's live lock). So no safe protocol fix is known. No overlap. Documented under Operational Boundaries on PR #25. Possible improvement: name this state in LockTimeoutError.
 
