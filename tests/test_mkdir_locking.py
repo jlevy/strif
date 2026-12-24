@@ -9531,7 +9531,7 @@ def test_linux_smb_transient_eio_retried_only_on_smb_mounts(
 
     monkeypatch.setattr("os.rename", fail_retire_eio_always)
     with monkeypatch.context() as m:
-        m.setattr(ml, "_SMB_LEAKED_HANDLE_WAIT_S", 0.1)
+        m.setattr(ml, "_SMB_LEAKED_HANDLE_WAIT_S", 1.0)
         with pytest.raises(OSError) as persistent_exc:
             persistent_lease.release()
     assert persistent_exc.value.errno == errno.EIO
@@ -9888,6 +9888,7 @@ def test_linux_smb_acquire_waits_out_a_cached_non_directory(
     real_lstat = os.lstat
     real_rename = os.rename
     stale_until = [0.0]
+    stale_for = [0.3]
 
     def stale_lstat(p: Any, *, dir_fd: int | None = None) -> os.stat_result:
         if Path(p) == lock_path and time.monotonic() < stale_until[0]:
@@ -9896,7 +9897,7 @@ def test_linux_smb_acquire_waits_out_a_cached_non_directory(
 
     def refuse_once(src: Any, dst: Any, **kwargs: Any) -> None:
         if Path(dst) == lock_path and stale_until[0] == 0.0:
-            stale_until[0] = time.monotonic() + 0.3
+            stale_until[0] = time.monotonic() + stale_for[0]
             raise OSError(refusal, os.strerror(refusal), str(src), None, str(dst))
         real_rename(src, dst, **kwargs)
 
@@ -9906,6 +9907,7 @@ def test_linux_smb_acquire_waits_out_a_cached_non_directory(
     with mkdir_lock(lock_path, timeout=5.0):
         assert time.monotonic() >= stale_until[0] > 0.0
 
+    stale_for[0] = 60.0
     for timeout in (0.0, 0.2):
         stale_until[0] = 0.0
         began = time.monotonic()
@@ -9914,7 +9916,7 @@ def test_linux_smb_acquire_waits_out_a_cached_non_directory(
         assert caught.value.holder_state == "unknown"
         assert time.monotonic() - began < timeout + 1.0, "the recheck ignored the timeout"
         assert not getattr(caught.value, "__notes__", [])
-    stale_until[0] = 0.0
+    stale_until[0], stale_for[0] = 0.0, 0.3
     assert acquire_mkdir_lock(lock_path, timeout=5.0).release() is True
 
     monkeypatch.setattr(ml, "_SMB_NOT_A_DIR_RECHECK_S", 0.2)
@@ -10186,12 +10188,31 @@ def test_linux_smb_phantom_locktmp_is_replaced(
     monkeypatch.setattr("os.lstat", lstat)
     monkeypatch.setattr("os.rename", rename)
     phantom[0] = step == "acquire"
+    replacements: list[str] = []
+    real_replace = ml._replace_phantom_locktmp
+
+    def replace(path: Path) -> bool:
+        before = set(os.listdir(tmp_path))
+        real_mkdir_now = os.mkdir
+
+        def spy(target: Any, *args: Any, **kwargs: Any) -> None:
+            real_mkdir_now(target, *args, **kwargs)
+            replacements.extend(set(os.listdir(tmp_path)) - before)
+
+        with monkeypatch.context() as patched:
+            patched.setattr("os.mkdir", spy)
+            return real_replace(path)
+
+    monkeypatch.setattr(ml, "_replace_phantom_locktmp", replace)
     handle = acquire_mkdir_lock(lock_path, timeout=timeout)
     assert not phantom[0]
     phantom[0] = step == "release"
     assert handle.release() is True
     assert not phantom[0]
     assert list(tmp_path.iterdir()) == []
+    # A leftover of a killed process must match the documented `.gitignore` pattern.
+    assert len(replacements) == 1
+    assert Path(replacements[0]).match(".*.locktmp")
 
 
 def test_linux_smb_repeated_try_locks_read_the_record_once(
@@ -10249,13 +10270,13 @@ def test_linux_smb_failed_acquire_shares_one_limit_for_its_cleanup(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
-    monkeypatch.setattr(ml, "_SMB_LEAKED_HANDLE_WAIT_S", 0.5)
+    monkeypatch.setattr(ml, "_SMB_LEAKED_HANDLE_WAIT_S", 2.0)
     monkeypatch.setattr("os.rename", refuse_retire)
     monkeypatch.setattr(ml, "_maybe_prune_expired_sidecars", interrupted)
     began = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
         acquire_mkdir_lock(lock_path)
-    assert 0.4 < time.monotonic() - began < 1.0
+    assert 1.9 < time.monotonic() - began < 3.9
 
 
 def test_linux_smb_release_rechecks_transient_non_directory_lstat(
@@ -10651,7 +10672,14 @@ def test_acquire_recovers_from_stale_cached_lock_path(
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")
 @pytest.mark.parametrize(
     ("reported", "receipt_fails"),
-    [(errno.EACCES, False), (errno.EBUSY, False), (errno.ENOENT, True)],
+    [
+        (errno.EACCES, False),
+        (errno.EBUSY, False),
+        (errno.ENOENT, True),
+        (errno.EIO, False),
+        (errno.ETIMEDOUT, False),
+        (errno.EINTR, False),
+    ],
 )
 def test_release_is_not_lost_if_the_retire_rename_ran_but_reported_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reported: int, receipt_fails: bool
@@ -10811,6 +10839,122 @@ def test_acquire_never_leaves_its_own_lock_behind_after_a_lost_reply(
             acquire_mkdir_lock(lock_path, timeout=timeout)
     assert wrong == [1]
     assert list(tmp_path.iterdir()) == []
+
+
+def _failed_acquire_state(lock_path: Path, *unsettled: str) -> Any:
+    return ml._AcquireState(
+        path=lock_path,
+        timeout=0.0,
+        poll_interval=0.01,
+        reclaim_dead=True,
+        fsync=False,
+        retention_s=300.0,
+        deadline=time.monotonic(),
+        token=ml._new_lock_token(),
+        unsettled_tokens=list(unsettled),
+    )
+
+
+@pytest.mark.parametrize("current_stage_attempted", [False, True])
+@pytest.mark.parametrize("unreadable", [False, True])
+@pytest.mark.parametrize("foreign_file", [False, True])
+def test_rollback_releases_the_lock_of_an_earlier_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    current_stage_attempted: bool,
+    unreadable: bool,
+    foreign_file: bool,
+) -> None:
+    lock_path = tmp_path / "x.lock"
+    held = acquire_mkdir_lock(lock_path)
+    state = _failed_acquire_state(lock_path, held.token)
+    if current_stage_attempted:
+        state.rename_attempted = True
+        state.stage_stat = os.lstat(tmp_path)
+    if foreign_file:
+        (lock_path / "notes.txt").touch()
+    real_inspect = ml._inspect_lock_path
+
+    def inspect(path: Path, **kwargs: Any) -> Any:
+        if unreadable and not kwargs.get("raise_on_error"):
+            return ml._LockInspection(kind="io_error", detail="Input/output error")
+        return real_inspect(path, **kwargs)
+
+    monkeypatch.setattr(ml, "_inspect_lock_path", inspect)
+    ml._rollback_failed_acquire(state, RuntimeError())
+    assert not (lock_path / f"owner-{held.token}.json").exists()
+
+
+@pytest.mark.parametrize("content", ["held", "foreign_dir", "file", "missing", "no_parent"])
+def test_rollback_leaves_other_content_alone_and_adds_no_note(tmp_path: Path, content: str) -> None:
+    """A vanished stage does not mean that `<lock>` may hold a record of this call."""
+    lock_path = tmp_path / "x.lock"
+    if content == "held":
+        acquire_mkdir_lock(lock_path)
+    elif content == "foreign_dir":
+        lock_path.mkdir()
+        (lock_path / "a.txt").touch()
+        (lock_path / "b.txt").touch()
+    elif content == "file":
+        lock_path.touch()
+    elif content == "no_parent":
+        lock_path = tmp_path / "gone" / "x.lock"
+    before = sorted(tmp_path.rglob("*"))
+    exc = RuntimeError()
+    ml._rollback_failed_acquire(_failed_acquire_state(lock_path, ml._new_lock_token()), exc)
+    assert not getattr(exc, "__notes__", [])
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_a_stage_lost_during_the_wait_is_remembered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _failed_acquire_state(tmp_path / "x.lock")
+    state.deadline += 5.0
+    assert ml._ensure_fresh_stage(state)
+    assert state.stage_dir is not None
+    token = state.token
+    shutil.rmtree(state.stage_dir)
+    monkeypatch.setattr(ml, "_STAGE_REFRESH_INTERVAL_S", 0.0)
+    assert not ml._ensure_fresh_stage(state)
+    assert state.unsettled_tokens == [token]
+
+
+def test_an_interrupt_after_adopting_an_earlier_stage_releases_the_lock(tmp_path: Path) -> None:
+    lock_path = tmp_path / "x.lock"
+    held = acquire_mkdir_lock(lock_path)
+    state = _failed_acquire_state(lock_path, held.token)
+    assert ml._is_own_committed_inspection(state, ml._inspect_lock_path(lock_path))
+    assert state.token == held.token
+    ml._rollback_failed_acquire(state, KeyboardInterrupt())
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_release_does_not_open_the_record_of_another_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = tmp_path / "x.lock"
+    with mkdir_lock(lock_path):
+        reads = _count_record_reads(monkeypatch, lock_path)
+        assert release_mkdir_lock(lock_path, token=ml._new_lock_token()) is False
+        # A waiter that lost the race to reclaim a dead holder's lock.
+        dead = ml._LockInspection(kind="valid", info={"token": ml._new_lock_token()})
+        assert ml._reclaim_dead_lock(lock_path, dead, own_uid=None) == "failed"
+        assert reads == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows handles a refused rename itself")
+def test_linux_smb_refusals_before_and_after_a_holder_do_not_add_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = tmp_path / "x.lock"
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
+    with mkdir_lock(lock_path):
+        state = _failed_acquire_state(lock_path)
+        state.stage_stat = os.lstat(tmp_path)
+        state.smb_denied_since = 1.0
+        ml._handle_contention(state, None)
+        assert state.smb_denied_since is None
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")

@@ -895,6 +895,8 @@ verify regular-file type without blocking before reading `owner-<token>.json` or
      `owner-<token>.json` with the acquirer’s own `<token>`, the acquirer MUST treat the
      commit as succeeded and complete handoff cleanly rather than stranding its own
      lock.
+     The same holds for the `<token>` of an earlier stage of this acquisition that
+     vanished after a commit attempt.
    - **Empty `<lock>/`:** An empty non-symlink `<lock>/` is unlocked/in-transition.
      On POSIX, `rename(stage-<token>, <lock>)` atomically replaces it; on filesystems
      where renaming onto an existing empty directory fails (Windows NTFS, SMB), an
@@ -918,6 +920,9 @@ On a filesystem not verified as local, a waiter may set the timestamps of `<lock
 
 - **Absent (`ENOENT`):** Unlocked.
 - **Symlink, reparse point, or non-directory:** Fail immediately as not a directory.
+  Where a filesystem can report a wrong type for a moment (Linux SMB), an implementation
+  MAY check a non-directory again first, and MAY report a timeout if the caller’s
+  deadline comes before it can be sure.
 - **0 entries:** Empty (unlocked or in-transition).
 - **Regular file `owner-<token>.json` (`<= 64 KiB`, valid `mkdir_lock/v1.<minor>` JSON,
   matching `<token>`, valid `owner` schema):**
@@ -1227,9 +1232,10 @@ pinned-directory-fd and path-based layers:
     it looked the directory up while another client deleted it.
     `mkdir` then returns `EEXIST`, and using the directory fails with `ENOENT`, with no time
     limit.
-    After repeated failures the library renames a new `.locktmp-<token>/` onto it,
-    which clears the phantom.
-    A process killed between those two calls leaves that empty directory behind.
+    After repeated failures the library renames a new `<parent>/.<token>.locktmp/` onto
+    it, which clears the phantom.
+    A process killed between those two calls leaves that empty directory behind; it is
+    not pruned and can be deleted.
 
 ## Verification Boundary
 

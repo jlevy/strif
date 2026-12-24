@@ -1753,7 +1753,8 @@ class MkdirLock:
             `True` if this call released the lock; `False` if the lock was no longer
             held by this acquisition. Repeated wrong answers from a network filesystem can
             also cause `False`: the lock may then still be held, and calling `release()`
-            again is safe.
+            again is safe. On Linux SMB, a record that another process left open can make a
+            release take up to 60 s.
 
         Raises:
             RuntimeError: If called from a process other than the acquiring process
@@ -2103,7 +2104,7 @@ def _replace_phantom_locktmp(lock_path: Path) -> bool:
     except OSError:
         return False
     # Without the lock name, so that a long one cannot make this name too long.
-    fresh = locktmp.with_name(f".locktmp-{_new_lock_token()}")
+    fresh = locktmp.with_name(f".{_new_lock_token()}{_LOCKTMP_SUFFIX}")
     with contextlib.suppress(OSError):
         os.mkdir(fresh, _LOCK_DIR_MODE)
         try:
@@ -3003,6 +3004,10 @@ def _inspect_lock_path(
         if m is None:
             return _bad(f"unexpected entry {entry!r} in lock directory")
         filename_token = m.group(1)
+        if target_token is not None and filename_token != target_token:
+            # Another holder's lock. Its record does not matter, and opening it on SMB can
+            # disturb that holder's release.
+            return _LockInspection(kind="absent")
         rec_path = lock_path / entry
 
         raw: bytes | None = None
@@ -3760,6 +3765,8 @@ def _retire_lock(
                             fresh.token,
                         )
                         return False
+                    if has_receipt():
+                        break
                     raise
                 break
 
@@ -3833,7 +3840,8 @@ def _reclaim_dead_lock(
         return "failed"
     if retired:
         return "reclaimed"
-    cur = _inspect_lock_path(lock_path)
+    # Do not open the record of a new holder: on SMB that can disturb its release.
+    cur = _inspect_lock_path(lock_path, defer_read=lambda _token: True)
     return "reclaimed" if cur.kind in {"absent", "empty"} else "failed"
 
 
@@ -3999,17 +4007,20 @@ def _rollback_failed_acquire(state: _AcquireState, exc: BaseException) -> None:
     # All attempts share one limit, so that a refused rename on SMB cannot delay the caller's
     # exception by several times 60 s.
     give_up_at = time.monotonic() + _SMB_LEAKED_HANDLE_WAIT_S
+    tried: str | None = None
     if state.rename_attempted and state.stage_stat is not None:
-        if _rollback_token(state.path, state.token, exc, give_up_at=give_up_at):
+        tried = state.token
+        if _rollback_token(state.path, tried, exc, give_up_at=give_up_at):
             return
-    if (token := _find_unsettled_token(state)) is not None:
+    if (token := _find_unsettled_token(state)) not in {None, tried}:
+        assert token is not None
         _rollback_token(state.path, token, exc, give_up_at=give_up_at)
 
 
 def _find_unsettled_token(state: _AcquireState) -> str | None:
     """
-    The unsettled token that `<lock>` holds, or `None`. If `<lock>` stays unreadable, returns the
-    latest one, so that the attempt to release it reports the problem.
+    The unsettled token that `<lock>` holds, or `None`. If `<lock>` cannot be inspected, returns
+    the latest one, so that the attempt to release it reports the problem.
     """
     if not state.unsettled_tokens:
         return None
@@ -4022,7 +4033,12 @@ def _find_unsettled_token(state: _AcquireState) -> str | None:
             return insp.token
         if insp.kind == "valid":
             return None
-    return None if insp.kind in {"absent", "empty"} else state.unsettled_tokens[-1]
+    if insp.kind == "unexpected":
+        # Such as our record next to a foreign file.
+        with contextlib.suppress(OSError):
+            names = set(os.listdir(state.path))
+            return next((t for t in state.unsettled_tokens if _owner_filename(t) in names), None)
+    return state.unsettled_tokens[-1] if insp.kind in {"unexpected", "io_error"} else None
 
 
 def _rollback_token(path: Path, token: str, exc: BaseException, *, give_up_at: float) -> bool:
@@ -4079,7 +4095,7 @@ def _is_own_committed_inspection(state: _AcquireState, insp: _LockInspection) ->
     if state.stage_dir is not None:
         with contextlib.suppress(OSError):
             _remove_flat_dir(state.stage_dir, owner_file=_owner_filename(state.token))
-    state.unsettled_tokens.remove(insp.token)
+    # It stays in `unsettled_tokens`, so that an interrupt from here on still releases it.
     state.token = insp.token
     return True
 
@@ -4387,7 +4403,9 @@ def acquire_mkdir_lock(
         ValueError: On invalid `lock_path`, `timeout`, or `poll_interval`.
         FileNotFoundError: If `<parent>` does not exist and `make_parents=False`.
         NotADirectoryError: If `lock_path` or `.<name>.locktmp` is a symlink, NTFS
-            junction/reparse point, or regular file.
+            junction/reparse point, or regular file. Linux SMB mounts can report a regular
+            file or a refused permission wrongly for up to 2 s, so with a shorter `timeout`
+            these raise `LockTimeoutError` there.
         LockTimeoutError: If the lock remains contended, unreadable, or unexpected past
             `timeout`.
         PermissionError: On POSIX permission failure or cross-user `.locktmp/` shutout.
@@ -4486,6 +4504,9 @@ def release_mkdir_lock(lock_path: str | os.PathLike[str], *, token: str) -> bool
 
     Returns:
         `True` if this call retired `token`; `False` if `lock_path` no longer held it.
+        Repeated wrong answers from a network filesystem can also cause `False`; calling
+        this again is safe. On Linux SMB, a record that another process left open can make
+        a release take up to 60 s.
 
     Raises:
         ValueError: If `lock_path` has an invalid name or `token` fails the token grammar.
