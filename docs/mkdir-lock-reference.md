@@ -1293,8 +1293,17 @@ pinned-directory-fd and path-based layers:
   modes, and FIFOs it needs.
   vfat, exfat, and overlayfs are not on the verified-local list, so a lock whose holder
   died in an earlier boot needs an operator release there.
-- **Separate machines (`devtools/netfs/multihost_lab.py`, 2026-12-23, Linux 7.0 virtual
-  machines; not yet run on a CI runner):** An NFS server and two clients.
+- **Linux SMB client bugs (2026-12-24, commit `8db086a`, Linux 7.0 virtual machine,
+  Samba 4.19 on loopback; not CI):** `SIGKILL` stress on three mounts: 707 kills in 12
+  rounds, no lock left blocked.
+  A dead holder with six waiters: 30 of 30 waiters got the lock.
+  A leaked server handle: released after 36 s, and all six waiters got the lock.
+  A phantom `.locktmp/`: recovered 3 of 3 times; without the recovery, 0 of 3.
+  CI runners have not shown either bug so far.
+  Windows Server, Azure Files, and SMB between separate machines are not tested.
+- **Separate machines (`devtools/netfs/multihost_lab.py`, 2026-12-24, commit `8db086a`,
+  Linux 7.0 virtual machines; not yet run on a CI runner):** An NFS server and two
+  clients.
   All scenarios passed: contention with process deaths on NFSv4.2, NFSv4.1, NFSv3, and
   9p; live and dead remote holders; client power loss; server restart; network
   partition; and cold-booted clones on NFSv4.2 and 9p. Clones restored from one memory
