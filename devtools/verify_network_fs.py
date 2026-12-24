@@ -589,7 +589,19 @@ def main(argv: list[str] | None = None) -> int:
         sigkill: SigkillResult | None = None
         sigkill_ok = True
         if args.sigkill_seconds > 0 and os.name != "nt":
-            sigkill = run_sigkill_stress(mounts, duration_seconds=args.sigkill_seconds)
+            if mkdir_locking._is_linux_smb_filesystem(  # pyright: ignore[reportPrivateUsage]
+                mounts[0] / "x"
+            ):
+                # Waiters read a new holder's record only after 2 s there, so they must live
+                # longer to take over from a dead holder.
+                sigkill = run_sigkill_stress(
+                    mounts,
+                    duration_seconds=4 * args.sigkill_seconds,
+                    kill_interval_min=0.3,
+                    kill_interval_max=0.9,
+                )
+            else:
+                sigkill = run_sigkill_stress(mounts, duration_seconds=args.sigkill_seconds)
             sigkill_ok = (
                 sigkill.overlaps == 0
                 and sigkill.completed_holds > 0
