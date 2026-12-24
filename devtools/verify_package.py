@@ -35,6 +35,7 @@ FORBIDDEN_SDIST_ENTRIES = (
 
 FORBIDDEN_SDIST_RELPATHS = (
     "tests/test_verify_package.py",
+    "tests/test_verify_network_fs.py",
     "tests/test_docs_and_workflows.py",
 )
 
@@ -156,7 +157,9 @@ def smoke_test_wheel(wheel_path: Path, expected_version: str) -> None:
             "assert installed.is_relative_to(venv_root), f'Imported from outside venv: {installed}'\n"
             "assert strif.__version__ == expected, f'{strif.__version__!r} != {expected!r}'\n"
             "out = Path('smoke.txt')\n"
-            "strif.atomic_write_text(out, 'packaged-ok')\n"
+            "with strif.mkdir_lock(Path('smoke.lock')):\n"
+            "    strif.atomic_write_text(out, 'packaged-ok')\n"
+            "assert not Path('smoke.lock').exists()\n"
             "assert out.read_text(encoding='utf-8') == 'packaged-ok'\n"
             "assert strif.hash_file(out, 'sha256').hex == strif.hash_string('packaged-ok', 'sha256').hex\n"
         )

@@ -30,11 +30,18 @@ from strif import strif as strif_mod
 
 _BASE36 = re.compile(r"^[0-9a-z]+$")
 
-# Independent baseline: the 40 v3.1.0 public exports plus ensure_str and ensure_bytes.
+# Independent baseline: the 42 v3.2.0 public exports plus the 7 core mkdir_locking exports (49 total).
 EXPECTED_PUBLIC_EXPORTS = frozenset(
     {
         "__version__",
         "AtomicVar",
+        "LockHolderState",
+        "LockLostError",
+        "LockTimeoutError",
+        "MkdirLock",
+        "acquire_mkdir_lock",
+        "release_mkdir_lock",
+        "mkdir_lock",
         "DEV_NULL",
         "iso_timestamp",
         "format_iso_timestamp",

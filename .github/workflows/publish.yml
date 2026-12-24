@@ -110,11 +110,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  verify-network-fs:
+    name: Verify loopback NFSv4.2, NFSv3, and SMB 3.0
+    # Pre-release gate: prove real kernel NFS/SMB exclusion and crash recovery on
+    # this immutable commit before promoting artifacts to PyPI (keeps PR CI fast).
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify-network-fs.yml
+
   publish-pypi:
     name: Publish to PyPI
     # Isolate the PyPI OIDC credential in a job with no repository checkout and
     # no ordinary GitHub token scopes.
-    needs: build-and-verify
+    needs: [build-and-verify, verify-network-fs]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
