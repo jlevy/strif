@@ -153,6 +153,9 @@ _WIN_RETRY_POLL_S = 0.01
 # Linux SMB mounts cache attributes for 1 s by default (`actimeo=1`), so a false
 # "not a directory" can last that long.
 _SMB_NOT_A_DIR_RECHECK_S = 2.0
+
+# How long a Linux SMB mount may refuse to publish a free lock before that is a permission error.
+_SMB_DENIED_GRACE_S = 2.0
 # On Linux SMB, killing a process while it opens a file can leave the file open on the server
 # until the share is unmounted, and an open record can refuse the rename that releases the
 # lock. Each process therefore reads a record only once, and a waiter does not read it at once.
@@ -844,12 +847,14 @@ def _linux_statfs_magic(path: Path) -> int | None:
             return None
         statfs_fn.argtypes = [ct.c_char_p, ct.c_void_p]
         statfs_fn.restype = ct.c_int
-        buf = ct.create_string_buffer(256)
+        # Far larger than the 120-byte Linux struct: a test that fakes `sys.platform` on macOS gets
+        # the 2168-byte macOS struct here, which must not overflow the buffer.
+        buf = ct.create_string_buffer(4096)
         if statfs_fn(os.fsencode(path), buf) != 0:
             return None
         # `struct statfs.f_type` is the first field (`__fsword_t`, word-sized) on all Linux ABIs.
         return int(ct.c_ulong.from_buffer(buf).value) & 0xFFFFFFFF
-    except (OSError, AttributeError, ValueError):
+    except (OSError, AttributeError, TypeError, ValueError):
         return None
 
 
@@ -3452,6 +3457,7 @@ def _retire_via_direct_unlink(
     """
     target = path / owner_name
     smb_unlink_eio_attempted = False
+    absence_rechecked = False
     while True:
         unlink_started = False
         try:
@@ -3467,6 +3473,11 @@ def _retire_via_direct_unlink(
                 # A previous Linux CIFS/SMB `os.unlink` executed `DELETE_ON_CLOSE` on the
                 # server before returning `-EIO` (e.g. compound `Close unmatched open`).
                 break
+            if not absence_rechecked:
+                # One stale answer must not end a release that still holds the lock.
+                absence_rechecked = True
+                _drop_stale_dir_cache(path.parent, path)
+                continue
             log.debug("Direct-unlink retire saw FileNotFoundError for %s", target)
             return False
         except OSError as exc:
@@ -3527,6 +3538,7 @@ def _retire_lock(
         locktmp = _locktmp_dir(path)
         vanish_retries = 0
         smb_rename_eio_retries = 0
+        rename_tried = False  # It may have run on the server even if it reported an error.
         touched = False
         loss_confirmed = False
 
@@ -3561,7 +3573,7 @@ def _retire_lock(
                         continue
                     raise
                 if not _check_release_inspection(path, insp, token=token):
-                    if smb_rename_eio_retries > 0:
+                    if rename_tried:
                         _revalidate_parent_dir(locktmp)
                         if _verify_retire_receipt(locktmp, retire_name, token=token):
                             break
@@ -3591,7 +3603,7 @@ def _retire_lock(
                         deadline=effective_deadline,
                     )
                 except FileNotFoundError:
-                    if smb_rename_eio_retries > 0:
+                    if rename_tried:
                         _revalidate_parent_dir(locktmp)
                         if _verify_retire_receipt(locktmp, retire_name, token=token):
                             break
@@ -3638,6 +3650,7 @@ def _retire_lock(
                     raise
 
                 try:
+                    rename_tried = True
                     os.rename(path / owner_name, locktmp / retire_name)
                 except OSError as exc:
                     if exc.errno in _SPACE_EXHAUSTED_ERRNOS:
@@ -3870,6 +3883,7 @@ class _AcquireState:
     last_denied: OSError | None = None
     stage_error: OSError | None = None
     denied_while_absent: bool = False
+    smb_denied_since: float | None = None
     retried_after_absent: bool = False
     retried_after_empty: bool = False
     rename_enoent_retries: int = 0
@@ -4101,6 +4115,16 @@ def _try_commit_stage(
                 if not isinstance(exc, PermissionError):
                     state.last_denied = exc
                     return "contended", insp
+                if _is_linux_smb_filesystem(state.path):
+                    # Samba also refuses this rename while a process on this mount has the
+                    # previous `<lock>` open, so only a lasting refusal is a permission problem.
+                    now = time.monotonic()
+                    if state.smb_denied_since is None:
+                        state.smb_denied_since = now
+                    if now - state.smb_denied_since < _SMB_DENIED_GRACE_S:
+                        state.last_denied = exc
+                        return "contended", insp
+                    raise _with_cross_user_hint(exc, f"cannot publish lock {state.path}") from exc
                 if state.denied_while_absent:
                     raise _with_cross_user_hint(exc, f"cannot publish lock {state.path}") from exc
                 state.denied_while_absent = True
@@ -4150,6 +4174,7 @@ def _handle_contention(
         return "sleep", insp
 
     state.retried_after_absent = False
+    state.smb_denied_since = None
 
     if insp.kind == "empty":
         # Guard #5 (platform-agnostic): remove unlocked empty `<lock>`. Retry immediately

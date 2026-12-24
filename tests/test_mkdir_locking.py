@@ -9910,6 +9910,60 @@ def test_linux_smb_acquire_waits_out_a_cached_non_directory(
     assert time.monotonic() - began < 1.5, "the recheck ignored the timeout"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows handles a refused rename itself")
+@pytest.mark.parametrize("lasting", [False, True])
+def test_linux_smb_acquire_waits_out_a_refused_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lasting: bool
+) -> None:
+    """
+    Samba refuses the publishing rename while another process has the previous `<lock>` open.
+    Only a lasting refusal is a permission problem.
+    """
+    lock_path = tmp_path / "refused.lock"
+    real_rename = os.rename
+    refused = [0]
+
+    def rename(src: Any, dst: Any, **kwargs: Any) -> None:
+        if Path(dst) == lock_path and (lasting or refused[0] < 6):
+            refused[0] += 1
+            raise PermissionError(errno.EACCES, "Permission denied", str(src), None, str(dst))
+        real_rename(src, dst, **kwargs)
+
+    monkeypatch.setattr(ml, "_is_linux_smb_filesystem", _always_true)
+    monkeypatch.setattr(ml, "_SMB_DENIED_GRACE_S", 0.3 if lasting else 30.0)
+    monkeypatch.setattr("os.rename", rename)
+    if lasting:
+        with pytest.raises(PermissionError, match="cannot publish lock"):
+            acquire_mkdir_lock(lock_path, timeout=10, poll_interval=0.01)
+    else:
+        with mkdir_lock(lock_path, timeout=10, poll_interval=0.01):
+            assert refused == [6]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")
+def test_a_wrong_loss_at_the_end_of_a_with_block_can_be_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = tmp_path / "x.lock"
+    real_lstat = os.lstat
+    held: list[MkdirLock] = []
+
+    def absent(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if Path(path) == lock_path:
+            raise FileNotFoundError(errno.ENOENT, "No such file", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    with pytest.raises(ml.LockLostError):
+        with mkdir_lock(lock_path) as handle:
+            held.append(handle)
+            monkeypatch.setattr(os, "lstat", absent)
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    assert lock_path.exists()
+    assert held[0].release() is True
+    assert not lock_path.exists()
+
+
 def test_linux_smb_release_outlasts_a_leaked_handle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -10038,6 +10092,7 @@ def test_linux_smb_read_delay_ends_at_the_deadline(
     assert elapsed < 1.4
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux-only code: needs a no-follow utime")
 @pytest.mark.parametrize("record_is_gone", [False, True])
 def test_linux_smb_release_survives_missing_file_errors_between_refusals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_is_gone: bool
@@ -10078,6 +10133,7 @@ def test_linux_smb_release_survives_missing_file_errors_between_refusals(
     assert tries[0] < 5 if record_is_gone else tries[0] == 10
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux-only code: needs a no-follow utime")
 @pytest.mark.parametrize(
     ("step", "timeout"), [("release", 5.0), ("acquire", 5.0), ("acquire", 0.0)]
 )
@@ -10540,8 +10596,9 @@ def test_acquire_recovers_from_stale_cached_lock_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_errno: int | None
 ) -> None:
     """
-    A dead holder's `<lock>` that this mount sees as absent, `ESTALE`, or (`None`) empty until
-    the parent's timestamp is set (strif-67ga). Without the refresh, acquire times out on a dead lock.
+    A dead holder's `<lock>` that this mount sees as absent, `ESTALE`, or (`None`) empty until a
+    timestamp is set (strif-67ga): the parent's, or its own if it looks empty.
+    Without the refresh, acquire times out on a dead lock.
     """
     monkeypatch.setattr(ml, "_is_verified_local_filesystem", _never_local)
     lock_path = tmp_path / "x.lock"
@@ -10549,6 +10606,7 @@ def test_acquire_recovers_from_stale_cached_lock_path(
     subprocess.run([sys.executable, "-c", code], check=True)
 
     is_stale = [True]
+    needs_touch = lock_path if stale_errno is None else tmp_path
     real_lstat, real_utime = os.lstat, os.utime
     real_listdir = cast("Callable[[Any], list[str]]", os.listdir)
 
@@ -10564,7 +10622,7 @@ def test_acquire_recovers_from_stale_cached_lock_path(
 
     def fake_utime(path: Any, *args: Any, **kwargs: Any) -> None:
         real_utime(path, *args, **kwargs)
-        if Path(path) == tmp_path:
+        if Path(path) == needs_touch:
             is_stale[0] = False
 
     monkeypatch.setattr(os, "lstat", fake_lstat)
@@ -10572,6 +10630,65 @@ def test_acquire_recovers_from_stale_cached_lock_path(
     monkeypatch.setattr(os, "utime", fake_utime)
     with mkdir_lock(lock_path, timeout=2, poll_interval=0.01):
         assert is_stale == [False]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")
+@pytest.mark.parametrize(
+    ("reported", "receipt_fails"),
+    [(errno.EACCES, False), (errno.EBUSY, False), (errno.ENOENT, True)],
+)
+def test_release_is_not_lost_if_the_retire_rename_ran_but_reported_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reported: int, receipt_fails: bool
+) -> None:
+    """The receipt in `.locktmp` proves the release, also if its first read fails."""
+    lock_path = tmp_path / "x.lock"
+    held = acquire_mkdir_lock(lock_path)
+    real_rename, real_receipt = os.rename, ml._verify_retire_receipt
+    calls = {"rename": 0, "receipt": 0}
+
+    def rename(src: Any, dst: Any, **kwargs: Any) -> None:
+        real_rename(src, dst, **kwargs)
+        calls["rename"] += 1
+        raise OSError(reported, os.strerror(reported), str(src), None, str(dst))
+
+    def receipt(locktmp: Path, retire_name: str, *, token: str) -> bool:
+        calls["receipt"] += 1
+        if receipt_fails and calls["receipt"] == 1:
+            return False
+        return real_receipt(locktmp, retire_name, token=token)
+
+    monkeypatch.setattr(os, "rename", rename)
+    monkeypatch.setattr(ml, "_verify_retire_receipt", receipt)
+    assert held.release() is True
+    assert calls["rename"] == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")
+def test_release_on_a_full_disk_survives_one_wrong_missing_file_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = tmp_path / "x.lock"
+    held = acquire_mkdir_lock(lock_path)
+    real_mkdir, real_unlink = os.mkdir, os.unlink
+    wrong = [0]
+
+    def mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == _locktmp(lock_path):
+            raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        real_mkdir(path, *args, **kwargs)
+
+    def unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path).parent == lock_path and not wrong[0]:
+            wrong[0] += 1
+            raise FileNotFoundError(errno.ENOENT, "No such file", str(path))
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    monkeypatch.setattr(os, "unlink", unlink)
+    assert held.release() is True
+    assert wrong == [1]
+    assert not lock_path.exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX errno injection")
@@ -10761,9 +10878,12 @@ def test_fqkj_enotdir_after_committed_rename_restage_sleep_and_reentrant_prune_g
     - X15: `_last_prune_guard` is reentrant (safe if re-entered from a same-thread signal handler).
     """
     # X15: _last_prune_guard is reentrant on the same thread.
+    # A fork handler replaces the guard, so check both. Never block: a plain lock would hang
+    # here instead of failing.
+    ml._after_fork_in_child()
     with ml._last_prune_guard:
-        with ml._last_prune_guard:
-            pass
+        assert ml._last_prune_guard.acquire(blocking=False)
+        ml._last_prune_guard.release()
 
     # X10: ENOTDIR raised after os.rename actually moved stage -> lock triggers outer rollback.
     lock_path = tmp_path / "enotdir_committed.lock"
