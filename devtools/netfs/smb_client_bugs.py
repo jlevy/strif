@@ -82,7 +82,8 @@ def try_to_leak(dir_a: Path, dir_b: Path, name: str, delay_ms: float) -> strif.M
 
 
 def open_on_server(smb_conf: Path) -> str:
-    command = ["sudo", "smbstatus", "-L", f"--configfile={smb_conf}"]
+    sudo = [] if os.geteuid() == 0 else ["sudo"]
+    command = [*sudo, "smbstatus", "-L", f"--configfile={smb_conf}"]
     return subprocess.run(command, capture_output=True, text=True, check=True).stdout
 
 
